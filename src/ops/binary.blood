@@ -1,0 +1,235 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum ByteRadix {
+    Binary
+    Octal
+    Decimal
+}
+
+@derive(Copy, Eq)
+pub enum BinDelimiter {
+    Auto
+    None
+    Space
+    Comma
+    Semicolon
+    Colon
+    Lf
+}
+
+@derive(Copy)
+pub struct BinaryOptions {
+    pub decode: bool = false
+    pub radix: ByteRadix = .Binary
+    pub delimiter: BinDelimiter = .Space
+    pub bytes_per_line: u64 = 0
+}
+
+pub fn parse_bin_delimiter(raw: str, allow_auto: bool) -> BinDelimiter fails { ChefError } {
+    let s = to_lower_ascii(raw)
+    match s {
+        "auto" if allow_auto => .Auto,
+        "none" | "raw" | "" => .None,
+        "space" | "sp" | " " => .Space,
+        "comma" | "," => .Comma,
+        "semicolon" | "semi" | ";" => .Semicolon,
+        "colon" | ":" => .Colon,
+        "lf" | "newline" | "\\n" => .Lf,
+        _ => fail usage_err("unknown separator '$raw' (expected none, space, comma, semi, colon, or lf)"),
+    }
+}
+
+priv fn bin_sep(d: BinDelimiter) -> str {
+    match d {
+        .Space => " ",
+        .Comma => ",",
+        .Semicolon => ";",
+        .Colon => ":",
+        .Lf => "\n",
+        _ => "",
+    }
+}
+
+priv fn push_byte_radix(mut out: std.bytes.Bytes, b: u8, radix: ByteRadix) {
+    match radix {
+        .Binary => {
+            let v = b.to_u64()
+            for shift in 0..8u64 {
+                let bit = (v >> (7 - shift)) & 1
+                out.push_byte('0' + bit.to_u8())
+            }
+        }
+        .Octal => {
+            let v = b.to_u64()
+            out.push_byte('0' + ((v >> 6) & 7).to_u8())
+            out.push_byte('0' + ((v >> 3) & 7).to_u8())
+            out.push_byte('0' + (v & 7).to_u8())
+        }
+        .Decimal => out.push_u64(b.to_u64()),
+    }
+}
+
+priv fn is_bin_sep(b: u8, d: BinDelimiter) -> bool {
+    match d {
+        .Auto => is_ascii_ws(b) || b == ',' || b == ';' || b == ':',
+        .None => false,
+        .Space => is_ascii_ws(b),
+        .Comma => b == ',' || is_ascii_ws(b),
+        .Semicolon => b == ';' || is_ascii_ws(b),
+        .Colon => b == ':' || is_ascii_ws(b),
+        .Lf => b == '\n' || b == '\r',
+    }
+}
+
+priv fn parse_byte_token(tok: [u8], radix: ByteRadix, at: u64) -> u8 fails { ChefError } {
+    let start: u64 = 0
+    if radix is .Binary && tok.len() >= 2 && tok[0] == '0' && (tok[1] == 'b' || tok[1] == 'B') {
+        start = 2
+    } else if radix is .Octal && tok.len() >= 2 && tok[0] == '0' && (tok[1] == 'o' || tok[1] == 'O') {
+        start = 2
+    }
+    if start >= tok.len() {
+        fail chef_err("empty token at byte $at")
+    }
+    let base: u64 = match radix {
+        .Binary => 2,
+        .Octal => 8,
+        .Decimal => 10,
+    }
+    let acc: u64 = 0
+    for i in start..tok.len() {
+        let b = tok[i]
+        let digit: u64 = match radix {
+            .Binary if b == '0' || b == '1' => (b - '0').to_u64(),
+            .Octal if b >= '0' && b <= '7' => (b - '0').to_u64(),
+            .Decimal if b >= '0' && b <= '9' => (b - '0').to_u64(),
+            _ => {
+                let name = match radix { .Binary => "binary", .Octal => "octal", .Decimal => "decimal" }
+                fail chef_err("invalid $name digit at byte ${at + i}")
+            }
+        }
+        acc = acc * base + digit
+        if acc > 255 {
+            fail chef_err("byte value exceeds 255 at byte $at")
+        }
+    }
+    acc.to_u8()
+}
+
+priv fn decode_binary_stream(input: [u8], delim: BinDelimiter) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.with_capacity(input.len() / 8 + 1)
+    let bits: u64 = 0
+    let acc: u8 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input[i]
+        if (delim is .Auto | .Space | .Comma | .Semicolon | .Colon | .Lf) && bits == 0 && b == '0' && i + 1 < input.len() && (input[i + 1] == 'b' || input[i + 1] == 'B') {
+            i += 2
+            continue
+        }
+        if b == '0' || b == '1' {
+            acc = (acc << 1) | (b - '0')
+            bits += 1
+            if bits == 8 {
+                out.push_byte(acc)
+                acc = 0
+                bits = 0
+            }
+            i += 1
+            continue
+        }
+        if is_bin_sep(b, delim) {
+            if bits != 0 {
+                // Allow shorter binary groups when explicitly separated (e.g. "1001 1000001")
+                out.push_byte(acc)
+                acc = 0
+                bits = 0
+            }
+            i += 1
+            continue
+        }
+        fail chef_err("invalid binary character at byte $i")
+    }
+    if bits != 0 {
+        if delim is .None {
+            fail chef_err("binary input length must be a multiple of 8 bits (leftover $bits bits)")
+        }
+        out.push_byte(acc)
+    }
+    out.into_vec()
+}
+
+priv fn decode_delimited_radix(input: [u8], radix: ByteRadix, delim: BinDelimiter) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.with_capacity(input.len() / 3 + 1)
+    let tok = std.bytes.Bytes.with_capacity(8)
+    let tok_start: u64 = 0
+    for i in 0..input.len() {
+        let b = input[i]
+        if is_bin_sep(b, delim) {
+            if tok.len() > 0 {
+                out.push_byte(parse_byte_token(tok, radix, tok_start)?)
+                tok.clear()
+            }
+        } else {
+            if tok.len() == 0 {
+                tok_start = i
+            }
+            tok.push_byte(b)
+        }
+    }
+    if tok.len() > 0 {
+        out.push_byte(parse_byte_token(tok, radix, tok_start)?)
+    }
+    out.into_vec()
+}
+
+/// Byte-level binary, octal, and decimal (charcode) encoding and decoding.
+pub fn run_binary(input: [u8], opts: BinaryOptions) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        if input.len() == 0 {
+            return []
+        }
+        let sep = bin_sep(opts.delimiter)
+        let width: u64 = match opts.radix { .Binary => 8, .Octal => 3, .Decimal => 3 }
+        let out = std.bytes.Bytes.with_capacity(input.len() * (width + sep.len() + 1))
+        let col: u64 = 0
+        for i in 0..input.len() {
+            if i > 0 {
+                if opts.bytes_per_line > 0 && col == opts.bytes_per_line {
+                    out.push_byte('\n')
+                    col = 0
+                } else {
+                    out.push_str(sep)
+                }
+            }
+            push_byte_radix(mut out, input[i], opts.radix)
+            col += 1
+        }
+        return out.into_vec()
+    }
+
+    if input.len() == 0 {
+        return []
+    }
+    if opts.radix is .Binary {
+        return decode_binary_stream(input, opts.delimiter)?
+    }
+    if opts.delimiter is .None {
+        if opts.radix is .Decimal {
+            fail usage_err("decimal decoding requires a separator (e.g. -s space)")
+        }
+        // Contiguous 3-digit octal bytes when -s none is requested
+        if input.len() % 3 != 0 {
+            fail chef_err("contiguous octal input length must be a multiple of 3 digits")
+        }
+        let out = std.bytes.Bytes.with_capacity(input.len() / 3)
+        let i: u64 = 0
+        while i < input.len() {
+            out.push_byte(parse_byte_token(input[i..(i + 3)], .Octal, i)?)
+            i += 3
+        }
+        return out.into_vec()
+    }
+    decode_delimited_radix(input, opts.radix, opts.delimiter)?
+}

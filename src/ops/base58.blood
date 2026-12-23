@@ -1,0 +1,163 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum Base58Alphabet {
+    Bitcoin
+    Flickr
+    Ripple
+}
+
+@derive(Copy)
+pub struct Base58Options {
+    pub decode: bool = false
+    pub alphabet: Base58Alphabet = .Bitcoin
+    pub check: bool = false
+    pub strict: bool = false
+}
+
+priv fn b58_alphabet(kind: Base58Alphabet) -> str {
+    match kind {
+        .Bitcoin => "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
+        .Flickr => "123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ",
+        .Ripple => "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz",
+    }
+}
+
+priv fn b58_index(alpha: str, b: u8) -> Option<u8> {
+    for i in 0..58u64 {
+        if alpha.byte(i) == b {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn double_sha256(data: [u8]) -> [u8; 32] {
+    let first = std.crypto.sha256(data)
+    std.crypto.sha256(first)
+}
+
+priv fn b58_encode_raw(input: [u8], kind: Base58Alphabet) -> Vec<u8> {
+    if input.len() == 0 {
+        return []
+    }
+    let alpha = b58_alphabet(kind)
+    let zeros: u64 = 0
+    while zeros < input.len() && input[zeros] == 0 {
+        zeros += 1
+    }
+
+    // Little-endian base-58 digits
+    let digits: Vec<u8> = Vec.with_capacity((input.len() - zeros) * 138 / 100 + 2)
+    for i in zeros..input.len() {
+        let carry: u64 = input[i].to_u64()
+        for d in mut digits {
+            carry += d.to_u64() * 256
+            d = (carry % 58).to_u8()
+            carry /= 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry /= 58
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(zeros + digits.len())
+    let zero_ch = alpha.byte(0)
+    for _ in 0..zeros {
+        out.push_byte(zero_ch)
+    }
+    let idx = digits.len()
+    while idx > 0 {
+        idx -= 1
+        out.push_byte(alpha.byte(digits[idx].to_u64()))
+    }
+    out.into_vec()
+}
+
+priv fn b58_decode_raw(input: [u8], kind: Base58Alphabet, strict: bool) -> Vec<u8> fails { ChefError } {
+    if input.len() == 0 {
+        return []
+    }
+    let alpha = b58_alphabet(kind)
+    let zero_ch = alpha.byte(0)
+
+    let cleaned = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if !strict && is_ascii_ws(b) {
+            continue
+        }
+        cleaned.push_byte(b)
+    }
+    if cleaned.len() == 0 {
+        return []
+    }
+    let view = cleaned.view_of()
+
+    let zeros: u64 = 0
+    while zeros < view.len() && view[zeros] == zero_ch {
+        zeros += 1
+    }
+
+    // Little-endian base-256 bytes
+    let buf: Vec<u8> = Vec.with_capacity((view.len() - zeros) * 733 / 1000 + 2)
+    for i in zeros..view.len() {
+        let .Some(val) = b58_index(alpha, view[i]) else {
+            fail chef_err("invalid base58 character at byte $i")
+        }
+        let carry: u64 = val.to_u64()
+        for d in mut buf {
+            carry += d.to_u64() * 58
+            d = (carry & 0xff).to_u8()
+            carry >>= 8
+        }
+        while carry > 0 {
+            buf.push((carry & 0xff).to_u8())
+            carry >>= 8
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(zeros + buf.len())
+    for _ in 0..zeros {
+        out.push_byte(0)
+    }
+    let idx = buf.len()
+    while idx > 0 {
+        idx -= 1
+        out.push_byte(buf[idx])
+    }
+    out.into_vec()
+}
+
+/// Base58 and Base58Check (double-SHA-256 checksum) encoding and decoding.
+pub fn run_base58(input: [u8], opts: Base58Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        if !opts.check {
+            return b58_encode_raw(input, opts.alphabet)
+        }
+        let chk = double_sha256(input)
+        let buf = std.bytes.Bytes.with_capacity(input.len() + 4)
+        buf.push_bytes(input)
+        buf.push_bytes(chk[0..4])
+        return b58_encode_raw(buf, opts.alphabet)
+    }
+
+    let decoded = b58_decode_raw(input, opts.alphabet, opts.strict)?
+    if !opts.check {
+        return decoded
+    }
+    if decoded.len() < 4 {
+        fail chef_err("base58check input too short (${decoded.len()} bytes, need at least 4 for checksum)")
+    }
+    let payload_len = decoded.len() - 4
+    let payload = decoded[0..payload_len]
+    let got = decoded[payload_len..decoded.len()]
+    let expected = double_sha256(payload)
+    for i in 0..4u64 {
+        if got[i] != expected[i] {
+            fail chef_err("base58check checksum mismatch")
+        }
+    }
+    decoded.slice(0, payload_len)
+}

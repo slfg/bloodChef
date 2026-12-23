@@ -1,0 +1,186 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct HtmlOptions {
+    pub decode: bool = false
+    pub all: bool = false
+    pub hex: bool = false
+}
+
+priv fn push_html_numeric(mut out: std.bytes.Bytes, cp: u32, use_hex: bool) {
+    if use_hex {
+        out.push_str("&#x")
+        if cp == 0 {
+            out.push_byte('0')
+        } else {
+            let started = false
+            let shift: u64 = 28
+            while true {
+                let nib = (cp.to_u64() >> shift) & 0x0f
+                if nib != 0 || started || shift == 0 {
+                    out.push_byte(std.enc.hex_digit_in(nib, .Lower))
+                    started = true
+                }
+                if shift == 0 { break }
+                shift -= 4
+            }
+        }
+        out.push_byte(';')
+    } else {
+        out.push_str("&#")
+        out.push_u64(cp.to_u64())
+        out.push_byte(';')
+    }
+}
+
+priv fn lookup_html_entity(name: str) -> Option<u32> {
+    match name {
+        "amp" => .Some(38),
+        "lt" => .Some(60),
+        "gt" => .Some(62),
+        "quot" => .Some(34),
+        "apos" => .Some(39),
+        "nbsp" => .Some(160),
+        "iexcl" => .Some(161),
+        "cent" => .Some(162),
+        "pound" => .Some(163),
+        "curren" => .Some(164),
+        "yen" => .Some(165),
+        "brvbar" => .Some(166),
+        "sect" => .Some(167),
+        "copy" => .Some(169),
+        "ordf" => .Some(170),
+        "laquo" => .Some(171),
+        "not" => .Some(172),
+        "reg" => .Some(174),
+        "deg" => .Some(176),
+        "plusmn" => .Some(177),
+        "sup2" => .Some(178),
+        "sup3" => .Some(179),
+        "micro" => .Some(181),
+        "para" => .Some(182),
+        "middot" => .Some(183),
+        "sup1" => .Some(185),
+        "ordm" => .Some(186),
+        "raquo" => .Some(187),
+        "frac14" => .Some(188),
+        "frac12" => .Some(189),
+        "frac34" => .Some(190),
+        "iquest" => .Some(191),
+        "times" => .Some(215),
+        "divide" => .Some(247),
+        "ndash" => .Some(8211),
+        "mdash" => .Some(8212),
+        "lsquo" => .Some(8216),
+        "rsquo" => .Some(8217),
+        "ldquo" => .Some(8220),
+        "rdquo" => .Some(8221),
+        "bull" => .Some(8226),
+        "hellip" => .Some(8230),
+        "euro" => .Some(8364),
+        "trade" => .Some(8482),
+        _ => .None,
+    }
+}
+
+priv fn parse_numeric_entity(body: [u8]) -> Option<u32> {
+    if body.len() < 2 || body[0] != '#' {
+        return .None
+    }
+    if body[1] == 'x' || body[1] == 'X' {
+        if body.len() < 3 {
+            return .None
+        }
+        let cp: u64 = 0
+        for i in 2..body.len() {
+            let .Some(n) = std.enc.hex_nibble(body[i]) else { return .None }
+            cp = cp * 16 + n.to_u64()
+            if cp > 0x10ffff {
+                return .None
+            }
+        }
+        return .Some(cp.to_u32())
+    }
+    let cp: u64 = 0
+    for i in 1..body.len() {
+        let b = body[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        cp = cp * 10 + (b - '0').to_u64()
+        if cp > 0x10ffff {
+            return .None
+        }
+    }
+    .Some(cp.to_u32())
+}
+
+/// HTML entity encoder and decoder (named, decimal numeric, and hex numeric references).
+pub fn run_html(input: [u8], opts: HtmlOptions) -> Vec<u8> {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 2 + 8)
+        for i in 0..input.len() {
+            let b = input[i]
+            if opts.all {
+                push_html_numeric(mut out, b.to_u32(), opts.hex)
+            } else if opts.hex {
+                match b {
+                    '&' | '<' | '>' | '"' | '\'' => push_html_numeric(mut out, b.to_u32(), true),
+                    _ => out.push_byte(b),
+                }
+            } else {
+                match b {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    '\'' => out.push_str("&apos;"),
+                    _ => out.push_byte(b),
+                }
+            }
+        }
+        return out.into_vec()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input[i]
+        if b == '&' {
+            // Look ahead up to 12 bytes for ';'
+            let max_end = if i + 13 < input.len() { i + 13 } else { input.len() }
+            let semi_idx: Option<u64> = .None
+            for j in (i + 1)..max_end {
+                let c = input[j]
+                if c == ';' {
+                    semi_idx = .Some(j)
+                    break
+                }
+                if c == '&' || is_ascii_ws(c) {
+                    break
+                }
+            }
+            if semi_idx is .Some(end) && end > i + 1 {
+                let body = input[(i + 1)..end]
+                let decoded_cp: Option<u32> = if body[0] == '#' {
+                    parse_numeric_entity(body)
+                } else {
+                    try {
+                        lookup_html_entity(std.text.from_utf8_slice(body)?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                }
+                if decoded_cp is .Some(cp) {
+                    if push_utf8(mut out, cp) {
+                        i = end + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_vec()
+}

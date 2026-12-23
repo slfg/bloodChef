@@ -56,7 +56,12 @@ src/
     hex.blood         Hex encode/decode
     base64.blood      Base64 encode/decode
     base32.blood      Base32 / Base32hex encode/decode
+    base58.blood      Base58 / Base58Check encode/decode (Bitcoin, Flickr, Ripple)
+    binary.blood      Binary, octal, and decimal byte encoding/decoding
+    html.blood        HTML entity encode/decode (named, decimal, hex)
+    escape.blood      String escape/unescape (\n, \xHH, \uHHHH, \u{...}, octal)
     xor.blood         Repeating-key XOR + single-/multi-byte brute force
+    rc4.blood         RC4 / RC4-drop[N] stream cipher (analysis/CTF only)
     rot.blood         ROT/Caesar, byte ADD/SUB, and bit ROL/ROR
     aes.blood         AES-128/256-GCM encrypt/decrypt
     zlib.blood        zlib, gzip, and raw DEFLATE compress/decompress
@@ -86,7 +91,12 @@ bloodchef "<op> | <op> ..." [-i TEXT | -f FILE] [-o FILE] [-v]
 | Encoding | `hex` | `-d`, `-s SEP`, `-u`, `-w N`, `--strict` |
 | Encoding | `b64` | `-d`, `--url`, `--no-pad`, `-w N`, `--strict` |
 | Encoding | `b32` | `-d`, `--hex`, `--no-pad` |
+| Encoding | `b58` | `-d`, `--flickr` \| `--ripple`, `--check`, `--strict` |
+| Encoding | `bin` | `-d`, `--oct` \| `--dec`, `-s SEP`, `-w N` (aliases: `binary`, `oct`, `charcode`) |
+| Encoding | `html` | `-d`, `--all`, `--hex` |
+| Encoding | `escape` | `-d`, `--all`, `--json-safe` (alias: `unescape`) |
 | Crypto | `xor` | `-k KEY [--kf fmt] [--null]` or `-B [--key-len N] [--top N] [--crib STR] [--raw \| --json]` |
+| Crypto | `rc4` | `-d`, `-k KEY`, `--kf hex\|utf8\|b64`, `--drop N` *(legacy/CTF only)* |
 | Crypto | `rot` | `-d`, `-n N`, `--byte` \| `--rol` \| `--ror`, `--all` |
 | Crypto | `aes` | `-d`, `-k KEY`, `--kf hex\|utf8\|b64`, `--iv HEX`, `--aad TEXT` |
 | Packing | `zlib` | `-d`, `-m zlib\|gzip\|raw` (64 MiB safety cap) |
@@ -127,6 +137,9 @@ Global I/O flags: `-i TEXT` (inline input; default stdin), `-f FILE` (`-` for st
 # Reverse engineering pipelines
 ./bloodchef "hex -d | xor -B --top 3" -i "1b37373331363f78151b7f2b783431333d78397828372d363c78373e783a393b3736"
 ./bloodchef "b64 -d | xor -k 42 | zlib -d | strings -n 6" -f payload.b64
+./bloodchef "escape -d | rc4 -k secret --kf utf8" -i '\x...\x...'
+./bloodchef "b58 --check | b58 -d --check | hex" -i "hello"
+./bloodchef "bin -d | html -d" -i "00100110 01101100 01110100 00111011"
 ./bloodchef time -i "133444736000000000"
 ```
 

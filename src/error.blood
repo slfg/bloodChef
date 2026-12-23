@@ -93,3 +93,30 @@ pub fn decode_key_any(key_str: str, fmt: KeyFormat, op_name: str) -> Vec<u8> fai
 pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
 }
+
+/// Encodes a Unicode scalar value as UTF-8 bytes; returns false for surrogates or values > 0x10FFFF.
+pub fn push_utf8(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp <= 0x7f {
+        out.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7ff {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else if cp >= 0xd800 && cp <= 0xdfff {
+        false
+    } else if cp <= 0xffff {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else if cp <= 0x10ffff {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else {
+        false
+    }
+}

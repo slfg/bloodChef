@@ -6,11 +6,16 @@ pub enum Op {
     ToBase64 { opts: Base64Options }
     FromBase64 { opts: Base64Options }
     Base32 { opts: Base32Options }
+    Base58 { opts: Base58Options }
+    Binary { opts: BinaryOptions }
+    Html { opts: HtmlOptions }
+    Escape { opts: EscapeOptions }
     Url { opts: UrlOptions }
     Defang { opts: DefangOptions }
     Ip { opts: IpOptions }
     Jwt { opts: JwtOptions }
     Xor { opts: XorOptions }
+    Rc4 { opts: Rc4Options }
     Rot { opts: RotOptions }
     Aes { opts: AesOptions }
     Zlib { opts: ZlibOptions }
@@ -35,11 +40,16 @@ pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random } fails {
         .ToBase64(opts) => to_base64(input, opts),
         .FromBase64(opts) => from_base64(input, opts)?,
         .Base32(opts) => run_base32(input, opts)?,
+        .Base58(opts) => run_base58(input, opts)?,
+        .Binary(opts) => run_binary(input, opts)?,
+        .Html(opts) => run_html(input, opts),
+        .Escape(opts) => run_escape(input, opts)?,
         .Url(opts) => run_url(input, opts)?,
         .Defang(opts) => run_defang(input, opts)?,
         .Ip(opts) => run_ip(input, opts)?,
         .Jwt(opts) => run_jwt(input, opts)?,
         .Xor(opts) => run_xor(input, opts)?,
+        .Rc4(opts) => run_rc4(input, opts)?,
         .Rot(opts) => run_rot(input, opts),
         .Aes(opts) => run_aes(input, opts)?,
         .Zlib(opts) => run_zlib(input, opts)?,

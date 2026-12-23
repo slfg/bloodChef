@@ -1,6 +1,6 @@
 namespace bloodchef
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 
 pub struct IoConfig {
     pub inline_input: Option<str> = .None
@@ -27,12 +27,17 @@ pub fn canonical_op_name(name: str) -> str {
         "to-base64" | "to-b64" => "to-base64",
         "from-base64" | "from-b64" => "from-base64",
         "b32" | "base32" => "b32",
+        "b58" | "base58" => "b58",
+        "bin" | "binary" | "to-bin" | "from-bin" | "oct" | "octal" | "charcode" => lower,
+        "html" | "html-entity" | "entities" => "html",
+        "escape" | "unescape" | "esc" => lower,
         "url" | "urlencode" | "percent" => "url",
         "defang" | "refang" => lower,
         "ip" | "cidr" | "ipinfo" => "ip",
         "jwt" => "jwt",
         "aes" | "aes-enc" | "aes-dec" => lower,
         "xor" => "xor",
+        "rc4" | "arc4" | "rc4-drop" => "rc4",
         "rot" | "rot13" | "caesar" => "rot",
         "zlib" | "inflate" | "deflate" | "gzip" => lower,
         "strings" | "str" => "strings",
@@ -58,8 +63,13 @@ pub fn help_text() -> str {
       hex      [-d] [-s SEP] [-u] [-w N] [--strict]
       b64      [-d] [--url] [--no-pad] [-w N] [--strict]
       b32      [-d] [--hex] [--no-pad]
+      b58      [-d] [--flickr | --ripple] [--check] [--strict]
+      bin      [-d] [--oct | --dec] [-s SEP] [-w N]
+      html     [-d] [--all] [--hex]
+      escape   [-d] [--all] [--json-safe]
       xor      -k KEY [--kf hex|utf8|b64] [--null]
                -B [--key-len N] [--top N] [--crib STR] [--raw | --json]
+      rc4      [-d] -k KEY [--kf hex|utf8|b64] [--drop N]
       rot      [-d] [-n N] [--byte | --rol | --ror] [--all]
       aes      [-d] -k KEY [--kf hex|utf8|b64] [--iv HEX] [--aad TEXT]
       zlib     [-d] [-m zlib|gzip|raw]
@@ -163,6 +173,53 @@ pub fn op_help(raw_op: str) -> str {
               -d        Decode Base32 to bytes (default: encode)
               --hex     Use Base32hex alphabet (RFC 4648)
               --no-pad  Omit '=' padding
+            """,
+        "b58" =>
+            """
+            bloodchef b58 [-d] [--flickr | --ripple] [--check] [--strict]
+
+              -d        Decode Base58 to bytes (default: encode)
+              --flickr  Use Flickr alphabet
+              --ripple  Use Ripple alphabet
+              --check   Base58Check (append/verify 4-byte double-SHA-256 checksum)
+              --strict  Reject whitespace on decode
+            """,
+        "bin" | "binary" | "to-bin" | "from-bin" | "oct" | "octal" | "charcode" =>
+            """
+            bloodchef bin [-d] [--oct | --dec] [-s SEP] [-w N]
+
+              -d      Decode binary/octal/decimal tokens to bytes (default: encode)
+              --oct   Octal mode (3-digit bytes; aliases: oct, octal)
+              --dec   Decimal byte/charcode mode (0..=255; alias: charcode)
+              -s SEP  none, space, comma, semi, colon, lf (default: space encode, auto decode)
+              -w N    Wrap every N bytes (encode)
+            """,
+        "html" =>
+            """
+            bloodchef html [-d] [--all] [--hex]
+
+              -d     Decode named, decimal (&#NNN;), and hex (&#xHH;) HTML entities
+              --all  Encode every byte as numeric entities (encode)
+              --hex  Use hexadecimal numeric entities &#xHH; (encode)
+            """,
+        "escape" | "unescape" | "esc" =>
+            """
+            bloodchef escape [-d] [--all] [--json-safe]
+
+              -d           Unescape \\n, \\r, \\t, \\xHH, \\uHHHH, \\u{...}, octal (alias: unescape)
+              --all        Escape every byte as \\xHH (or \\u00HH with --json-safe)
+              --json-safe  Keep single quotes literal and use \\u00XX for control chars
+            """,
+        "rc4" =>
+            """
+            bloodchef rc4 [-d] -k KEY [--kf hex|utf8|b64] [--drop N]
+
+              -d        Decrypt (accepted for symmetry; RC4 is self-inverse)
+              -k KEY    RC4 key (1+ bytes)
+              --kf FMT  Key format: hex (default), utf8, b64
+              --drop N  RC4-drop[N]: discard first N keystream bytes (default: 0)
+
+            Note: RC4 is legacy/broken — for CTF and malware analysis only.
             """,
         "url" =>
             """
@@ -533,6 +590,124 @@ priv fn parse_b32_op(args: [str]) -> Op fails { ChefError } {
     .Base32(Base32Options { decode, alphabet })
 }
 
+priv fn parse_b58_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let alphabet: Base58Alphabet = .Bitcoin
+    let check = false
+    let strict = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--bitcoin" | "--btc" => { alphabet = .Bitcoin; i += 1 }
+            "--flickr" => { alphabet = .Flickr; i += 1 }
+            "--ripple" | "--xrp" => { alphabet = .Ripple; i += 1 }
+            "--check" => { check = true; i += 1 }
+            "--strict" => { strict = true; i += 1 }
+            _ => fail usage_err("unknown b58 option '$a'"),
+        }
+    }
+    .Base58(Base58Options { decode, alphabet, check, strict })
+}
+
+priv fn parse_bin_op(args: [str], force_decode: bool, default_radix: ByteRadix) -> Op fails { ChefError } {
+    let decode = force_decode
+    let radix = default_radix
+    let has_sep = false
+    let sep_raw = ""
+    let wrap: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--bin" | "--binary" => { radix = .Binary; i += 1 }
+            "--oct" | "--octal" => { radix = .Octal; i += 1 }
+            "--dec" | "--decimal" => { radix = .Decimal; i += 1 }
+            "-s" | "--sep" | "--delimiter" => {
+                sep_raw = need_val(args, i, a)?
+                has_sep = true
+                i += 2
+            }
+            "-w" | "--wrap" | "--bytes-per-line" => {
+                wrap = parse_u64_arg(need_val(args, i, a)?, "wrap")?
+                i += 2
+            }
+            _ => fail usage_err("unknown bin option '$a'"),
+        }
+    }
+    let delimiter: BinDelimiter = if has_sep {
+        parse_bin_delimiter(sep_raw, decode)?
+    } else if decode {
+        .Auto
+    } else {
+        .Space
+    }
+    .Binary(BinaryOptions { decode, radix, delimiter, bytes_per_line: wrap })
+}
+
+priv fn parse_html_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let all = false
+    let hex = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--all" => { all = true; i += 1 }
+            "--hex" => { hex = true; i += 1 }
+            _ => fail usage_err("unknown html option '$a'"),
+        }
+    }
+    .Html(HtmlOptions { decode, all, hex })
+}
+
+priv fn parse_escape_op(args: [str], force_decode: bool) -> Op fails { ChefError } {
+    let decode = force_decode
+    let all = false
+    let json_safe = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" | "--unescape" => { decode = true; i += 1 }
+            "--all" => { all = true; i += 1 }
+            "--json-safe" | "--json" => { json_safe = true; i += 1 }
+            _ => fail usage_err("unknown escape option '$a'"),
+        }
+    }
+    .Escape(EscapeOptions { decode, all, json_safe })
+}
+
+priv fn parse_rc4_op(args: [str]) -> Op fails { ChefError } {
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let drop: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" | "--key-format" => {
+                key_format = parse_key_format(need_val(args, i, a)?)?
+                i += 2
+            }
+            "--drop" => {
+                drop = parse_u64_arg(need_val(args, i, a)?, "drop")?
+                i += 2
+            }
+            _ => fail usage_err("unknown rc4 option '$a'"),
+        }
+    }
+    if key.is_empty() {
+        fail usage_err("rc4 requires -k KEY")
+    }
+    .Rc4(Rc4Options { key, key_format, drop })
+}
+
 priv fn parse_url_op(args: [str]) -> Op fails { ChefError } {
     let decode = false
     let form = false
@@ -815,6 +990,14 @@ pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "b64" | "to-base64" => parse_b64_op(args, false)?,
         "from-base64" => parse_b64_op(args, true)?,
         "b32" => parse_b32_op(args)?,
+        "b58" => parse_b58_op(args)?,
+        "bin" | "binary" | "to-bin" => parse_bin_op(args, false, .Binary)?,
+        "from-bin" => parse_bin_op(args, true, .Binary)?,
+        "oct" | "octal" => parse_bin_op(args, false, .Octal)?,
+        "charcode" => parse_bin_op(args, false, .Decimal)?,
+        "html" => parse_html_op(args)?,
+        "escape" | "esc" => parse_escape_op(args, false)?,
+        "unescape" => parse_escape_op(args, true)?,
         "url" => parse_url_op(args)?,
         "defang" => parse_defang_op(args, false)?,
         "refang" => parse_defang_op(args, true)?,
@@ -823,6 +1006,7 @@ pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "aes" | "aes-enc" => parse_aes_op(args, false)?,
         "aes-dec" => parse_aes_op(args, true)?,
         "xor" => parse_xor_op(args)?,
+        "rc4" => parse_rc4_op(args)?,
         "rot" => parse_rot_op(args)?,
         "zlib" => parse_zlib_op(args, false, .Zlib)?,
         "inflate" => parse_zlib_op(args, true, .Zlib)?,

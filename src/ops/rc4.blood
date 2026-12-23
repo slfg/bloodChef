@@ -1,0 +1,47 @@
+namespace bloodchef
+
+pub struct Rc4Options {
+    pub key: str = ""
+    pub key_format: KeyFormat = .Hex
+    pub drop: u64 = 0
+}
+
+/// RC4 and RC4-drop[N] stream cipher (legacy/CTF/malware analysis only — NOT secure).
+pub fn run_rc4(input: [u8], opts: Rc4Options) -> Vec<u8> fails { ChefError } {
+    let key = decode_key_any(opts.key, opts.key_format, "rc4")?
+    let klen = key.len()
+
+    let s: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        s[i] = i.to_u8()
+    }
+    let j: u64 = 0
+    for i in 0..256u64 {
+        j = (j + s[i].to_u64() + key[i % klen].to_u64()) & 0xff
+        let tmp = s[i]
+        s[i] = s[j]
+        s[j] = tmp
+    }
+
+    let x: u64 = 0
+    let y: u64 = 0
+    for _ in 0..opts.drop {
+        x = (x + 1) & 0xff
+        y = (y + s[x].to_u64()) & 0xff
+        let tmp = s[x]
+        s[x] = s[y]
+        s[y] = tmp
+    }
+
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        x = (x + 1) & 0xff
+        y = (y + s[x].to_u64()) & 0xff
+        let tmp = s[x]
+        s[x] = s[y]
+        s[y] = tmp
+        let k = s[(s[x].to_u64() + s[y].to_u64()) & 0xff]
+        out.push_byte(input[i] ^ k)
+    }
+    out.into_vec()
+}

@@ -1,0 +1,157 @@
+namespace bloodchef
+
+test "rc4 matches known vectors and drop roundtrips" {
+    let ct1 = run_rc4(b"Plaintext", Rc4Options { key: "Key", key_format: .Utf8 })?
+    assert std.enc.hex_str_in(ct1, .Upper) == "BBF316E8D940AF0AD3"
+    let pt1 = run_rc4(ct1, Rc4Options { key: "Key", key_format: .Utf8 })?
+    assert std.text.from_utf8(pt1)? == "Plaintext"
+
+    let ct2 = run_rc4(b"pedia", Rc4Options { key: "Wiki", key_format: .Utf8 })?
+    assert std.enc.hex_str_in(ct2, .Upper) == "1021BF0420"
+
+    let ct3 = run_rc4(b"Attack at dawn", Rc4Options { key: "Secret", key_format: .Utf8 })?
+    assert std.enc.hex_str_in(ct3, .Upper) == "45A01F645FC35B383552544B9BF5"
+
+    let drop_ct = run_rc4(b"bloodchef rc4 drop", Rc4Options { key: "01020304", key_format: .Hex, drop: 768 })?
+    let plain_ct = run_rc4(b"bloodchef rc4 drop", Rc4Options { key: "01020304", key_format: .Hex, drop: 0 })?
+    assert !drop_ct.view_of().eq(plain_ct)
+    let drop_pt = run_rc4(drop_ct, Rc4Options { key: "01020304", key_format: .Hex, drop: 768 })?
+    assert std.text.from_utf8(drop_pt)? == "bloodchef rc4 drop"
+}
+
+test "base58 and base58check match known vectors and catch bad checksums" {
+    let enc = run_base58(b"Hello World!", Base58Options {})?
+    assert std.text.from_utf8_slice(enc)? == "2NEpo7TZRRrLZSi2U"
+    let dec = run_base58(enc, Base58Options { decode: true })?
+    assert std.text.from_utf8(dec)? == "Hello World!"
+
+    let zeros: [u8] = [0x00, 0x00, 0x01]
+    let zenc = run_base58(zeros, Base58Options {})?
+    assert std.text.from_utf8_slice(zenc)? == "112"
+    let zdec = run_base58(zenc, Base58Options { decode: true })?
+    assert zdec.view_of().eq(zeros)
+
+    let flickr = run_base58(b"bloodchef", Base58Options { alphabet: .Flickr })?
+    let fdec = run_base58(flickr, Base58Options { decode: true, alphabet: .Flickr })?
+    assert std.text.from_utf8(fdec)? == "bloodchef"
+
+    let ripple = run_base58(b"bloodchef", Base58Options { alphabet: .Ripple })?
+    let rdec = run_base58(ripple, Base58Options { decode: true, alphabet: .Ripple })?
+    assert std.text.from_utf8(rdec)? == "bloodchef"
+
+    let payload = from_hex(b"00010966776006953d5567439e5e39f86a0d273bee", HexDecodeOptions {})?
+    let b58c = run_base58(payload, Base58Options { check: true })?
+    assert std.text.from_utf8_slice(b58c)? == "16UwLL9Risc3QfPqBUvKofHmBQ7wMtjvM"
+    let back = run_base58(b58c, Base58Options { decode: true, check: true })?
+    assert back.view_of().eq(payload)
+
+    let bad = try {
+        let _ = run_base58(b"16UwLL9Risc3QfPqBUvKofHmBQ7wMtjvN", Base58Options { decode: true, check: true })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert bad
+}
+
+test "binary, octal, and decimal byte encoding roundtrips" {
+    let b = run_binary(b"Hi", BinaryOptions {})?
+    assert std.text.from_utf8_slice(b)? == "01001000 01101001"
+    let bd = run_binary(b, BinaryOptions { decode: true, delimiter: .Auto })?
+    assert std.text.from_utf8(bd)? == "Hi"
+
+    let raw_b = run_binary(b"Hi", BinaryOptions { delimiter: .None })?
+    assert std.text.from_utf8_slice(raw_b)? == "0100100001101001"
+    let raw_bd = run_binary(raw_b, BinaryOptions { decode: true, delimiter: .None })?
+    assert std.text.from_utf8(raw_bd)? == "Hi"
+
+    let oct = run_binary(b"Hi", BinaryOptions { radix: .Octal })?
+    assert std.text.from_utf8_slice(oct)? == "110 151"
+    let oct_d = run_binary(b"0o110, 0o151", BinaryOptions { decode: true, radix: .Octal, delimiter: .Auto })?
+    assert std.text.from_utf8(oct_d)? == "Hi"
+
+    let dec = run_binary(b"Hi", BinaryOptions { radix: .Decimal, bytes_per_line: 1 })?
+    assert std.text.from_utf8_slice(dec)? == "72\n105"
+    let dec_d = run_binary(dec, BinaryOptions { decode: true, radix: .Decimal, delimiter: .Auto })?
+    assert std.text.from_utf8(dec_d)? == "Hi"
+
+    let ovf = try {
+        let _ = run_binary(b"256", BinaryOptions { decode: true, radix: .Decimal, delimiter: .Auto })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert ovf
+
+    let odd = try {
+        let _ = run_binary(b"0101", BinaryOptions { decode: true, delimiter: .None })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert odd
+}
+
+test "html entity encoding and decoding handles named, numeric, and utf8" {
+    let enc = run_html(b"<script>\"a&b'c\"</script>", HtmlOptions {})
+    assert std.text.from_utf8_slice(enc)? == "&lt;script&gt;&quot;a&amp;b&apos;c&quot;&lt;/script&gt;"
+    let dec = run_html(enc, HtmlOptions { decode: true })
+    assert std.text.from_utf8(dec)? == "<script>\"a&b'c\"</script>"
+
+    let all_hex = run_html(b"A!", HtmlOptions { all: true, hex: true })
+    assert std.text.from_utf8_slice(all_hex)? == "&#x41;&#x21;"
+    let all_hex_d = run_html(all_hex, HtmlOptions { decode: true })
+    assert std.text.from_utf8(all_hex_d)? == "A!"
+
+    let mixed = run_html(b"&copy; &#65; &#x1f600; &nope; &#xD800;", HtmlOptions { decode: true })
+    assert std.text.from_utf8(mixed)? == "© A 😀 &nope; &#xD800;"
+}
+
+test "escape and unescape handle hex, unicode, surrogates, and octal" {
+    let raw: [u8] = ['a', '\n', '\t', '\\', '"', '\'', 0, 0x1b]
+    let esc = run_escape(raw, EscapeOptions {})?
+    assert std.text.from_utf8_slice(esc)? == "a\\n\\t\\\\\\\"\\'\\0\\x1b"
+    let back = run_escape(esc, EscapeOptions { decode: true })?
+    assert back.view_of().eq(raw)
+
+    let jesc = run_escape(b"'\n\x01", EscapeOptions { json_safe: true })?
+    assert std.text.from_utf8_slice(jesc)? == "'\\n\\u0001"
+
+    let all = run_escape(b"Hi", EscapeOptions { all: true })?
+    assert std.text.from_utf8_slice(all)? == "\\x48\\x69"
+
+    let uni = run_escape(b"\\u0041 \\uD83D\\uDE00 \\u{1F680} \\110\\151 \\z", EscapeOptions { decode: true })?
+    assert std.text.from_utf8(uni)? == "A 😀 🚀 Hi \\z"
+
+    let bad_hex = try {
+        let _ = run_escape(b"\\x4", EscapeOptions { decode: true })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert bad_hex
+
+    let bad_sur = try {
+        let _ = run_escape(b"\\uD800", EscapeOptions { decode: true })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert bad_sur
+}
+
+test "recipe chains new cyberchef ops together" {
+    provide { std.sys.Random.Fixed } {
+        let s1 = parse_recipe("unescape | rc4 -k Secret --kf utf8 | hex -u")?
+        let r1 = bake_steps(s1, b"Attack\\x20at\\x20dawn")?
+        assert std.text.from_utf8(r1)? == "45A01F645FC35B383552544B9BF5"
+
+        let s2 = parse_recipe("bin -d | html -d")?
+        let r2 = bake_steps(s2, b"00100110 01101100 01110100 00111011")?
+        assert std.text.from_utf8(r2)? == "<"
+
+        let s3 = parse_recipe("b58 --check | b58 -d --check")?
+        let r3 = bake_steps(s3, b"bloodchef")?
+        assert std.text.from_utf8(r3)? == "bloodchef"
+    }
+}

@@ -1,0 +1,172 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct EscapeOptions {
+    pub decode: bool = false
+    pub all: bool = false
+    pub json_safe: bool = false
+}
+
+priv fn push_hex_esc(mut out: std.bytes.Bytes, b: u8, unicode_prefix: bool) {
+    if unicode_prefix {
+        out.push_str("\\u00")
+    } else {
+        out.push_str("\\x")
+    }
+    out.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Lower))
+    out.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Lower))
+}
+
+priv fn parse_hex4(input: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > input.len() {
+        return .None
+    }
+    let val: u32 = 0
+    for i in 0..4u64 {
+        let .Some(n) = std.enc.hex_nibble(input[pos + i]) else { return .None }
+        val = (val << 4) | n.to_u32()
+    }
+    .Some(val)
+}
+
+priv fn is_oct_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+/// Escapes or unescapes string literals (\n, \t, \xHH, \uHHHH, \u{...}, octal).
+pub fn run_escape(input: [u8], opts: EscapeOptions) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 2 + 8)
+        for i in 0..input.len() {
+            let b = input[i]
+            if opts.all {
+                push_hex_esc(mut out, b, opts.json_safe)
+                continue
+            }
+            match b {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\'' if !opts.json_safe => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                8 => out.push_str("\\b"),
+                12 => out.push_str("\\f"),
+                0 if !opts.json_safe => out.push_str("\\0"),
+                11 if !opts.json_safe => out.push_str("\\v"),
+                7 if !opts.json_safe => out.push_str("\\a"),
+                _ if b < 0x20 || (!opts.json_safe && b >= 0x7f) => {
+                    push_hex_esc(mut out, b, opts.json_safe)
+                }
+                _ => out.push_byte(b),
+            }
+        }
+        return out.into_vec()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input[i]
+        if b != '\\' || i + 1 >= input.len() {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let n = input[i + 1]
+        match n {
+            'n' => { out.push_byte('\n'); i += 2 }
+            'r' => { out.push_byte('\r'); i += 2 }
+            't' => { out.push_byte('\t'); i += 2 }
+            'b' => { out.push_byte(8); i += 2 }
+            'f' => { out.push_byte(12); i += 2 }
+            'v' => { out.push_byte(11); i += 2 }
+            'a' => { out.push_byte(7); i += 2 }
+            '\\' => { out.push_byte('\\'); i += 2 }
+            '"' => { out.push_byte('"'); i += 2 }
+            '\'' => { out.push_byte('\''); i += 2 }
+            '/' => { out.push_byte('/'); i += 2 }
+            'x' => {
+                if i + 3 >= input.len() {
+                    fail chef_err("truncated \\x escape at byte $i")
+                }
+                let hi = std.enc.hex_nibble(input[i + 2])
+                let lo = std.enc.hex_nibble(input[i + 3])
+                if hi is .Some(h) && lo is .Some(l) {
+                    out.push_byte((h << 4) | l)
+                    i += 4
+                } else {
+                    fail chef_err("invalid \\x escape at byte $i")
+                }
+            }
+            'u' => {
+                if i + 2 < input.len() && input[i + 2] == '{' {
+                    let j = i + 3
+                    let cp: u64 = 0
+                    let digits: u64 = 0
+                    while j < input.len() && input[j] != '}' {
+                        let .Some(d) = std.enc.hex_nibble(input[j]) else {
+                            fail chef_err("invalid \\u{...} escape at byte $i")
+                        }
+                        cp = cp * 16 + d.to_u64()
+                        if cp > 0x10ffff {
+                            fail chef_err("Unicode escape out of range at byte $i")
+                        }
+                        digits += 1
+                        j += 1
+                    }
+                    if digits == 0 || j >= input.len() || input[j] != '}' {
+                        fail chef_err("malformed \\u{...} escape at byte $i")
+                    }
+                    if !push_utf8(mut out, cp.to_u32()) {
+                        fail chef_err("invalid Unicode scalar value in \\u{...} at byte $i")
+                    }
+                    i = j + 1
+                } else {
+                    let .Some(code) = parse_hex4(input, i + 2) else {
+                        fail chef_err("invalid \\uHHHH escape at byte $i")
+                    }
+                    // Handle UTF-16 surrogate pairs
+                    if code >= 0xd800 && code <= 0xdbff && i + 12 <= input.len() && input[i + 6] == '\\' && input[i + 7] == 'u' {
+                        if parse_hex4(input, i + 8) is .Some(low) && low >= 0xdc00 && low <= 0xdfff {
+                            let full = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+                            let _ok = push_utf8(mut out, full)
+                            i += 12
+                            continue
+                        }
+                    }
+                    if !push_utf8(mut out, code) {
+                        fail chef_err("unpaired surrogate or invalid \\uHHHH escape at byte $i")
+                    }
+                    i += 6
+                }
+            }
+            _ if is_oct_digit(n) => {
+                let val: u64 = (n - '0').to_u64()
+                let step: u64 = 2
+                if i + 2 < input.len() && is_oct_digit(input[i + 2]) {
+                    let next_val = val * 8 + (input[i + 2] - '0').to_u64()
+                    if next_val <= 255 {
+                        val = next_val
+                        step = 3
+                        if i + 3 < input.len() && is_oct_digit(input[i + 3]) {
+                            let third = val * 8 + (input[i + 3] - '0').to_u64()
+                            if third <= 255 {
+                                val = third
+                                step = 4
+                            }
+                        }
+                    }
+                }
+                out.push_byte(val.to_u8())
+                i += step
+            }
+            _ => {
+                out.push_byte(b)
+                out.push_byte(n)
+                i += 2
+            }
+        }
+    }
+    out.into_vec()
+}
