@@ -54,12 +54,12 @@ priv fn gf_mul(a: u8, b: u8) -> u8 {
     p
 }
 
-struct AesExpanded {
-    nr: u64
-    rk: [u8; 240]
+pub struct AesExpanded {
+    pub nr: u64
+    pub rk: [u8; 240]
 }
 
-priv fn aes_expand(key: [u8]) -> AesExpanded fails { ChefError } {
+pub fn aes_expand(key: [u8]) -> AesExpanded fails { ChefError } {
     let nk: u64 = key.len() / 4
     let nr: u64 = match key.len() { 16 => 10, 24 => 12, 32 => 14, _ => fail usage_err("AES key must be 16, 24, or 32 bytes") }
     let rk: [u8; 240] = [0; 240]
@@ -85,7 +85,7 @@ priv fn aes_expand(key: [u8]) -> AesExpanded fails { ChefError } {
     AesExpanded { nr, rk }
 }
 
-priv fn aes_enc_block(ex: AesExpanded, blk: [u8], mut out: [u8]) {
+pub fn aes_enc_block(ex: AesExpanded, blk: [u8], mut out: [u8]) {
     let s: [u8; 16] = [0; 16]
     for i in 0..16u64 { s[i] = blk[i] ^ ex.rk[i] }
     for round in 1..(ex.nr + 1) {

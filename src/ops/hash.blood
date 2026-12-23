@@ -196,7 +196,13 @@ pub fn run_hash(input: [u8], opts: HashOptions) -> Vec<u8> fails { ChefError } {
             .Sha256 => std.enc.hex_str_in(std.crypto.hmac_sha256(key, input), case),
             .Sha384 => std.enc.hex_str_in(std.crypto.hmac_sha384(key, input), case),
             .Sha512 => std.enc.hex_str_in(std.crypto.hmac_sha512(key, input), case),
-            _ => fail usage_err("HMAC (-k) supports sha1, sha256, sha384, or sha512"),
+            .Md5 => std.text.from_utf8_lossy(run_hmac_ext(input, key, "md5")?).trim(),
+            .Sha3_224 => std.text.from_utf8_lossy(run_hmac_ext(input, key, "sha3-224")?).trim(),
+            .Sha3_256 => std.text.from_utf8_lossy(run_hmac_ext(input, key, "sha3-256")?).trim(),
+            .Sha3_512 => std.text.from_utf8_lossy(run_hmac_ext(input, key, "sha3-512")?).trim(),
+            .Blake2b => std.text.from_utf8_lossy(run_hmac_ext(input, key, "blake2b")?).trim(),
+            .Blake2s => std.text.from_utf8_lossy(run_hmac_ext(input, key, "blake2s")?).trim(),
+            _ => fail usage_err("HMAC (-k) supports md5, sha1, sha256, sha384, sha512, sha3-224/256/512, blake2b, blake2s (or use hmac-ext for md4/sha224/ripemd160)"),
         }
         out.push_str(hex)
         out.push_byte('\n')

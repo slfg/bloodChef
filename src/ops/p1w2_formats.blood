@@ -1,7 +1,7 @@
 namespace bloodchef
 
 // Simple JSON AST solely for lossless conversion to YAML, CSV, CBOR, MessagePack, and JPath.
-enum JVal {
+pub enum JVal {
     Null
     Bool { v: bool }
     Num { raw: str, is_float: bool }
@@ -130,7 +130,7 @@ priv fn jparse_val(s: str, mut pos: u64, depth: u64) -> JVal fails { ChefError }
     }
 }
 
-priv fn parse_json_ast(input: [u8]) -> JVal fails { ChefError } {
+pub fn parse_json_ast(input: [u8]) -> JVal fails { ChefError } {
     let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("JSON expects valid UTF-8") }
     let pos: u64 = 0
     let v = jparse_val(text, mut pos, 0)?
@@ -139,7 +139,7 @@ priv fn parse_json_ast(input: [u8]) -> JVal fails { ChefError } {
     v
 }
 
-priv fn jval_to_json(val: JVal, mut out: std.bytes.Bytes) {
+pub fn jval_to_json(val: JVal, mut out: std.bytes.Bytes) {
     match val {
         .Null => out.push_str("null"),
         .Bool { v } => out.push_str(if v { "true" } else { "false" }),

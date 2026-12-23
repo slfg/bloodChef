@@ -126,6 +126,98 @@ pub enum Op {
     SsdeepCmp { other: str }
     Comment
     Merge
+    SmartAscii
+    UniEscape { opts: UniEscOptions }
+    Bcd { opts: BcdOptions }
+    Braille { decode: bool }
+    Modhex { decode: bool }
+    Rison { decode: bool }
+    Txt2Int { decode: bool, little_endian: bool, hex_out: bool }
+    Amf { decode: bool, amf3: bool }
+    Avro2Json
+    Leet { level: u64 }
+    Nato { decode: bool }
+    Unaccent
+    UniFmt { style: str }
+    AltCaps
+    SwapCase
+    AllCasings { max_out: u64 }
+    AlphaRange { sep: str }
+    PadLines { width: u64, ch: u8, right: bool }
+    FileTree
+    Fuzzy { query: str, top: u64 }
+    CiRegex { decode: bool }
+    UnitConvert { kind: str, from_u: str, to_u: str }
+    Coords { to_fmt: str }
+    CaseConv { mode: str }
+    BsonEncode
+    PhpSerialize
+    CssFmt { minify: bool }
+    JsMinify
+    JsParse
+    CodeBeautify
+    SqlFmt { minify: bool }
+    XmlMinify
+    Arith { op: str }
+    SetOp { op: str, other: str }
+    Cartesian { other: str, sep: str }
+    PowerSet { sep: str }
+    NumTheory { op: str, mod_arg: str, exp_arg: str }
+    Hotp { counter: u64, digits: u64 }
+    Haversine { unit: str }
+    RandInt { lo: i64, hi: i64, count: u64 }
+    Now { unit: str }
+    ParseTimeFmt { fmt: str }
+    UnixToFiletime
+    CssSelector { selector: str, attr: str }
+    Xpath { expr: str }
+    AudioMeta
+    Jsonata { expr: str }
+    Rake { top: u64 }
+    Template { tmpl: str, delim: str }
+    FlowLabel { label: str }
+    FlowJump { label: str, pat: str, invert: bool, max_jumps: u64 }
+    FlowReg { pat: str, group: u64 }
+    FlowRet
+    Affine { a: i64, b: i64, decode: bool }
+    Bacon { decode: bool, mode26: bool, ch0: u8, ch1: u8 }
+    Bifid { key: str, period: u64, decode: bool }
+    CaesarBox { height: u64, decode: bool }
+    Cetacean { decode: bool }
+    Ls47 { key: str, decode: bool }
+    Rot13Brute { top: u64 }
+    Rot8000
+    Ror13Hash { utf16: bool, upper: bool }
+    Substitute { plain_a: str, cipher_a: str, decode: bool }
+    Prng { len: u64, fmt: str }
+    Ascon { key: str, kf: KeyFormat, iv: str, aad: str, decrypt: bool }
+    Cs2 { key: str, kf: KeyFormat, iv: str, rounds: u64, decrypt: bool }
+    SymP2 { alg: str, key: str, kf: KeyFormat, iv: str, cbc: bool, decrypt: bool, no_pad: bool, eff_bits: u64 }
+    Bcrypt { cost: u64, salt: str }
+    BcryptCmp { password: str }
+    Scrypt { salt: str, n: u64, r: u64, p: u64, len: u64 }
+    Argon2 { salt: str, variant: str, mem: u64, iter: u64, par: u64, len: u64 }
+    Argon2Cmp { password: str }
+    RandPrime { bits: u64, hex_out: bool }
+    EcdsaSig { to_der: bool }
+    PgpKey
+    PubFromPriv
+    RsaKeygen { bits: u64 }
+    Rsa { key_path: str, decrypt: bool, raw_mode: bool }
+    EcdsaKeygen
+    Hassh { server: bool }
+    Ja3s
+    Ja4s
+    LzmaCompress
+    LzStringCompress { b64: bool }
+    Crc { alg: str }
+    Fletcher { bits: u64 }
+    AllChecksums
+    Parity { odd: bool }
+    Cmac { key: str, kf: KeyFormat }
+    AsconMac { key: str, kf: KeyFormat }
+    HmacExt { algo: str, key: str, kf: KeyFormat }
+    P2Hash { algo: str }
     Strings { opts: StringsOptions }
     Hexdump { opts: HexdumpOptions }
     Magic { opts: MagicOptions }
@@ -140,7 +232,7 @@ pub struct RecipeStep {
     pub op: Op
 }
 
-pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
     match op {
         .ToHex(opts) => to_hex(input, opts),
         .FromHex(opts) => from_hex(input, opts)?,
@@ -292,6 +384,128 @@ pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random } fails {
             }
             out.into_vec()
         }
+        .SmartAscii => run_smart_ascii(input)?,
+        .UniEscape(opts) => run_uni_escape(input, opts)?,
+        .Bcd(opts) => run_bcd(input, opts)?,
+        .Braille { decode } => run_braille(input, decode)?,
+        .Modhex { decode } => run_modhex(input, decode)?,
+        .Rison { decode } => run_rison(input, decode)?,
+        .Txt2Int { decode, little_endian, hex_out } => run_txt2int(input, decode, little_endian, hex_out)?,
+        .Amf { decode, amf3 } => run_amf(input, decode, amf3)?,
+        .Avro2Json => run_avro_to_json(input)?,
+        .Leet { level } => run_leet(input, level),
+        .Nato { decode } => run_nato(input, decode)?,
+        .Unaccent => run_unaccent(input)?,
+        .UniFmt { style } => run_uni_fmt(input, style)?,
+        .AltCaps => run_altcaps(input),
+        .SwapCase => run_swapcase(input),
+        .AllCasings { max_out } => run_all_casings(input, max_out)?,
+        .AlphaRange { sep } => run_alpha_range(input, sep)?,
+        .PadLines { width, ch, right } => run_pad_lines(input, width, ch, right)?,
+        .FileTree => run_filetree(input)?,
+        .Fuzzy { query, top } => run_fuzzy(input, query, top)?,
+        .CiRegex { decode } => run_ci_regex(input, decode)?,
+        .UnitConvert { kind, from_u, to_u } => run_unit_convert(input, kind, from_u, to_u)?,
+        .Coords { to_fmt } => run_coords(input, to_fmt)?,
+        .CaseConv { mode } => run_case_conv(input, mode)?,
+        .BsonEncode => run_bson_encode(input)?,
+        .PhpSerialize => run_php_serialize(input)?,
+        .CssFmt { minify } => run_css_fmt(input, minify)?,
+        .JsMinify => run_js_minify(input)?,
+        .JsParse => run_js_parse(input)?,
+        .CodeBeautify => run_code_beautify(input)?,
+        .SqlFmt { minify } => run_sql_fmt(input, minify)?,
+        .XmlMinify => run_xml_minify(input)?,
+        .Arith { op: arith_op } => run_arith(input, arith_op)?,
+        .SetOp { op: set_op, other } => run_set_op(input, set_op, other)?,
+        .Cartesian { other, sep } => run_cartesian(input, other, sep)?,
+        .PowerSet { sep } => run_powerset(input, sep)?,
+        .NumTheory { op: nt_op, mod_arg, exp_arg } => run_numtheory(input, nt_op, mod_arg, exp_arg)?,
+        .Hotp { counter, digits } => run_hotp(input, counter, digits)?,
+        .Haversine { unit } => run_haversine(input, unit)?,
+        .RandInt { lo, hi, count } => run_rand_int(lo, hi, count)?,
+        .Now { unit } => run_now(unit)?,
+        .ParseTimeFmt { fmt } => run_parse_datetime_fmt(input, fmt)?,
+        .UnixToFiletime => run_unix_to_filetime(input)?,
+        .CssSelector { selector, attr } => run_css_selector(input, selector, attr)?,
+        .Xpath { expr } => run_xpath(input, expr)?,
+        .AudioMeta => run_audio_meta(input),
+        .Jsonata { expr } => run_jsonata(input, expr)?,
+        .Rake { top } => run_rake(input, top)?,
+        .Template { tmpl, delim } => run_template(input, tmpl, delim)?,
+        .FlowLabel { .. } | .FlowJump { .. } | .FlowReg { .. } | .FlowRet => {
+            let v: Vec<u8> = []; for i in 0..input.len() { v.push(input[i]) }; v
+        }
+        .Affine { a, b, decode } => run_affine(input, a, b, decode)?,
+        .Bacon { decode, mode26, ch0, ch1 } => run_bacon(input, decode, mode26, ch0, ch1),
+        .Bifid { key, period, decode } => run_bifid(input, key, period, decode),
+        .CaesarBox { height, decode } => run_caesar_box(input, height, decode)?,
+        .Cetacean { decode } => run_cetacean(input, decode)?,
+        .Ls47 { key, decode } => run_ls47(input, key, decode)?,
+        .Rot13Brute { top } => run_rot13_brute(input, top),
+        .Rot8000 => run_rot8000(input)?,
+        .Ror13Hash { utf16, upper } => run_ror13_hash(input, utf16, upper)?,
+        .Substitute { plain_a, cipher_a, decode } => run_substitute(input, plain_a, cipher_a, decode)?,
+        .Prng { len, fmt } => run_prng(len, fmt)?,
+        .Ascon { key, kf, iv, aad, decrypt } => {
+            let kr = decode_key_any(key, kf, "ascon")?
+            let nr = from_hex(iv, HexDecodeOptions { delimiter: .Auto })?
+            run_ascon(input, kr, nr, std.bytes.of_str(aad), decrypt)?
+        }
+        .Cs2 { key, kf, iv, rounds, decrypt } => {
+            let kr = decode_key_any(key, kf, "cs2")?
+            let nr: Vec<u8> = if iv.is_empty() { [] } else { from_hex(iv, HexDecodeOptions { delimiter: .Auto })? }
+            run_ciphersaber2(input, kr, nr, rounds, decrypt)?
+        }
+        .SymP2 { alg, key, kf, iv, cbc, decrypt, no_pad, eff_bits } => {
+            let kr = decode_key_any(key, kf, alg)?
+            let ir: Vec<u8> = if iv.is_empty() { [] } else { from_hex(iv, HexDecodeOptions { delimiter: .Auto })? }
+            let fl = BlockCipherFlags { cbc, decrypt, no_pad }
+            match alg {
+                "gost" => run_gost(input, kr, ir, fl)?,
+                "present" => run_present(input, kr, ir, fl)?,
+                "rabbit" => run_rabbit(input, kr, ir)?,
+                "rc2" => run_rc2(input, kr, ir, eff_bits, fl)?,
+                "rc6" => run_rc6(input, kr, ir, fl)?,
+                "sm4" => run_sm4(input, kr, ir, fl)?,
+                "twofish" => run_twofish(input, kr, ir, fl)?,
+                _ => fail usage_err("unknown cipher '$alg'"),
+            }
+        }
+        .Bcrypt { cost, salt } => run_bcrypt(input, cost, salt)?,
+        .BcryptCmp { password } => run_bcrypt_compare(input, password)?,
+        .Scrypt { salt, n, r, p, len } => run_scrypt(input, std.bytes.of_str(salt), n, r, p, len)?,
+        .Argon2 { salt, variant, mem, iter, par, len } => run_argon2(input, std.bytes.of_str(salt), variant, mem.to_u32(), iter.to_u32(), par.to_u32(), len)?,
+        .Argon2Cmp { password } => run_argon2_compare(input, password)?,
+        .RandPrime { bits, hex_out } => run_rand_prime(bits, hex_out)?,
+        .EcdsaSig { to_der } => run_ecdsa_sig_conv(input, to_der)?,
+        .PgpKey => run_pgp_key(input)?,
+        .PubFromPriv => run_pub_from_priv(input)?,
+        .RsaKeygen { bits } => run_rsa_keygen(bits)?,
+        .Rsa { key_path, decrypt, raw_mode } => run_rsa(input, std.bytes.of_str(key_path), decrypt, raw_mode)?,
+        .EcdsaKeygen => run_ecdsa_keygen()?,
+        .Hassh { server } => run_hassh(input, server)?,
+        .Ja3s => run_ja3s(input)?,
+        .Ja4s => run_ja4s(input)?,
+        .LzmaCompress => run_lzma_compress(input),
+        .LzStringCompress { b64 } => run_lzstring_compress(input, b64)?,
+        .Crc { alg } => run_crc(input, alg)?,
+        .Fletcher { bits } => run_fletcher(input, bits),
+        .AllChecksums => run_all_checksums(input),
+        .Parity { odd } => run_parity(input, odd),
+        .Cmac { key, kf } => {
+            let kr = decode_key_any(key, kf, "cmac")?
+            run_cmac(input, kr)?
+        }
+        .AsconMac { key, kf } => {
+            let kr = decode_key_any(key, kf, "ascon-mac")?
+            run_ascon_mac(input, kr)?
+        }
+        .HmacExt { algo, key, kf } => {
+            let kr = decode_key_any(key, kf, "hmac-ext")?
+            run_hmac_ext(input, kr, algo)?
+        }
+        .P2Hash { algo } => run_p2_hash(input, algo)?,
         .Strings(opts) => run_strings(input, opts),
         .Hexdump(opts) => run_hexdump(input, opts)?,
         .Magic(opts) => run_magic(input, opts),
@@ -408,11 +622,84 @@ pub fn parse_recipe(recipe: str) -> Vec<RecipeStep> fails { ChefError } {
     steps
 }
 
-/// Executes a parsed pipeline step by step.
-pub fn bake_steps(steps: [RecipeStep], move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
-    let data = move input
-    for step in steps {
-        data = apply_op(step.op, data)?
+/// Executes a parsed pipeline step by step with flow control (`label`, `jump`, `cjump`, `reg`, `ret`).
+pub fn bake_steps(steps: [RecipeStep], move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
+    bake_steps_inner(steps, move input, false)?.0
+}
+
+pub fn bake_steps_trace(steps: [RecipeStep], move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ChefError } {
+    let res = bake_steps_inner(steps, move input, true)?
+    for line in res.1 {
+        std.sys.Stdio.eprintln(line)
     }
-    data
+    res.0
+}
+
+priv fn flow_regex_matches(data: [u8], pat: str) -> Option<str> fails { ChefError } {
+    let m = try {
+        regex.Matcher.compile(pat, regex.CompileOptions { unicode: false, budget: .Runtime })?
+    } catch {
+        regex.Refused { .. } => fail chef_err("invalid flow control regex '$pat'"),
+    }
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    m.find_all_bytes_into(data, mut spans)
+    if std.buf.len(spans) == 0 { return .None }
+    let sp = std.buf.get(spans, 0)
+    .Some(std.text.from_utf8_lossy(data[sp.lo..sp.hi]))
+}
+
+priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) -> (Vec<u8>, Vec<str>) needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
+    let labels: Map<str, u64> = Map.new()
+    for i in 0..steps.len() {
+        match steps[i].op {
+            .FlowLabel { label } => if !label.is_empty() { labels.insert(label.clone(), i) },
+            _ => {}
+        }
+    }
+    let jump_counts: Map<u64, u64> = Map.new()
+    let logs: Vec<str> = []
+    let data = move input
+    let pc: u64 = 0
+    while pc < steps.len() {
+        let step = steps[pc]
+        match step.op {
+            .FlowLabel { .. } => { pc += 1 }
+            .FlowRet => { break }
+            .FlowReg { pat, group } => {
+                let _g = group
+                if !pat.is_empty() {
+                    if flow_regex_matches(data, pat)? is .Some(hit) {
+                        if trace { logs.push("[${pc + 1}/${steps.len()}] reg: '$hit'") }
+                    }
+                }
+                pc += 1
+            }
+            .FlowJump { label, pat, invert, max_jumps } => {
+                let cond = if pat.is_empty() {
+                    true
+                } else {
+                    let matched = flow_regex_matches(data, pat)? is .Some(_)
+                    if invert { !matched } else { matched }
+                }
+                let taken = jump_counts.lookup(pc) ?? 0
+                if cond && taken < max_jumps {
+                    let .Some(target) = labels.lookup(label) else {
+                        fail chef_err("jump target label '$label' not found")
+                    }
+                    jump_counts.insert(pc, taken + 1)
+                    if trace { logs.push("[${pc + 1}/${steps.len()}] jump -> $label (${taken + 1}/$max_jumps)") }
+                    pc = target + 1
+                } else {
+                    pc += 1
+                }
+            }
+            _ => {
+                let before = data.len()
+                data = apply_op(step.op, data)?
+                if trace { logs.push("[${pc + 1}/${steps.len()}] ${step.name}: $before B -> ${data.len()} B") }
+                pc += 1
+            }
+        }
+    }
+    (data, logs)
 }

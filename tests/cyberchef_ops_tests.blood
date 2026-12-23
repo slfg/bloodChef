@@ -141,7 +141,7 @@ test "escape and unescape handle hex, unicode, surrogates, and octal" {
 }
 
 test "recipe chains new cyberchef ops together" {
-    provide { std.sys.Random.Fixed } {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let s1 = parse_recipe("unescape | rc4 -k Secret --kf utf8 | hex -u")?
         let r1 = bake_steps(s1, b"Attack\\x20at\\x20dawn")?
         assert std.text.from_utf8(r1)? == "45A01F645FC35B383552544B9BF5"

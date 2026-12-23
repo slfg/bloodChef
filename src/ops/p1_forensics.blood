@@ -390,7 +390,7 @@ priv fn php_parse_val(s: str, mut pos: u64, mut out: std.bytes.Bytes) fails { Ch
 }
 
 /// Runs a sub-recipe independently on each input line (CyberChef Fork/Merge).
-pub fn run_fork(input: [u8], sub_recipe: str, delim: str) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+pub fn run_fork(input: [u8], sub_recipe: str, delim: str) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
     let steps = parse_recipe(sub_recipe)?
     let text = std.text.from_utf8_lossy(input)
     let parts = if delim == "\n" { text.lines() } else { text.split(delim) }
@@ -405,7 +405,7 @@ pub fn run_fork(input: [u8], sub_recipe: str, delim: str) -> Vec<u8> needs { std
 }
 
 /// Applies a sub-recipe in-place to every regex match (CyberChef Subsection).
-pub fn run_subsection(input: [u8], pat: str, sub_recipe: str) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+pub fn run_subsection(input: [u8], pat: str, sub_recipe: str) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
     let steps = parse_recipe(sub_recipe)?
     let m = try {
         regex.Matcher.compile(pat, regex.CompileOptions {

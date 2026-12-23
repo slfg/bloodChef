@@ -1,0 +1,716 @@
+namespace bloodchef
+
+// === Date / Time P2 (3 ops) + Extractors P2 (6 ops) ===
+
+/// Returns current wall-clock UTC time via std.sys.Clock.
+pub fn run_now(unit: str) -> Vec<u8> needs { std.sys.Clock } fails { ChefError } {
+    let ts = std.sys.Clock.wall()
+    let ns = ts.ns
+    let secs = ns / 1_000_000_000
+    let ms = ns / 1_000_000
+    let us = ns / 1_000
+    let ft = (secs + 11_644_473_600) * 10_000_000 + (ns % 1_000_000_000) / 100
+    let s = match to_lower_ascii(unit) {
+        "s" | "sec" | "unix" => "$secs\n",
+        "ms" => "$ms\n",
+        "us" => "$us\n",
+        "ns" => "$ns\n",
+        "filetime" | "ft" => "$ft\n",
+        "rfc3339" | "iso" | "" => "${std.time.format_rfc3339(ts)}\n",
+        _ => fail usage_err("unknown time unit '$unit' (rfc3339, s, ms, us, ns, filetime)"),
+    }
+    std.bytes.of_str(s)
+}
+
+priv fn parse_digits(s: str, mut pos: u64, count: u64) -> Option<i64> {
+    if pos + count > s.len() { return .None }
+    let v: i64 = 0
+    for _ in 0..count {
+        let c = s.byte(pos)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+        pos += 1
+    }
+    .Some(v)
+}
+
+priv fn month_from_name(s: str) -> Option<u8> {
+    match to_lower_ascii(s) {
+        "jan" | "january" => .Some(1), "feb" | "february" => .Some(2), "mar" | "march" => .Some(3),
+        "apr" | "april" => .Some(4), "may" => .Some(5), "jun" | "june" => .Some(6),
+        "jul" | "july" => .Some(7), "aug" | "august" => .Some(8), "sep" | "september" => .Some(9),
+        "oct" | "october" => .Some(10), "nov" | "november" => .Some(11), "dec" | "december" => .Some(12),
+        _ => .None,
+    }
+}
+
+/// Parses a datetime string using a custom strptime format (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%z`).
+pub fn run_parse_datetime_fmt(input: [u8], fmt: str) -> Vec<u8> fails { ChefError } {
+    let s = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("parse-time expects UTF-8") }).trim()
+    let yr: i64 = 1970; let mo: i64 = 1; let dy: i64 = 1
+    let hr: i64 = 0; let mn: i64 = 0; let sc: i64 = 0
+    let tz_off: i64 = 0
+    let fi: u64 = 0; let si: u64 = 0
+    while fi < fmt.len() {
+        let fc = fmt.byte(fi)
+        if fc == '%' && fi + 1 < fmt.len() {
+            let tok = fmt.byte(fi + 1); fi += 2
+            match tok {
+                'Y' => { let .Some(v) = parse_digits(s, mut si, 4) else { fail chef_err("expected 4-digit year at byte $si") }; yr = v }
+                'm' => { let .Some(v) = parse_digits(s, mut si, 2) else { fail chef_err("expected 2-digit month at byte $si") }; mo = v }
+                'd' => { let .Some(v) = parse_digits(s, mut si, 2) else { fail chef_err("expected 2-digit day at byte $si") }; dy = v }
+                'H' => { let .Some(v) = parse_digits(s, mut si, 2) else { fail chef_err("expected 2-digit hour at byte $si") }; hr = v }
+                'M' => { let .Some(v) = parse_digits(s, mut si, 2) else { fail chef_err("expected 2-digit minute at byte $si") }; mn = v }
+                'S' => { let .Some(v) = parse_digits(s, mut si, 2) else { fail chef_err("expected 2-digit second at byte $si") }; sc = v }
+                'b' | 'B' => {
+                    let st = si
+                    while si < s.len() && ((s.byte(si) >= 'A' && s.byte(si) <= 'Z') || (s.byte(si) >= 'a' && s.byte(si) <= 'z')) { si += 1 }
+                    let .Some(m) = month_from_name(s[st..si]) else { fail chef_err("invalid month name") }
+                    mo = m.to_i64()
+                }
+                'z' => {
+                    if si < s.len() && s.byte(si) == 'Z' { si += 1; tz_off = 0 }
+                    else if si + 5 <= s.len() && (s.byte(si) == '+' || s.byte(si) == '-') {
+                        let sign: i64 = if s.byte(si) == '-' { -1 } else { 1 }; si += 1
+                        let .Some(oh) = parse_digits(s, mut si, 2) else { fail chef_err("bad tz hour") }
+                        if si < s.len() && s.byte(si) == ':' { si += 1 }
+                        let .Some(om) = parse_digits(s, mut si, 2) else { fail chef_err("bad tz minute") }
+                        tz_off = sign * (oh * 3600 + om * 60)
+                    } else { fail chef_err("bad timezone offset") }
+                }
+                '%' => { if si >= s.len() || s.byte(si) != '%' { fail chef_err("expected literal '%'") }; si += 1 }
+                _ => fail usage_err("unsupported format token '%${fmt[(fi - 1)..fi]}'"),
+            }
+        } else {
+            if si >= s.len() || s.byte(si) != fc { fail chef_err("format mismatch at byte $si") }
+            fi += 1; si += 1
+        }
+    }
+    let mo_opt = std.time.Month.check(mo.to_u8())
+    let dy_opt = std.time.Day.check(dy.to_u8())
+    let .Some(month) = mo_opt else { fail chef_err("invalid month $mo") }
+    let .Some(day) = dy_opt else { fail chef_err("invalid day $dy") }
+    let d = try { std.time.date(yr.to_i32(), month, day)? } catch { std.Malformed { .. } => fail chef_err("invalid calendar date $yr-$mo-$dy") }
+    let days = std.time.days_from_civil(d)
+    let secs = days * 86400 + hr * 3600 + mn * 60 + sc - tz_off
+    let ns = secs * 1_000_000_000
+    let ft = (secs + 11_644_473_600) * 10_000_000
+    let rfc = std.time.format_rfc3339(std.time.Timestamp { ns })
+    std.bytes.of_str("utc:      $rfc\nepoch_s:  $secs\nfiletime: $ft\n")
+}
+
+/// Converts UNIX epoch seconds (or auto-detected timestamp) directly to Windows FILETIME integer.
+pub fn run_unix_to_filetime(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("to-filetime expects UTF-8 integer") }).trim()
+    let n = parse_i64_arg(raw, "timestamp")?
+    let ft = (n + 11_644_473_600) * 10_000_000
+    std.bytes.of_str("$ft\n")
+}
+
+// === Lightweight XML/HTML DOM for CSS Selector & XPath ===
+struct DomNode {
+    tag: str
+    attrs_k: Vec<str>
+    attrs_v: Vec<str>
+    text: str
+    parent: i64
+    raw_open: str
+}
+
+priv fn dom_is_void(tag: str) -> bool {
+    match tag { "br" | "hr" | "img" | "input" | "meta" | "link" | "area" | "base" | "col" | "embed" | "source" | "wbr" => true, _ => false }
+}
+
+priv fn parse_dom(s: str, html_mode: bool) -> Vec<DomNode> {
+    let nodes: Vec<DomNode> = []
+    let stack: Vec<i64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '<' {
+            if i + 4 <= s.len() && s[i..(i + 4)] == "<!--" {
+                let e = i + 4
+                while e + 3 <= s.len() && s[e..(e + 3)] != "-->" { e += 1 }
+                i = if e + 3 <= s.len() { e + 3 } else { s.len() }
+                continue
+            }
+            if i + 2 <= s.len() && (s.byte(i + 1) == '!' || s.byte(i + 1) == '?') {
+                while i < s.len() && s.byte(i) != '>' { i += 1 }
+                if i < s.len() { i += 1 }
+                continue
+            }
+            if i + 2 <= s.len() && s.byte(i + 1) == '/' {
+                i += 2
+                let st = i; while i < s.len() && s.byte(i) != '>' && !is_ascii_ws(s.byte(i)) { i += 1 }
+                let cname = to_lower_ascii(s[st..i])
+                while i < s.len() && s.byte(i) != '>' { i += 1 }
+                if i < s.len() { i += 1 }
+                while stack.len() > 0 {
+                    let top = stack.pop() ?? -1
+                    if top >= 0 && nodes[top.to_u64()].tag == cname { break }
+                }
+                continue
+            }
+            let raw_st = i
+            i += 1
+            let tst = i
+            while i < s.len() && !is_ascii_ws(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+            let tag = if html_mode { to_lower_ascii(s[tst..i]) } else { s[tst..i].clone() }
+            let ak: Vec<str> = []; let av: Vec<str> = []
+            let self_close = false
+            while i < s.len() {
+                while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1 }
+                if i >= s.len() { break }
+                if s.byte(i) == '>' { i += 1; break }
+                if s.byte(i) == '/' { self_close = true; i += 1; continue }
+                let kst = i
+                while i < s.len() && !is_ascii_ws(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+                let key = if html_mode { to_lower_ascii(s[kst..i]) } else { s[kst..i].clone() }
+                while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1 }
+                let val = ""
+                if i < s.len() && s.byte(i) == '=' {
+                    i += 1
+                    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1 }
+                    if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                        let q = s.byte(i); i += 1
+                        let vst = i
+                        while i < s.len() && s.byte(i) != q { i += 1 }
+                        val = s[vst..i].clone()
+                        if i < s.len() { i += 1 }
+                    } else {
+                        let vst = i
+                        while i < s.len() && !is_ascii_ws(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                        val = s[vst..i].clone()
+                    }
+                }
+                if !key.is_empty() { ak.push(key); av.push(val) }
+            }
+            let parent: i64 = if stack.len() > 0 { stack[stack.len() - 1] } else { -1 }
+            let idx = nodes.len().to_i64()
+            nodes.push(DomNode { tag: tag.clone(), attrs_k: ak, attrs_v: av, text: "", parent, raw_open: s[raw_st..i].clone() })
+            if !self_close && !(html_mode && dom_is_void(tag)) { stack.push(idx) }
+        } else {
+            let st = i; while i < s.len() && s.byte(i) != '<' { i += 1 }
+            let txt = s[st..i]
+            if stack.len() > 0 {
+                let top = stack[stack.len() - 1].to_u64()
+                nodes[top].text.push(txt)
+            }
+        }
+    }
+    nodes
+}
+
+priv fn dom_attr(n: DomNode, name: str) -> Option<str> {
+    for i in 0..n.attrs_k.len() { if n.attrs_k[i] == name { return .Some(n.attrs_v[i].clone()) } }
+    .None
+}
+
+priv fn dom_has_class(n: DomNode, cls: str) -> bool {
+    let .Some(c) = dom_attr(n, "class") else { return false }
+    for part in c.split(" ") { if part.trim() == cls { return true } }
+    false
+}
+
+priv fn css_match_simple(n: DomNode, sel: str) -> bool {
+    let s = sel.trim()
+    if s.is_empty() { return false }
+    if s == "*" { return true }
+    let i: u64 = 0
+    let tag_ok = true
+    if s.byte(0) != '#' && s.byte(0) != '.' && s.byte(0) != '[' {
+        let st = i
+        while i < s.len() && s.byte(i) != '#' && s.byte(i) != '.' && s.byte(i) != '[' { i += 1 }
+        let want = to_lower_ascii(s[st..i])
+        if want != "*" && n.tag != want { tag_ok = false }
+    }
+    if !tag_ok { return false }
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '#' {
+            i += 1; let st = i
+            while i < s.len() && s.byte(i) != '#' && s.byte(i) != '.' && s.byte(i) != '[' { i += 1 }
+            if (dom_attr(n, "id") ?? "") != s[st..i] { return false }
+        } else if c == '.' {
+            i += 1; let st = i
+            while i < s.len() && s.byte(i) != '#' && s.byte(i) != '.' && s.byte(i) != '[' { i += 1 }
+            if !dom_has_class(n, s[st..i]) { return false }
+        } else if c == '[' {
+            i += 1; let st = i
+            while i < s.len() && s.byte(i) != ']' { i += 1 }
+            let expr = s[st..i].trim()
+            if i < s.len() { i += 1 }
+            if (try expr.find("=")) is .Ok(eq) {
+                let lhs = expr[0..eq].trim()
+                let rhs = expr[(eq + 1)..expr.len()].trim().replace("\"", "").replace("'", "")
+                let op = "="
+                if lhs.ends_with("*") { op = "*="; lhs = lhs[0..(lhs.len() - 1)].trim() }
+                else if lhs.ends_with("^") { op = "^="; lhs = lhs[0..(lhs.len() - 1)].trim() }
+                else if lhs.ends_with("$") { op = "$="; lhs = lhs[0..(lhs.len() - 1)].trim() }
+                let .Some(av) = dom_attr(n, to_lower_ascii(lhs)) else { return false }
+                match op {
+                    "=" => if av != rhs { return false },
+                    "*=" => if !av.contains(rhs) { return false },
+                    "^=" => if !av.starts_with(rhs) { return false },
+                    "$=" => if !av.ends_with(rhs) { return false },
+                    _ => {}
+                }
+            } else {
+                if dom_attr(n, to_lower_ascii(expr)) is .None { return false }
+            }
+        } else { i += 1 }
+    }
+    true
+}
+
+priv fn dom_is_desc(nodes: [DomNode], idx: u64, want_sel: str, direct: bool) -> bool {
+    let p = nodes[idx].parent
+    while p >= 0 {
+        if css_match_simple(nodes[p.to_u64()], want_sel) { return true }
+        if direct { return false }
+        p = nodes[p.to_u64()].parent
+    }
+    false
+}
+
+/// CSS selector extractor over HTML/XML (tag, #id, .class, [attr*=val], descendant & child `>`).
+pub fn run_css_selector(input: [u8], selector: str, attr: str) -> Vec<u8> fails { ChefError } {
+    if selector.is_empty() { fail usage_err("css-sel requires a selector") }
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("css-sel expects UTF-8") }
+    let nodes = parse_dom(s, true)
+    let out = std.bytes.Bytes.new()
+    for grp in selector.split(",") {
+        let g = grp.trim().replace(">", " > ")
+        let parts: Vec<str> = []
+        for t in g.split(" ") { let x = t.trim(); if !x.is_empty() { parts.push(x) } }
+        if parts.len() == 0 { continue }
+        let target_sel = parts[parts.len() - 1]
+        for ni in 0..nodes.len() {
+            if !css_match_simple(nodes[ni], target_sel) { continue }
+            let ok = true
+            let cur_idx = ni
+            let pi = parts.len() - 1
+            while pi > 0 {
+                pi -= 1
+                let direct = false
+                if parts[pi] == ">" {
+                    direct = true
+                    if pi == 0 { break }
+                    pi -= 1
+                }
+                if !dom_is_desc(nodes, cur_idx, parts[pi], direct) { ok = false; break }
+                // walk up to matched ancestor for next step
+                let p = nodes[cur_idx].parent
+                while p >= 0 && !css_match_simple(nodes[p.to_u64()], parts[pi]) { p = nodes[p.to_u64()].parent }
+                if p < 0 { ok = false; break }
+                cur_idx = p.to_u64()
+            }
+            if ok {
+                if !attr.is_empty() {
+                    if dom_attr(nodes[ni], to_lower_ascii(attr)) is .Some(v) { out.push_str(v); out.push_byte('\n') }
+                } else {
+                    out.push_str(nodes[ni].text.trim()); out.push_byte('\n')
+                }
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// Lightweight XPath extractor (`/a/b`, `//item[@id='1']`, `@attr`, `text()`, `[n]`, `[contains(.,'x')]`).
+pub fn run_xpath(input: [u8], expr: str) -> Vec<u8> fails { ChefError } {
+    if expr.is_empty() { fail usage_err("xpath requires an expression") }
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("xpath expects UTF-8") }
+    let nodes = parse_dom(s, false)
+    let want_text = expr.ends_with("/text()")
+    let e = if want_text { expr[0..(expr.len() - 7)].clone() } else { expr.clone() }
+    let want_attr = ""
+    if (try e.find("/@")) is .Ok(ai) {
+        want_attr = e[(ai + 2)..e.len()].clone()
+        e = e[0..ai].clone()
+    }
+    let steps = e.split("/")
+    let last = ""
+    for st in steps { if !st.trim().is_empty() { last = st.trim() } }
+    let tag_want = last.clone()
+    let pred = ""
+    if (try last.find("[")) is .Ok(bi) && last.ends_with("]") {
+        tag_want = last[0..bi].clone()
+        pred = last[(bi + 1)..(last.len() - 1)].trim()
+    }
+    let out = std.bytes.Bytes.new()
+    let match_num: u64 = 0
+    for ni in 0..nodes.len() {
+        let n = nodes[ni]
+        if tag_want != "*" && !tag_want.is_empty() && n.tag != tag_want { continue }
+        match_num += 1
+        if !pred.is_empty() {
+            let idx_opt: Option<u64> = try std.num.parse_u64(pred)
+            if idx_opt is .Some(idx) {
+                if match_num != idx { continue }
+            } else if pred.starts_with("@") {
+                if (try pred.find("=")) is .Ok(eq) {
+                    let k = pred[1..eq].trim()
+                    let v = pred[(eq + 1)..pred.len()].trim().replace("'", "").replace("\"", "")
+                    if (dom_attr(n, k) ?? "") != v { continue }
+                } else {
+                    if dom_attr(n, pred[1..pred.len()]) is .None { continue }
+                }
+            } else if pred.starts_with("contains(.,") && pred.ends_with(")") {
+                let needle = pred[11..(pred.len() - 1)].trim().replace("'", "").replace("\"", "")
+                if !n.text.contains(needle) { continue }
+            }
+        }
+        if !want_attr.is_empty() {
+            if dom_attr(n, want_attr) is .Some(v) { out.push_str(v); out.push_byte('\n') }
+        } else {
+            out.push_str(n.text.trim()); out.push_byte('\n')
+        }
+    }
+    out.into_vec()
+}
+
+// === Audio Metadata Extractor (WAV/FLAC/OGG/MP3/M4A) ===
+priv fn u32_le_a(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64() | (b[pos + 1].to_u64() << 8) | (b[pos + 2].to_u64() << 16) | (b[pos + 3].to_u64() << 24)
+}
+priv fn u16_le_a(b: [u8], pos: u64) -> u64 { b[pos].to_u64() | (b[pos + 1].to_u64() << 8) }
+priv fn u32_be_a(b: [u8], pos: u64) -> u64 {
+    (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+}
+
+pub fn run_audio_meta(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if input.len() >= 12 && std.text.from_utf8_lossy(input[0..4]) == "RIFF" && std.text.from_utf8_lossy(input[8..12]) == "WAVE" {
+        out.push_str("format: WAV (RIFF/WAVE)\n")
+        let pos: u64 = 12
+        while pos + 8 <= input.len() {
+            let cid = std.text.from_utf8_lossy(input[pos..(pos + 4)])
+            let csz = u32_le_a(input, pos + 4)
+            pos += 8
+            if pos + csz > input.len() { break }
+            if cid == "fmt " && csz >= 16 {
+                let afmt = u16_le_a(input, pos)
+                let ch = u16_le_a(input, pos + 2)
+                let sr = u32_le_a(input, pos + 4)
+                let bps = u16_le_a(input, pos + 14)
+                let cname = match afmt { 1 => "PCM", 3 => "IEEE Float", 6 => "A-law", 7 => "mu-law", _ => "other" }
+                out.push_str("codec: $cname ($afmt)\nchannels: $ch\nsample_rate: $sr Hz\nbits_per_sample: $bps\n")
+            } else if cid == "data" {
+                out.push_str("data_bytes: $csz\n")
+            }
+            pos += csz + (csz & 1)
+        }
+        return out.into_vec()
+    }
+    if input.len() >= 42 && std.text.from_utf8_lossy(input[0..4]) == "fLaC" {
+        out.push_str("format: FLAC\n")
+        let pos: u64 = 4
+        while pos + 4 <= input.len() {
+            let hdr = input[pos]
+            let is_last = (hdr & 0x80) != 0
+            let btype = hdr & 0x7f
+            let blen = (input[pos + 1].to_u64() << 16) | (input[pos + 2].to_u64() << 8) | input[pos + 3].to_u64()
+            pos += 4
+            if pos + blen > input.len() { break }
+            if btype == 0 && blen >= 18 {
+                let sr = (input[pos + 10].to_u64() << 12) | (input[pos + 11].to_u64() << 4) | (input[pos + 12].to_u64() >> 4)
+                let ch = ((input[pos + 12] >> 1) & 0x07).to_u64() + 1
+                let bps = (((input[pos + 12] & 1).to_u64() << 4) | (input[pos + 13].to_u64() >> 4)) + 1
+                out.push_str("sample_rate: $sr Hz\nchannels: $ch\nbits_per_sample: $bps\n")
+            } else if btype == 4 && blen >= 8 {
+                let vp = pos
+                let vlen = u32_le_a(input, vp); vp += 4
+                if vp + vlen <= pos + blen {
+                    out.push_str("vendor: ${std.text.from_utf8_lossy(input[vp..(vp + vlen)])}\n")
+                    vp += vlen
+                    if vp + 4 <= pos + blen {
+                        let cnt = u32_le_a(input, vp); vp += 4
+                        for _ in 0..cnt {
+                            if vp + 4 > pos + blen { break }
+                            let l = u32_le_a(input, vp); vp += 4
+                            if vp + l > pos + blen { break }
+                            out.push_str("tag: ${std.text.from_utf8_lossy(input[vp..(vp + l)])}\n")
+                            vp += l
+                        }
+                    }
+                }
+            }
+            pos += blen
+            if is_last { break }
+        }
+        return out.into_vec()
+    }
+    if input.len() >= 12 && std.text.from_utf8_lossy(input[4..8]) == "ftyp" {
+        let brand = std.text.from_utf8_lossy(input[8..12])
+        out.push_str("format: MP4/M4A (ftyp=$brand)\nsize: ${input.len()} bytes\n")
+        return out.into_vec()
+    }
+    if input.len() >= 4 && std.text.from_utf8_lossy(input[0..4]) == "OggS" {
+        let serial = if input.len() >= 18 { u32_le_a(input, 14) } else { 0 }
+        out.push_str("format: OGG container\nserial: $serial\nsize: ${input.len()} bytes\n")
+        return out.into_vec()
+    }
+    // Fallback to existing ID3 extractor for MP3
+    run_extract_id3(input)
+}
+
+// === Jsonata Subset Query Engine ===
+priv fn jn_eval_field(v: JVal, field: str) -> Vec<JVal> {
+    let out: Vec<JVal> = []
+    match v {
+        .Obj { keys, vals } => {
+            if field == "*" { for val in vals { out.push(val.clone()) } }
+            else { for i in 0..keys.len() { if keys[i] == field { out.push(vals[i].clone()) } } }
+        }
+        .Arr { items } => {
+            for item in items {
+                for r in jn_eval_field(item, field) { out.push(r.clone()) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Evaluates a practical JSONata subset (paths, wildcards, indexes, `$sum`, `$count`, `$average`, `$min`, `$max`, `$keys`, `$uppercase`, `$lowercase`, `$reverse`, `$sort`).
+pub fn run_jsonata(input: [u8], expr: str) -> Vec<u8> fails { ChefError } {
+    let e = expr.trim()
+    if e.is_empty() { fail usage_err("jsonata requires an expression") }
+    let root = parse_json_ast(input)?
+    let fn_name = ""
+    let inner = e.clone()
+    if e.starts_with("$$") && (try e.find("(")) is .Ok(op) && e.ends_with(")") {
+        fn_name = e[0..op].clone()
+        inner = e[(op + 1)..(e.len() - 1)].trim()
+    }
+    let cur: Vec<JVal> = [root]
+    if !inner.is_empty() && inner != "$$" {
+        for seg_raw in inner.split(".") {
+            let seg = seg_raw.trim()
+            if seg.is_empty() || seg == "$$" { continue }
+            let idx_opt: Option<u64> = .None
+            if (try seg.find("[")) is .Ok(bi) && seg.ends_with("]") {
+                let id_s = seg[(bi + 1)..(seg.len() - 1)].trim()
+                let parsed_k: Option<u64> = try std.num.parse_u64(id_s)
+                if parsed_k is .Some(k) { idx_opt = .Some(k) }
+                seg = seg[0..bi].clone()
+            }
+            let next: Vec<JVal> = []
+            for item in cur {
+                let found: Vec<JVal> = if seg.is_empty() { [item.clone()] } else { jn_eval_field(item, seg) }
+                match idx_opt {
+                    .Some(k) => {
+                        for f in found {
+                            match f {
+                                .Arr { items } => if k < items.len() { next.push(items[k].clone()) },
+                                _ => {}
+                            }
+                        }
+                    }
+                    .None => for f in found { next.push(f.clone()) },
+                }
+            }
+            cur = next
+        }
+    }
+    // Flatten single array for aggregate functions
+    let vals: Vec<JVal> = []
+    if !fn_name.is_empty() {
+        for c in cur {
+            match c {
+                .Arr { items } => for it in items { vals.push(it.clone()) },
+                _ => vals.push(c.clone()),
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        match fn_name {
+            "$$count" => out.push_u64(vals.len()),
+            "$$sum" | "$$average" | "$$min" | "$$max" => {
+                let s: f64 = 0.0; let mn: f64 = 1.0e308; let mx: f64 = -1.0e308; let cnt: u64 = 0
+                for v in vals {
+                    match v {
+                        .Num { raw, .. } => if (try std.num.parse_f64(raw)) is .Ok(f) {
+                            s += f; if f < mn { mn = f }; if f > mx { mx = f }; cnt += 1
+                        },
+                        _ => {}
+                    }
+                }
+                let ans: f64 = match fn_name {
+                    "$$sum" => s,
+                    "$$average" => if cnt > 0 { s / cnt.to_f64() } else { 0.0 },
+                    "$$min" => if cnt > 0 { mn } else { 0.0 },
+                    _ => if cnt > 0 { mx } else { 0.0 },
+                }
+                out.push_str(fmt_num_clean(ans))
+            }
+            "$$keys" => {
+                let ks: Vec<str> = []
+                for v in vals { match v { .Obj { keys, .. } => for k in keys { ks.push(k.clone()) }, _ => {} } }
+                out.push_byte('[')
+                for i in 0..ks.len() { if i > 0 { out.push_byte(',') }; push_json_str(mut out, ks[i]) }
+                out.push_byte(']')
+            }
+            "$$uppercase" => {
+                let s = match vals.get_cloned(0) { .Some(.Str { v }) => to_upper_ascii(v), _ => "" }
+                push_json_str(mut out, s)
+            }
+            "$$lowercase" => {
+                let s = match vals.get_cloned(0) { .Some(.Str { v }) => to_lower_ascii(v), _ => "" }
+                push_json_str(mut out, s)
+            }
+            "$$reverse" => {
+                out.push_byte('[')
+                let i = vals.len()
+                let first = true
+                while i > 0 { i -= 1; if !first { out.push_byte(',') }; first = false; jval_to_json(vals[i], mut out) }
+                out.push_byte(']')
+            }
+            _ => fail usage_err("unsupported JSONata function '$fn_name'"),
+        }
+        out.push_byte('\n')
+        return out.into_vec()
+    }
+    let out = std.bytes.Bytes.new()
+    if cur.len() == 0 { out.push_str("null\n") }
+    else if cur.len() == 1 { jval_to_json(cur[0], mut out); out.push_byte('\n') }
+    else {
+        out.push_byte('[')
+        for i in 0..cur.len() { if i > 0 { out.push_byte(',') }; jval_to_json(cur[i], mut out) }
+        out.push_str("]\n")
+    }
+    out.into_vec()
+}
+
+// === RAKE (Rapid Automatic Keyword Extraction) ===
+priv fn is_stopword(w: str) -> bool {
+    match w {
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "by" | "for" | "from" | "has" | "he" |
+        "in" | "is" | "it" | "its" | "of" | "on" | "that" | "the" | "to" | "was" | "were" | "will" |
+        "with" | "this" | "but" | "not" | "or" | "if" | "then" | "than" | "so" | "no" | "do" | "we" |
+        "you" | "they" | "their" | "them" | "our" | "your" | "can" | "have" | "had" | "been" | "also" => true,
+        _ => false,
+    }
+}
+
+struct RakeScore { phrase: str, score: f64 }
+
+pub fn run_rake(input: [u8], top: u64) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("rake expects UTF-8") }
+    let phrases: Vec<Vec<str>> = []
+    let cur: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            word.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        } else {
+            if !word.is_empty() {
+                let w = word.into_str_lossy(); word = std.bytes.Bytes.new()
+                if is_stopword(w) { if cur.len() > 0 { phrases.push(move cur); cur = [] } }
+                else { cur.push(w) }
+            }
+            if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\n' {
+                if cur.len() > 0 { phrases.push(move cur); cur = [] }
+            }
+        }
+    }
+    if !word.is_empty() {
+        let w = word.into_str_lossy()
+        if !is_stopword(w) { cur.push(w) }
+    }
+    if cur.len() > 0 { phrases.push(move cur) }
+
+    let freq: Map<str, u64> = Map.new()
+    let deg: Map<str, u64> = Map.new()
+    for ph in phrases {
+        let d = ph.len() - 1
+        for w in ph {
+            freq.insert(w.clone(), (freq.lookup(w) ?? 0) + 1)
+            deg.insert(w.clone(), (deg.lookup(w) ?? 0) + d)
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let scores: Vec<RakeScore> = []
+    for ph in phrases {
+        let joined = std.text.join(ph, " ")
+        if !seen.insert(joined.clone()) { continue }
+        let sc: f64 = 0.0
+        for w in ph {
+            let f = (freq.lookup(w) ?? 1).to_f64()
+            let dg = (deg.lookup(w) ?? 0).to_f64() + f
+            sc += dg / f
+        }
+        scores.push(RakeScore { phrase: joined, score: sc })
+    }
+    scores.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.phrase.cmp(b.phrase) }
+    }
+    let lim = if top == 0 || top > scores.len() { scores.len() } else { top }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lim {
+        out.push_str("${format_fixed(scores[i].score, 2)}\t${scores[i].phrase}\n")
+    }
+    out.into_vec()
+}
+
+// === Template Interpolation (`{0}`, `{name}`, `{line}`) ===
+priv fn tmpl_render(tmpl: str, fields: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < tmpl.len() {
+        let b = tmpl.byte(i)
+        if b == '{' {
+            let j = i + 1
+            while j < tmpl.len() && tmpl.byte(j) != '}' { j += 1 }
+            if j < tmpl.len() && tmpl.byte(j) == '}' {
+                let key = tmpl[(i + 1)..j]
+                match fields.lookup(key) {
+                    .Some(v) => out.push_str(v),
+                    .None => out.push_str(tmpl[i..(j + 1)]),
+                }
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(b); i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn run_template(input: [u8], tmpl: str, delim: str) -> Vec<u8> fails { ChefError } {
+    if tmpl.is_empty() { fail usage_err("template requires a template string") }
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("template expects UTF-8") }
+    if text.trim().starts_with("{") || text.trim().starts_with("[") {
+        if (try parse_json_ast(input)) is .Ok(j) {
+            let rows: Vec<JVal> = match j { .Arr { items } => items, _ => [j] }
+            let out = std.bytes.Bytes.new()
+            for r in rows {
+                let map: Map<str, str> = Map.new()
+                match r {
+                    .Obj { keys, vals } => {
+                        for k in 0..keys.len() {
+                            let vb = std.bytes.Bytes.new()
+                            match vals[k] { .Str { v } => vb.push_str(v), _ => jval_to_json(vals[k], mut vb) }
+                            map.insert(keys[k].clone(), vb.into_str_lossy())
+                        }
+                    }
+                    _ => {}
+                }
+                out.push_str(tmpl_render(tmpl, map)); out.push_byte('\n')
+            }
+            return out.into_vec()
+        }
+    }
+    let sep = if delim.is_empty() { "," } else { delim }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let map: Map<str, str> = Map.new()
+        map.insert("line", line.clone())
+        let cols = line.split(sep)
+        for ci in 0..cols.len() { map.insert(std.text.show(ci), cols[ci].trim()) }
+        out.push_str(tmpl_render(tmpl, map)); out.push_byte('\n')
+    }
+    out.into_vec()
+}

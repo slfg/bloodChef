@@ -1,0 +1,582 @@
+namespace bloodchef
+
+// === Language (4) ===
+
+/// Converts ASCII text to leetspeak (level 1 basic, 2 moderate, 3 heavy).
+pub fn run_leet(input: [u8], level: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len() * 2)
+    for i in 0..input.len() {
+        let b = input[i]
+        let c = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if level <= 1 {
+            match c {
+                'a' => out.push_byte('4'),
+                'e' => out.push_byte('3'),
+                'i' => out.push_byte('1'),
+                'o' => out.push_byte('0'),
+                's' => out.push_byte('5'),
+                't' => out.push_byte('7'),
+                _ => out.push_byte(b),
+            }
+        } else if level == 2 {
+            match c {
+                'a' => out.push_byte('4'),
+                'b' => out.push_byte('8'),
+                'e' => out.push_byte('3'),
+                'g' => out.push_byte('6'),
+                'i' => out.push_byte('1'),
+                'l' => out.push_byte('1'),
+                'o' => out.push_byte('0'),
+                's' => out.push_byte('5'),
+                't' => out.push_byte('7'),
+                'z' => out.push_byte('2'),
+                _ => out.push_byte(b),
+            }
+        } else {
+            match c {
+                'a' => out.push_str("/-\\"),
+                'b' => out.push_str("13"),
+                'c' => out.push_byte('('),
+                'd' => out.push_str("|)"),
+                'e' => out.push_byte('3'),
+                'f' => out.push_str("|="),
+                'g' => out.push_byte('6'),
+                'h' => out.push_str("|-|"),
+                'i' => out.push_byte('!'),
+                'k' => out.push_str("|<"),
+                'l' => out.push_str("|_"),
+                'm' => out.push_str("/\\/\\"),
+                'n' => out.push_str("|\\|"),
+                'o' => out.push_str("()"),
+                's' => out.push_byte('5'),
+                't' => out.push_byte('7'),
+                'v' => out.push_str("\\/"),
+                'w' => out.push_str("\\/\\/"),
+                'x' => out.push_str("><"),
+                'z' => out.push_byte('2'),
+                _ => out.push_byte(b),
+            }
+        }
+    }
+    out.into_vec()
+}
+
+const NATO_WORDS: [str; 26] = [
+    "Alfa","Bravo","Charlie","Delta","Echo","Foxtrot","Golf","Hotel","India","Juliett",
+    "Kilo","Lima","Mike","November","Oscar","Papa","Quebec","Romeo","Sierra","Tango",
+    "Uniform","Victor","Whiskey","X-ray","Yankee","Zulu",
+]
+const NATO_DIGITS: [str; 10] = ["Zero","One","Two","Three","Four","Five","Six","Seven","Eight","Nine"]
+
+/// Converts text to/from NATO phonetic alphabet.
+pub fn run_nato(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("nato expects UTF-8") }
+    if !decode {
+        let parts: Vec<str> = []
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b >= 'A' && b <= 'Z' { parts.push(NATO_WORDS[(b - 'A').to_u64()].clone()) }
+            else if b >= 'a' && b <= 'z' { parts.push(NATO_WORDS[(b - 'a').to_u64()].clone()) }
+            else if b >= '0' && b <= '9' { parts.push(NATO_DIGITS[(b - '0').to_u64()].clone()) }
+            else if b == ' ' { parts.push("/") }
+            else if b == '\n' { parts.push("\n") }
+            else {
+                let buf = std.bytes.Bytes.with_capacity(1)
+                buf.push_byte(b)
+                parts.push(buf.into_str_lossy())
+            }
+        }
+        return std.bytes.of_str("${std.text.join(parts, " ")}\n")
+    }
+    let out = std.bytes.Bytes.new()
+    for raw_tok in s.split(" ") {
+        let tok = raw_tok.trim()
+        if tok.is_empty() { continue }
+        if tok == "/" { out.push_byte(' '); continue }
+        let low = to_lower_ascii(tok)
+        let matched = for i in 0..26u64 {
+            if to_lower_ascii(NATO_WORDS[i]) == low || low == "alpha" && i == 0 || low == "juliet" && i == 9 || low == "xray" && i == 23 {
+                out.push_byte('A' + i.to_u8()); break true
+            }
+        } else { false }
+        if !matched {
+            for i in 0..10u64 {
+                if to_lower_ascii(NATO_DIGITS[i]) == low { out.push_byte('0' + i.to_u8()); matched = true; break }
+            }
+        }
+        if !matched { out.push_str(tok) }
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+/// Strips combining diacritical marks (U+0300..U+036F) and folds common Latin accented letters to ASCII.
+pub fn run_unaccent(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("unaccent expects UTF-8") }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        if cp >= 0x0300 && cp <= 0x036f { continue }
+        match cp {
+            0x00c0 | 0x00c1 | 0x00c2 | 0x00c3 | 0x00c4 | 0x00c5 => out.push_byte('A'),
+            0x00c6 => out.push_str("AE"),
+            0x00c7 => out.push_byte('C'),
+            0x00c8 | 0x00c9 | 0x00ca | 0x00cb => out.push_byte('E'),
+            0x00cc | 0x00cd | 0x00ce | 0x00cf => out.push_byte('I'),
+            0x00d0 => out.push_byte('D'),
+            0x00d1 => out.push_byte('N'),
+            0x00d2 | 0x00d3 | 0x00d4 | 0x00d5 | 0x00d6 | 0x00d8 => out.push_byte('O'),
+            0x00d9 | 0x00da | 0x00db | 0x00dc => out.push_byte('U'),
+            0x00dd => out.push_byte('Y'),
+            0x00de => out.push_str("TH"),
+            0x00df => out.push_str("ss"),
+            0x00e0 | 0x00e1 | 0x00e2 | 0x00e3 | 0x00e4 | 0x00e5 => out.push_byte('a'),
+            0x00e6 => out.push_str("ae"),
+            0x00e7 => out.push_byte('c'),
+            0x00e8 | 0x00e9 | 0x00ea | 0x00eb => out.push_byte('e'),
+            0x00ec | 0x00ed | 0x00ee | 0x00ef => out.push_byte('i'),
+            0x00f0 => out.push_byte('d'),
+            0x00f1 => out.push_byte('n'),
+            0x00f2 | 0x00f3 | 0x00f4 | 0x00f5 | 0x00f6 | 0x00f8 => out.push_byte('o'),
+            0x00f9 | 0x00fa | 0x00fb | 0x00fc => out.push_byte('u'),
+            0x00fd | 0x00ff => out.push_byte('y'),
+            0x00fe => out.push_str("th"),
+            0x0100 | 0x0102 | 0x0104 => out.push_byte('A'),
+            0x0101 | 0x0103 | 0x0105 => out.push_byte('a'),
+            0x0106 | 0x0108 | 0x010a | 0x010c => out.push_byte('C'),
+            0x0107 | 0x0109 | 0x010b | 0x010d => out.push_byte('c'),
+            0x010e | 0x0110 => out.push_byte('D'),
+            0x010f | 0x0111 => out.push_byte('d'),
+            0x0112 | 0x0114 | 0x0116 | 0x0118 | 0x011a => out.push_byte('E'),
+            0x0113 | 0x0115 | 0x0117 | 0x0119 | 0x011b => out.push_byte('e'),
+            0x011c | 0x011e | 0x0120 | 0x0122 => out.push_byte('G'),
+            0x011d | 0x011f | 0x0121 | 0x0123 => out.push_byte('g'),
+            0x0141 => out.push_byte('L'),
+            0x0142 => out.push_byte('l'),
+            0x0143 | 0x0145 | 0x0147 => out.push_byte('N'),
+            0x0144 | 0x0146 | 0x0148 => out.push_byte('n'),
+            0x0152 => out.push_str("OE"),
+            0x0153 => out.push_str("oe"),
+            0x015a | 0x015c | 0x015e | 0x0160 => out.push_byte('S'),
+            0x015b | 0x015d | 0x015f | 0x0161 => out.push_byte('s'),
+            0x0162 | 0x0164 | 0x0166 => out.push_byte('T'),
+            0x0163 | 0x0165 | 0x0167 => out.push_byte('t'),
+            0x0179 | 0x017b | 0x017d => out.push_byte('Z'),
+            0x017a | 0x017c | 0x017e => out.push_byte('z'),
+            _ => { let _ok = push_utf8(mut out, cp) }
+        }
+    }
+    out.into_vec()
+}
+
+/// Applies Unicode mathematical/stylized text formatting (bold, italic, bold-italic, mono, fullwidth, circled, strikethrough).
+pub fn run_uni_fmt(input: [u8], style: str) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("uni-fmt expects UTF-8") }
+    let st = to_lower_ascii(style)
+    let out = std.bytes.Bytes.with_capacity(s.len() * 4)
+    for cp in s.chars() {
+        let out_cp: u32 = cp
+        let strike = false
+        match st {
+            "bold" | "" => {
+                if cp >= 'A' && cp <= 'Z' { out_cp = 0x1d400 + (cp - 'A') }
+                else if cp >= 'a' && cp <= 'z' { out_cp = 0x1d41a + (cp - 'a') }
+                else if cp >= '0' && cp <= '9' { out_cp = 0x1d7ce + (cp - '0') }
+            }
+            "italic" => {
+                if cp >= 'A' && cp <= 'Z' { out_cp = 0x1d434 + (cp - 'A') }
+                else if cp == 'h' { out_cp = 0x210e }
+                else if cp >= 'a' && cp <= 'z' { out_cp = 0x1d44e + (cp - 'a') }
+            }
+            "bold-italic" => {
+                if cp >= 'A' && cp <= 'Z' { out_cp = 0x1d468 + (cp - 'A') }
+                else if cp >= 'a' && cp <= 'z' { out_cp = 0x1d482 + (cp - 'a') }
+            }
+            "mono" | "monospace" => {
+                if cp >= 'A' && cp <= 'Z' { out_cp = 0x1d670 + (cp - 'A') }
+                else if cp >= 'a' && cp <= 'z' { out_cp = 0x1d68a + (cp - 'a') }
+                else if cp >= '0' && cp <= '9' { out_cp = 0x1d7f6 + (cp - '0') }
+            }
+            "fullwidth" => {
+                if cp == ' ' { out_cp = 0x3000 }
+                else if cp >= 0x21 && cp <= 0x7e { out_cp = 0xff01 + (cp - 0x21) }
+            }
+            "circled" => {
+                if cp >= 'A' && cp <= 'Z' { out_cp = 0x24b6 + (cp - 'A') }
+                else if cp >= 'a' && cp <= 'z' { out_cp = 0x24d0 + (cp - 'a') }
+                else if cp >= '1' && cp <= '9' { out_cp = 0x2460 + (cp - '1') }
+                else if cp == '0' { out_cp = 0x24ea }
+            }
+            "sans-bold" => {
+                if cp >= 'A' && cp <= 'Z' { out_cp = 0x1d5d4 + (cp - 'A') }
+                else if cp >= 'a' && cp <= 'z' { out_cp = 0x1d5ee + (cp - 'a') }
+                else if cp >= '0' && cp <= '9' { out_cp = 0x1d7ec + (cp - '0') }
+            }
+            "fraktur" => {
+                if cp >= 'A' && cp <= 'Z' {
+                    out_cp = match cp { 'C' => 0x212d, 'H' => 0x210c, 'I' => 0x2111, 'R' => 0x211c, 'Z' => 0x2128, _ => 0x1d504 + (cp - 'A') }
+                } else if cp >= 'a' && cp <= 'z' { out_cp = 0x1d51e + (cp - 'a') }
+            }
+            "script" => {
+                if cp >= 'A' && cp <= 'Z' {
+                    out_cp = match cp { 'B' => 0x212c, 'E' => 0x2130, 'F' => 0x2131, 'H' => 0x210b, 'I' => 0x2110, 'L' => 0x2112, 'M' => 0x2133, 'R' => 0x211b, _ => 0x1d49c + (cp - 'A') }
+                } else if cp >= 'a' && cp <= 'z' {
+                    out_cp = match cp { 'e' => 0x212f, 'g' => 0x210a, 'o' => 0x2134, _ => 0x1d4b6 + (cp - 'a') }
+                }
+            }
+            "strike" | "strikethrough" => { strike = cp != '\n' && cp != '\r' }
+            _ => fail usage_err("unknown unicode style '$style' (bold, italic, bold-italic, mono, fullwidth, circled, sans-bold, fraktur, script, strike)"),
+        }
+        let _ok = push_utf8(mut out, out_cp)
+        if strike { let _ok2 = push_utf8(mut out, 0x0336) }
+    }
+    out.into_vec()
+}
+
+// === Utils (15) ===
+
+pub fn run_altcaps(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let upper = false
+    for i in 0..input.len() {
+        let b = input[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            out.push_byte(if upper { low - 32 } else { low })
+            upper = !upper
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_vec()
+}
+
+pub fn run_swapcase(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32) }
+        else if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) }
+        else { out.push_byte(b) }
+    }
+    out.into_vec()
+}
+
+/// Generates all upper/lower case permutations (capped at `max_out`, default 4096).
+pub fn run_all_casings(input: [u8], max_out: u64) -> Vec<u8> fails { ChefError } {
+    let text = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("all-casings expects UTF-8") }).trim()
+    let cap = if max_out == 0 { 4096 } else { max_out }
+    let results: Vec<str> = [""]
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            let hi = low - 32
+            let next: Vec<str> = []
+            for r in results {
+                let s1 = std.bytes.Bytes.with_capacity(r.len() + 1)
+                s1.push_str(r); s1.push_byte(low)
+                next.push(s1.into_str_lossy())
+                if next.len() >= cap { break }
+                let s2 = std.bytes.Bytes.with_capacity(r.len() + 1)
+                s2.push_str(r); s2.push_byte(hi)
+                next.push(s2.into_str_lossy())
+                if next.len() >= cap { break }
+            }
+            results = next
+        } else {
+            let next: Vec<str> = []
+            for r in results {
+                let s1 = std.bytes.Bytes.with_capacity(r.len() + 1)
+                s1.push_str(r); s1.push_byte(b)
+                next.push(s1.into_str_lossy())
+            }
+            results = next
+        }
+    }
+    std.bytes.of_str("${std.text.join(results, "\n")}\n")
+}
+
+/// Expands shorthand character ranges like `a-f`, `A-Z`, `0-9`, `a-z0-9`.
+pub fn run_alpha_range(input: [u8], sep: str) -> Vec<u8> fails { ChefError } {
+    let s = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("alpha-range expects UTF-8") }).trim()
+    let out = std.bytes.Bytes.new()
+    let first = true
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s.byte(i + 1) == '-' {
+            let a = s.byte(i).to_u64()
+            let b = s.byte(i + 2).to_u64()
+            if a <= b {
+                for c in a..(b + 1) {
+                    if !first && !sep.is_empty() { out.push_str(sep) }
+                    first = false
+                    out.push_byte(c.to_u8())
+                }
+            } else {
+                let c = a
+                while true {
+                    if !first && !sep.is_empty() { out.push_str(sep) }
+                    first = false
+                    out.push_byte(c.to_u8())
+                    if c == b { break }
+                    c -= 1
+                }
+            }
+            i += 3
+        } else {
+            if !first && !sep.is_empty() { out.push_str(sep) }
+            first = false
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+pub fn run_pad_lines(input: [u8], width: u64, ch: u8, right: bool) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("pad-lines expects UTF-8") }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let pad: u64 = if width > line.len() { width - line.len() } else { 0 }
+        if !right { for _ in 0..pad { out.push_byte(ch) } }
+        out.push_str(line)
+        if right { for _ in 0..pad { out.push_byte(ch) } }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+/// Renders newline-separated paths as a sorted ASCII/Unicode file tree.
+pub fn run_filetree(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("filetree expects UTF-8") }
+    let paths: Vec<str> = []
+    for line in text.lines() {
+        let p = line.trim().replace("\\", "/")
+        if !p.is_empty() { paths.push(p) }
+    }
+    paths.sort()
+    let prev_parts: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    for p in paths {
+        let parts: Vec<str> = []
+        for seg in p.split("/") { if !seg.is_empty() { parts.push(seg.clone()) } }
+        let common: u64 = 0
+        while common < prev_parts.len() && common < parts.len() && prev_parts[common] == parts[common] {
+            common += 1
+        }
+        for i in common..parts.len() {
+            for _ in 0..i { out.push_str("    ") }
+            out.push_str("+-- ")
+            out.push_str(parts[i])
+            if i + 1 < parts.len() { out.push_byte('/') }
+            out.push_byte('\n')
+        }
+        prev_parts = parts
+    }
+    out.into_vec()
+}
+
+priv fn fuzzy_score(query: str, target: str) -> Option<i64> {
+    let ql = to_lower_ascii(query)
+    let tl = to_lower_ascii(target)
+    if ql.is_empty() { return .Some(0) }
+    let qi: u64 = 0
+    let score: i64 = 0
+    let prev_hit: i64 = -2
+    for ti in 0..tl.len() {
+        if qi < ql.len() && tl.byte(ti) == ql.byte(qi) {
+            score += 10
+            if ti.to_i64() == prev_hit + 1 { score += 15 }
+            if ti == 0 || tl.byte(ti - 1) == '/' || tl.byte(ti - 1) == '_' || tl.byte(ti - 1) == '-' || tl.byte(ti - 1) == ' ' { score += 12 }
+            if target.byte(ti) == query.byte(qi) { score += 2 }
+            prev_hit = ti.to_i64()
+            qi += 1
+        } else {
+            score -= 1
+        }
+    }
+    if qi == ql.len() { .Some(score) } else { .None }
+}
+
+struct FuzzyHit {
+    score: i64
+    line: str
+}
+
+/// Fuzzy subsequence matcher/ranker over input lines.
+pub fn run_fuzzy(input: [u8], query: str, top: u64) -> Vec<u8> fails { ChefError } {
+    if query.is_empty() { fail usage_err("fuzzy requires a query argument") }
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("fuzzy expects UTF-8") }
+    let hits: Vec<FuzzyHit> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        if fuzzy_score(query, line) is .Some(sc) {
+            hits.push(FuzzyHit { score: sc, line: line.clone() })
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.line.cmp(b.line) }
+    }
+    let lim = if top == 0 || top > hits.len() { hits.len() } else { top }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lim {
+        out.push_i64(hits[i].score); out.push_byte('\t'); out.push_str(hits[i].line); out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+/// Converts a regex/string to `[aA][bB]` case-insensitive form, or back with `-d`.
+pub fn run_ci_regex(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("ci-regex expects UTF-8") }
+    let out = std.bytes.Bytes.with_capacity(s.len() * 4)
+    if !decode {
+        let i: u64 = 0
+        let in_cls = false
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == '\\' && i + 1 < s.len() {
+                out.push_byte(b); out.push_byte(s.byte(i + 1)); i += 2; continue
+            }
+            if b == '[' { in_cls = true; out.push_byte(b); i += 1; continue }
+            if b == ']' { in_cls = false; out.push_byte(b); i += 1; continue }
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+                let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                let hi = lo - 32
+                if in_cls { out.push_byte(lo); out.push_byte(hi) }
+                else { out.push_byte('['); out.push_byte(lo); out.push_byte(hi); out.push_byte(']') }
+            } else {
+                out.push_byte(b)
+            }
+            i += 1
+        }
+        return out.into_vec()
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 4 <= s.len() && s.byte(i) == '[' && s.byte(i + 3) == ']' {
+            let a = s.byte(i + 1); let c = s.byte(i + 2)
+            if ((a >= 'a' && a <= 'z' && c == a - 32) || (a >= 'A' && a <= 'Z' && c == a + 32)) {
+                out.push_byte(if a >= 'A' && a <= 'Z' { a + 32 } else { a })
+                i += 4; continue
+            }
+        }
+        if i + 5 <= s.len() && s.byte(i) == '(' && s.byte(i + 2) == '|' && s.byte(i + 4) == ')' {
+            let a = s.byte(i + 1); let c = s.byte(i + 3)
+            if ((a >= 'a' && a <= 'z' && c == a - 32) || (a >= 'A' && a <= 'Z' && c == a + 32)) {
+                out.push_byte(if a >= 'A' && a <= 'Z' { a + 32 } else { a })
+                i += 5; continue
+            }
+        }
+        out.push_byte(s.byte(i)); i += 1
+    }
+    out.into_vec()
+}
+
+// === Unit Converters (data, distance, area, mass, speed) ===
+priv fn unit_factor(kind: str, u: str) -> f64 fails { ChefError } {
+    let k = to_lower_ascii(u)
+    match kind {
+        "data" => match k {
+            "bit" | "bits" | "b" => 0.125,
+            "byte" | "bytes" | "B" => 1.0,
+            "kb" => 1000.0, "mb" => 1.0e6, "gb" => 1.0e9, "tb" => 1.0e12, "pb" => 1.0e15,
+            "kib" => 1024.0, "mib" => 1048576.0, "gib" => 1073741824.0, "tib" => 1099511627776.0, "pib" => 1125899906842624.0,
+            "kb_b" | "kbit" => 125.0, "mbit" => 125000.0, "gbit" => 125000000.0,
+            _ => fail usage_err("unknown data unit '$u' (b, B, KB..PB, KiB..PiB, kbit, mbit, gbit)"),
+        },
+        "dist" => match k {
+            "mm" => 0.001, "cm" => 0.01, "m" => 1.0, "km" => 1000.0,
+            "in" => 0.0254, "ft" => 0.3048, "yd" => 0.9144, "mi" => 1609.344, "nmi" => 1852.0,
+            _ => fail usage_err("unknown distance unit '$u' (mm, cm, m, km, in, ft, yd, mi, nmi)"),
+        },
+        "area" => match k {
+            "mm2" => 1.0e-6, "cm2" => 1.0e-4, "m2" => 1.0, "ha" => 10000.0, "km2" => 1.0e6,
+            "in2" => 0.00064516, "ft2" => 0.09290304, "yd2" => 0.83612736, "ac" | "acre" => 4046.8564224, "mi2" => 2589988.110336,
+            _ => fail usage_err("unknown area unit '$u' (mm2, cm2, m2, ha, km2, in2, ft2, yd2, ac, mi2)"),
+        },
+        "mass" => match k {
+            "mg" => 1.0e-6, "g" => 0.001, "kg" => 1.0, "t" | "tonne" => 1000.0,
+            "oz" => 0.028349523125, "lb" | "lbs" => 0.45359237, "st" => 6.35029318,
+            _ => fail usage_err("unknown mass unit '$u' (mg, g, kg, t, oz, lb, st)"),
+        },
+        "speed" => match k {
+            "m/s" | "mps" => 1.0, "km/h" | "kph" | "kmh" => 1.0 / 3.6,
+            "mph" => 0.44704, "kn" | "kt" | "knots" => 1852.0 / 3600.0, "ft/s" | "fps" => 0.3048,
+            _ => fail usage_err("unknown speed unit '$u' (m/s, km/h, mph, kn, ft/s)"),
+        },
+        _ => fail usage_err("unknown unit category '$kind'"),
+    }
+}
+
+pub fn run_unit_convert(input: [u8], kind: str, from_u: str, to_u: str) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("unit convert expects UTF-8 number") }).trim()
+    let fu = if kind == "data" && from_u == "B" { "bytes" } else { from_u }
+    let tu = if kind == "data" && to_u == "B" { "bytes" } else { to_u }
+    let v = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => fail chef_err("invalid number '$raw'") }
+    let res = v * unit_factor(kind, fu)? / unit_factor(kind, tu)?
+    std.bytes.of_str("${format_fixed(res, 6)} $to_u\n")
+}
+
+/// Converts geographic coordinates between DD (decimal degrees), DDM, and DMS formats.
+pub fn run_coords(input: [u8], to_fmt: str) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("coords expects UTF-8") }).trim()
+    let parts = raw.replace(",", " ").split(" ")
+    let nums: Vec<f64> = []
+    let hemi_lat: f64 = 1.0
+    let hemi_lon: f64 = 1.0
+    let seen_lat_h = false
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        let up = to_lower_ascii(t)
+        if up == "s" { hemi_lat = -1.0; seen_lat_h = true; continue }
+        if up == "n" { hemi_lat = 1.0; seen_lat_h = true; continue }
+        if up == "w" { hemi_lon = -1.0; continue }
+        if up == "e" { hemi_lon = 1.0; continue }
+        // Strip degree/min/sec symbols
+        let clean = std.bytes.Bytes.new()
+        for cp in t.chars() {
+            if (cp >= '0' && cp <= '9') || cp == '.' || cp == '-' || cp == '+' { clean.push_byte(cp.to_u8()) }
+            else if cp == 'S' || cp == 's' { hemi_lat = -1.0; seen_lat_h = true }
+            else if cp == 'N' || cp == 'n' { hemi_lat = 1.0; seen_lat_h = true }
+            else if cp == 'W' || cp == 'w' { hemi_lon = -1.0 }
+            else if cp == 'E' || cp == 'e' { hemi_lon = 1.0 }
+        }
+        let cs = clean.into_str_lossy()
+        if !cs.is_empty() {
+            if (try std.num.parse_f64(cs)) is .Ok(f) { nums.push(f) }
+        }
+    }
+    let lat: f64 = 0.0; let lon: f64 = 0.0
+    if nums.len() == 2 {
+        lat = nums[0] * (if nums[0] < 0.0 { 1.0 } else { hemi_lat })
+        lon = nums[1] * (if nums[1] < 0.0 { 1.0 } else { hemi_lon })
+    } else if nums.len() == 4 {
+        lat = (std.f64.abs(nums[0]) + nums[1] / 60.0) * (if nums[0] < 0.0 { -1.0 } else { hemi_lat })
+        lon = (std.f64.abs(nums[2]) + nums[3] / 60.0) * (if nums[2] < 0.0 { -1.0 } else { hemi_lon })
+    } else if nums.len() == 6 {
+        lat = (std.f64.abs(nums[0]) + nums[1] / 60.0 + nums[2] / 3600.0) * (if nums[0] < 0.0 { -1.0 } else { hemi_lat })
+        lon = (std.f64.abs(nums[3]) + nums[4] / 60.0 + nums[5] / 3600.0) * (if nums[3] < 0.0 { -1.0 } else { hemi_lon })
+    } else {
+        fail chef_err("could not parse coordinates (pass DD 'lat, lon', DDM, or DMS)")
+    }
+    let _slh = seen_lat_h
+    let ns = if lat < 0.0 { "S" } else { "N" }
+    let ew = if lon < 0.0 { "W" } else { "E" }
+    let alat = std.f64.abs(lat); let alon = std.f64.abs(lon)
+    match to_lower_ascii(to_fmt) {
+        "dd" | "" => std.bytes.of_str("${format_fixed(lat, 6)}, ${format_fixed(lon, 6)}\n"),
+        "dm" | "ddm" => {
+            let ld = std.f64.floor(alat); let lm = (alat - ld) * 60.0
+            let od = std.f64.floor(alon); let om = (alon - od) * 60.0
+            std.bytes.of_str("${ld.to_i64()}° ${format_fixed(lm, 4)}' $ns, ${od.to_i64()}° ${format_fixed(om, 4)}' $ew\n")
+        }
+        "dms" => {
+            let ld = std.f64.floor(alat); let lrem = (alat - ld) * 60.0; let lm = std.f64.floor(lrem); let ls = (lrem - lm) * 60.0
+            let od = std.f64.floor(alon); let orem = (alon - od) * 60.0; let om = std.f64.floor(orem); let os = (orem - om) * 60.0
+            std.bytes.of_str("${ld.to_i64()}° ${lm.to_i64()}' ${format_fixed(ls, 2)}\" $ns, ${od.to_i64()}° ${om.to_i64()}' ${format_fixed(os, 2)}\" $ew\n")
+        }
+        _ => fail usage_err("unknown coordinate format '$to_fmt' (dd, ddm, dms)"),
+    }
+}

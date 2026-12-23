@@ -172,7 +172,19 @@ bloodchef "<op> | <op> ..." [-i TEXT | -f FILE] [-o FILE] [-v]
 
 Global I/O flags: `-i TEXT` (inline input; default stdin), `-f FILE` (`-` for stdin), `-o FILE` (default stdout), `-v` (trace recipe steps on stderr), `-h` (help), `-V` (version).
 
-> **Note:** Blood's pre-alpha `std.crypto` (AES-GCM, digests, HMAC) and BLAKE3 are **unaudited — do not use them in production**.
+> **Note:** Blood's pre-alpha `std.crypto` (AES-GCM, digests, HMAC, Argon2, Ed25519), BLAKE3, and BloodChef's pure-Blood ciphers/KDFs/hashes/public-key ops are **unaudited — do not use them in production**.
+
+## P2 Operations (`v0.8.0`)
+
+All CyberChef P2 operations are implemented in pure Blood (see `bloodchef -h` for exact flags):
+- **Data format:** `amf` (AMF0/AMF3), `avro2json`, `smart-ascii`, `u-escape` (JS/CSS/HTML/Python/`%uXXXX`), `bcd`, `braille`, `modhex`, `rison`, `txt2int`
+- **Language & Utils:** `leet`, `nato`, `unaccent`, `uni-fmt`, `altcaps`, `swapcase`, `all-casings`, `alpha-range`, `pad-lines`, `filetree`, `fuzzy`, `ci-regex`, `coords`, `unit-data`/`unit-dist`/`unit-area`/`unit-mass`/`unit-speed`
+- **Code tidy:** `camel`, `kebab`, `snake`, `bson-enc`, `php-ser`, `css-fmt`/`css-min`, `js-min`, `js-ast`, `code-fmt`, `sql-fmt`/`sql-min`, `xml-min`
+- **Math, Logic & Other:** `sum`/`sub`/`mul`/`div`/`mod`/`mean`/`median`/`stddev`, `union`/`intersect`/`set-diff`/`symdiff`, `cartesian`, `powerset`, `egcd`/`modinv`/`modpow`, `hotp`, `haversine`, `rand-int`, `prng`, `rand-prime`
+- **Time, Extractors & Flow:** `now`, `parse-time`, `to-filetime`, `css-sel`, `xpath`, `audio-meta`, `jsonata`, `rake`, `template`, `label`/`jump`/`cjump`/`reg`/`ret`
+- **Classic & Modern Ciphers:** `affine`, `bacon`, `bifid`, `caesar-box`, `cetacean`, `ls47`, `rot13-brute`, `rot8000`, `ror13`, `substitute`, `ascon`, `cs2`, `gost`, `present`, `rabbit`, `rc2`, `rc6`, `sm4`, `twofish`
+- **KDFs & Public Key:** `bcrypt`/`bcrypt-cmp`, `scrypt`, `argon2`/`argon2-cmp`, `ecdsa-sig`, `pgp-key`, `pub-from-priv`, `rsa-keygen`, `rsa`, `ecdsa-keygen`
+- **Networking, Compression & Hashes:** `hassh`/`hassh-s`, `ja3s`, `ja4s`, `lzma-enc`, `lzstring-enc`, `crc`, `fletcher8`/`16`/`32`/`64`, `checksums`, `parity`, `cmac`, `ascon-hash`/`ascon-mac`, `hmac-ext`, `sha224`, `sha512-224`, `sha512-256`, `md2`, `sha0`, `has160`, `sm3`, `streebog`/`gost-hash`, `whirlpool`, `snefru128`/`256`, `md6`, `lmhash`, `ctph`/`ctph-cmp`
 
 ## Examples
 

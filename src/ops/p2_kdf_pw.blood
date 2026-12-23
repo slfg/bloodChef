@@ -1,0 +1,324 @@
+namespace bloodchef
+
+// === KDFs, Password Hashing & Prime Generation P2 ===
+// Note: Pre-alpha unaudited crypto for analysis/CTF/RE only.
+
+// --- 1. Bcrypt (OpenBSD $2a$ / $2b$ Eksblowfish using BF tables in p1w2_bf_tables.blood) ---
+const BCRYPT_B64: str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+priv fn bcrypt_b64_enc(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < data.len() {
+        let c1 = data[i].to_u64(); i += 1
+        out.push_byte(BCRYPT_B64.byte(c1 >> 2))
+        let c1_lo = (c1 & 0x03) << 4
+        if i >= data.len() { out.push_byte(BCRYPT_B64.byte(c1_lo)); break }
+        let c2 = data[i].to_u64(); i += 1
+        out.push_byte(BCRYPT_B64.byte(c1_lo | (c2 >> 4)))
+        let c2_lo = (c2 & 0x0f) << 2
+        if i >= data.len() { out.push_byte(BCRYPT_B64.byte(c2_lo)); break }
+        let c3 = data[i].to_u64(); i += 1
+        out.push_byte(BCRYPT_B64.byte(c2_lo | (c3 >> 6)))
+        out.push_byte(BCRYPT_B64.byte(c3 & 0x3f))
+    }
+    out.into_str_lossy()
+}
+
+priv fn bcrypt_b64_val(b: u8) -> Option<u64> {
+    for i in 0..64u64 { if BCRYPT_B64.byte(i) == b { return .Some(i) } }
+    .None
+}
+
+priv fn bcrypt_b64_dec(s: str, max_bytes: u64) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < s.len() && out.len() < max_bytes {
+        let .Some(c1) = bcrypt_b64_val(s.byte(i)) else { fail chef_err("invalid bcrypt base64 char") }
+        let .Some(c2) = bcrypt_b64_val(s.byte(i + 1)) else { fail chef_err("invalid bcrypt base64 char") }
+        out.push_byte(((c1 << 2) | (c2 >> 4)).to_u8())
+        if out.len() >= max_bytes || i + 2 >= s.len() { break }
+        let .Some(c3) = bcrypt_b64_val(s.byte(i + 2)) else { fail chef_err("invalid bcrypt base64 char") }
+        out.push_byte((((c2 & 0x0f) << 4) | (c3 >> 2)).to_u8())
+        if out.len() >= max_bytes || i + 3 >= s.len() { break }
+        let .Some(c4) = bcrypt_b64_val(s.byte(i + 3)) else { fail chef_err("invalid bcrypt base64 char") }
+        out.push_byte((((c3 & 0x03) << 6) | c4).to_u8())
+        i += 4
+    }
+    out.into_vec()
+}
+
+priv fn eks_expand(mut ctx: BlowfishCtx, data: [u8], key: [u8]) {
+    let ki: u64 = 0
+    for i in 0..18u64 {
+        let w: u32 = 0
+        for _ in 0..4u64 { w = (w << 8) | key[ki].to_u32(); ki = (ki + 1) % key.len() }
+        ctx.p[i] ^= w
+    }
+    let di: u64 = 0
+    let l: u32 = 0; let r: u32 = 0
+    let i: u64 = 0
+    while i < 18 {
+        let wl: u32 = 0; let wr: u32 = 0
+        for _ in 0..4u64 { wl = (wl << 8) | data[di].to_u32(); di = (di + 1) % data.len() }
+        for _ in 0..4u64 { wr = (wr << 8) | data[di].to_u32(); di = (di + 1) % data.len() }
+        l ^= wl; r ^= wr
+        let pr = bf_enc_pair(ctx, l, r); l = pr.0; r = pr.1
+        ctx.p[i] = l; ctx.p[i + 1] = r
+        i += 2
+    }
+    let tables: u64 = 0
+    while tables < 4 {
+        i = 0
+        while i < 256 {
+            let wl: u32 = 0; let wr: u32 = 0
+            for _ in 0..4u64 { wl = (wl << 8) | data[di].to_u32(); di = (di + 1) % data.len() }
+            for _ in 0..4u64 { wr = (wr << 8) | data[di].to_u32(); di = (di + 1) % data.len() }
+            l ^= wl; r ^= wr
+            let pr = bf_enc_pair(ctx, l, r); l = pr.0; r = pr.1
+            if tables == 0 { ctx.s0[i] = l; ctx.s0[i + 1] = r }
+            else if tables == 1 { ctx.s1[i] = l; ctx.s1[i + 1] = r }
+            else if tables == 2 { ctx.s2[i] = l; ctx.s2[i + 1] = r }
+            else { ctx.s3[i] = l; ctx.s3[i + 1] = r }
+            i += 2
+        }
+        tables += 1
+    }
+}
+
+priv fn eks_expand_key_only(mut ctx: BlowfishCtx, key: [u8]) {
+    let ki: u64 = 0
+    for i in 0..18u64 {
+        let w: u32 = 0
+        for _ in 0..4u64 { w = (w << 8) | key[ki].to_u32(); ki = (ki + 1) % key.len() }
+        ctx.p[i] ^= w
+    }
+    let l: u32 = 0; let r: u32 = 0
+    let i: u64 = 0
+    while i < 18 {
+        let pr = bf_enc_pair(ctx, l, r); l = pr.0; r = pr.1
+        ctx.p[i] = l; ctx.p[i + 1] = r; i += 2
+    }
+    let tables: u64 = 0
+    while tables < 4 {
+        i = 0
+        while i < 256 {
+            let pr = bf_enc_pair(ctx, l, r); l = pr.0; r = pr.1
+            if tables == 0 { ctx.s0[i] = l; ctx.s0[i + 1] = r }
+            else if tables == 1 { ctx.s1[i] = l; ctx.s1[i + 1] = r }
+            else if tables == 2 { ctx.s2[i] = l; ctx.s2[i + 1] = r }
+            else { ctx.s3[i] = l; ctx.s3[i + 1] = r }
+            i += 2
+        }
+        tables += 1
+    }
+}
+
+priv fn bcrypt_hash_raw(password: [u8], salt16: [u8], cost: u64, ver: str) -> str fails { ChefError } {
+    if cost < 4 || cost > 16 { fail usage_err("bcrypt cost must be 4..=16 (CLI safety cap)") }
+    if salt16.len() != 16 { fail usage_err("bcrypt salt must be 16 bytes") }
+    let plen = if password.len() > 72 { 72 } else { password.len() }
+    let key = std.bytes.Bytes.with_capacity(plen + 1)
+    key.push_bytes(password[0..plen])
+    key.push_byte(0)
+    let ctx = BlowfishCtx { p: BF_P_INIT, s0: BF_S0_INIT, s1: BF_S1_INIT, s2: BF_S2_INIT, s3: BF_S3_INIT }
+    eks_expand(mut ctx, salt16, key)
+    let rounds = 1u64 << cost
+    for _ in 0..rounds {
+        eks_expand_key_only(mut ctx, key)
+        eks_expand_key_only(mut ctx, salt16)
+    }
+    // "OrpheanBeholderScryDoubt" (24 bytes = 3 pairs of u32 BE)
+    let ctext: [u32; 6] = [0x4f727068, 0x65616e42, 0x65686f6c, 0x64657253, 0x63727944, 0x6f756274]
+    for _ in 0..64u64 {
+        let p = bf_enc_pair(ctx, ctext[0], ctext[1]); ctext[0] = p.0; ctext[1] = p.1
+        let p2 = bf_enc_pair(ctx, ctext[2], ctext[3]); ctext[2] = p2.0; ctext[3] = p2.1
+        let p3 = bf_enc_pair(ctx, ctext[4], ctext[5]); ctext[4] = p3.0; ctext[5] = p3.1
+    }
+    let out_b = std.bytes.Bytes.with_capacity(24)
+    for i in 0..6u64 { out_b.push_u32_be(ctext[i]) }
+    let cost_s = if cost < 10 { "0$cost" } else { "$cost" }
+    let salt_b64 = bcrypt_b64_enc(salt16)
+    let hash_b64 = bcrypt_b64_enc(out_b.view_of()[0..23])
+    "$$$ver$$$cost_s$$$salt_b64$hash_b64"
+}
+
+pub fn run_bcrypt(input: [u8], cost: u64, salt_b64: str) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let c = if cost == 0 { 10 } else { cost }
+    let salt16: Vec<u8> = if salt_b64.is_empty() {
+        try { std.sys.Random.bytes(16)? } catch { std.os.Errno { code } => fail chef_err("rng failed ($code)") }
+    } else if salt_b64.len() == 22 {
+        bcrypt_b64_dec(salt_b64, 16)?
+    } else if salt_b64.len() == 16 {
+        std.bytes.of_str(salt_b64)
+    } else {
+        fail usage_err("bcrypt --salt must be 22 radix64 chars or 16 raw bytes")
+    }
+    let h = bcrypt_hash_raw(input, salt16, c, "2b")?
+    std.bytes.of_str("$h\n")
+}
+
+pub fn run_bcrypt_compare(input: [u8], password: str) -> Vec<u8> fails { ChefError } {
+    let target = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("bcrypt-cmp expects UTF-8 hash") }).trim()
+    let parts = target.split("$")
+    if parts.len() != 4 || !parts[0].is_empty() || parts[3].len() < 53 {
+        fail chef_err("invalid bcrypt hash string")
+    }
+    let ver = parts[1]
+    let cost = parse_u64_arg(parts[2], "bcrypt cost")?
+    let salt16 = bcrypt_b64_dec(parts[3][0..22], 16)?
+    let computed = bcrypt_hash_raw(std.bytes.of_str(password), salt16, cost, ver)?
+    // Compare normalized version (2a/2b/2y)
+    let match_ok = computed[4..computed.len()] == target[4..target.len()]
+    std.bytes.of_str(if match_ok { "match: true\n" } else { "match: false\n" })
+}
+
+// --- 2. Scrypt (RFC 7914: PBKDF2-HMAC-SHA256 + Salsa20/8 + ROMix) ---
+priv fn scrypt_salsa8_xor(mut b: [u32; 16], bx: [u32; 16]) {
+    let x: [u32; 16] = [0; 16]
+    for i in 0..16u64 { x[i] = b[i] ^ bx[i]; b[i] = x[i] }
+    for _ in 0..4u64 {
+        x[4] ^= x[0].wrapping_add(x[12]).rotate_left(7);  x[8] ^= x[4].wrapping_add(x[0]).rotate_left(9)
+        x[12] ^= x[8].wrapping_add(x[4]).rotate_left(13); x[0] ^= x[12].wrapping_add(x[8]).rotate_left(18)
+        x[9] ^= x[5].wrapping_add(x[1]).rotate_left(7);   x[13] ^= x[9].wrapping_add(x[5]).rotate_left(9)
+        x[1] ^= x[13].wrapping_add(x[9]).rotate_left(13); x[5] ^= x[1].wrapping_add(x[13]).rotate_left(18)
+        x[14] ^= x[10].wrapping_add(x[6]).rotate_left(7); x[2] ^= x[14].wrapping_add(x[10]).rotate_left(9)
+        x[6] ^= x[2].wrapping_add(x[14]).rotate_left(13); x[10] ^= x[6].wrapping_add(x[2]).rotate_left(18)
+        x[3] ^= x[15].wrapping_add(x[11]).rotate_left(7); x[7] ^= x[3].wrapping_add(x[15]).rotate_left(9)
+        x[11] ^= x[7].wrapping_add(x[3]).rotate_left(13); x[15] ^= x[11].wrapping_add(x[7]).rotate_left(18)
+        x[1] ^= x[0].wrapping_add(x[3]).rotate_left(7);   x[2] ^= x[1].wrapping_add(x[0]).rotate_left(9)
+        x[3] ^= x[2].wrapping_add(x[1]).rotate_left(13);  x[0] ^= x[3].wrapping_add(x[2]).rotate_left(18)
+        x[6] ^= x[5].wrapping_add(x[4]).rotate_left(7);   x[7] ^= x[6].wrapping_add(x[5]).rotate_left(9)
+        x[4] ^= x[7].wrapping_add(x[6]).rotate_left(13);  x[5] ^= x[4].wrapping_add(x[7]).rotate_left(18)
+        x[11] ^= x[10].wrapping_add(x[9]).rotate_left(7); x[8] ^= x[11].wrapping_add(x[10]).rotate_left(9)
+        x[9] ^= x[8].wrapping_add(x[11]).rotate_left(13); x[10] ^= x[9].wrapping_add(x[8]).rotate_left(18)
+        x[12] ^= x[15].wrapping_add(x[14]).rotate_left(7);x[13] ^= x[12].wrapping_add(x[15]).rotate_left(9)
+        x[14] ^= x[13].wrapping_add(x[12]).rotate_left(13);x[15] ^= x[14].wrapping_add(x[13]).rotate_left(18)
+    }
+    for i in 0..16u64 { b[i] = b[i].wrapping_add(x[i]) }
+}
+
+priv fn scrypt_block_mix(blk: [u32], r: u64, mut out: [u32]) {
+    let n = 32 * r
+    let x: [u32; 16] = [0; 16]
+    for k in 0..16u64 { x[k] = blk[n - 16 + k] }
+    for i in 0..(2 * r) {
+        let bx: [u32; 16] = [0; 16]
+        for k in 0..16u64 { bx[k] = blk[i * 16 + k] }
+        scrypt_salsa8_xor(mut x, bx)
+        let dst = if (i & 1) == 0 { (i / 2) * 16 } else { (r + i / 2) * 16 }
+        for k in 0..16u64 { out[dst + k] = x[k] }
+    }
+}
+
+priv fn pbkdf2_sha256_raw(pw: [u8], salt: [u8], dk_len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(dk_len)
+    let blocks = (dk_len + 31) / 32
+    for bi in 1..(blocks + 1) {
+        let sb = std.bytes.Bytes.with_capacity(salt.len() + 4)
+        sb.push_bytes(salt); sb.push_u32_be(bi.to_u32())
+        let u = std.crypto.hmac_sha256(pw, sb)
+        out.push_bytes(u)
+    }
+    let v = out.into_vec()
+    let trimmed: Vec<u8> = Vec.with_capacity(dk_len)
+    for i in 0..dk_len { trimmed.push(v[i]) }
+    trimmed
+}
+
+/// RFC 7914 Scrypt KDF (note: unaudited pre-alpha implementation).
+pub fn run_scrypt(input: [u8], salt: [u8], n_cost: u64, r: u64, p: u64, dk_len: u64) -> Vec<u8> fails { ChefError } {
+    let n = if n_cost == 0 { 16 } else { n_cost }
+    let rv = if r == 0 { 1 } else { r }
+    let pv = if p == 0 { 1 } else { p }
+    let dl = if dk_len == 0 { 64 } else { dk_len }
+    if (n & (n - 1)) != 0 || n < 2 || n > 65536 { fail usage_err("scrypt N must be a power of 2 in 2..=65536") }
+    let b_bytes = pbkdf2_sha256_raw(input, salt, pv * 128 * rv)
+    let words_per_blk = 32 * rv
+    let b_words: Vec<u32> = Vec.with_capacity(b_bytes.len() / 4)
+    for i in 0..(b_bytes.len() / 4) {
+        let q = i * 4
+        b_words.push(b_bytes[q].to_u32() | (b_bytes[q + 1].to_u32() << 8) | (b_bytes[q + 2].to_u32() << 16) | (b_bytes[q + 3].to_u32() << 24))
+    }
+    let v_buf: Vec<u32> = Vec.with_capacity(n * words_per_blk)
+    for _ in 0..(n * words_per_blk) { v_buf.push(0) }
+    let tmp: Vec<u32> = Vec.with_capacity(words_per_blk)
+    for _ in 0..words_per_blk { tmp.push(0) }
+    for pi in 0..pv {
+        let off = pi * words_per_blk
+        for i in 0..n {
+            for k in 0..words_per_blk { v_buf[i * words_per_blk + k] = b_words[off + k] }
+            scrypt_block_mix(b_words[off..(off + words_per_blk)], rv, mut tmp)
+            for k in 0..words_per_blk { b_words[off + k] = tmp[k] }
+        }
+        for _ in 0..n {
+            let j = b_words[off + (2 * rv - 1) * 16].to_u64() & (n - 1)
+            for k in 0..words_per_blk { tmp[k] = b_words[off + k] ^ v_buf[j * words_per_blk + k] }
+            scrypt_block_mix(tmp, rv, mut b_words[off..(off + words_per_blk)])
+        }
+    }
+    let out_salt = std.bytes.Bytes.with_capacity(b_words.len() * 4)
+    for w in b_words { out_salt.push_u32_le(w) }
+    let dk = pbkdf2_sha256_raw(input, out_salt, dl)
+    std.bytes.of_str("${std.enc.hex_str_in(dk, .Lower)}\n")
+}
+
+// --- 3. Argon2 & Argon2 Compare (uses Blood std.crypto.argon2) ---
+pub fn run_argon2(input: [u8], salt: [u8], variant_s: str, mem_kib: u32, iter: u32, par: u32, out_len: u64) -> Vec<u8> fails { ChefError } {
+    let variant: std.crypto.Argon2Variant = match to_lower_ascii(variant_s) {
+        "d" | "argon2d" => .Argon2d,
+        "i" | "argon2i" => .Argon2i,
+        _ => .Argon2id,
+    }
+    let params = std.crypto.Argon2Params {
+        variant,
+        mem_kib: if mem_kib == 0 { 19456 } else { mem_kib },
+        iterations: if iter == 0 { 2 } else { iter },
+        parallelism: if par == 0 { 1 } else { par },
+    }
+    let dl = if out_len == 0 { 32 } else { out_len }
+    let tag = try {
+        std.crypto.argon2(input, salt, [], [], params, dl)?
+    } catch {
+        e => fail chef_err("argon2 error: ${std.text.show(e)}"),
+    }
+    let vname = match variant { .Argon2d => "argon2d", .Argon2i => "argon2i", .Argon2id => "argon2id" }
+    let s_b64 = std.text.from_utf8_lossy(to_base64(salt, Base64Options { alphabet: .StandardNoPad }))
+    let t_b64 = std.text.from_utf8_lossy(to_base64(tag, Base64Options { alphabet: .StandardNoPad }))
+    std.bytes.of_str("$$$vname$$v=19$$m=${params.mem_kib},t=${params.iterations},p=${params.parallelism}$$$s_b64$$$t_b64\n")
+}
+
+pub fn run_argon2_compare(input: [u8], password: str) -> Vec<u8> fails { ChefError } {
+    let phc = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("argon2-cmp expects UTF-8 PHC string") }).trim()
+    let parts = phc.split("$")
+    if parts.len() != 6 || !parts[0].is_empty() { fail chef_err("invalid Argon2 PHC string") }
+    let variant_s = parts[1]
+    let mem: u32 = 0; let iter: u32 = 0; let par: u32 = 0
+    for kv in parts[3].split(",") {
+        if kv.starts_with("m=") { mem = parse_u64_arg(kv[2..kv.len()], "m")?.to_u32() }
+        else if kv.starts_with("t=") { iter = parse_u64_arg(kv[2..kv.len()], "t")?.to_u32() }
+        else if kv.starts_with("p=") { par = parse_u64_arg(kv[2..kv.len()], "p")?.to_u32() }
+    }
+    let salt = from_base64(parts[4], Base64Options { alphabet: .StandardNoPad })?
+    let expected = from_base64(parts[5], Base64Options { alphabet: .StandardNoPad })?
+    let variant: std.crypto.Argon2Variant = match variant_s {
+        "argon2d" => .Argon2d, "argon2i" => .Argon2i, _ => .Argon2id,
+    }
+    let params = std.crypto.Argon2Params { variant, mem_kib: mem, iterations: iter, parallelism: par }
+    let actual = try {
+        std.crypto.argon2(std.bytes.of_str(password), salt, [], [], params, expected.len())?
+    } catch {
+        e => fail chef_err("argon2 error: ${std.text.show(e)}"),
+    }
+    let diff: u8 = 0
+    for i in 0..expected.len() { diff |= actual[i] ^ expected[i] }
+    std.bytes.of_str(if diff == 0 { "match: true\n" } else { "match: false\n" })
+}
+
+// --- 4. Pseudo-Random Prime Generator ---
+pub fn run_rand_prime(bits: u64, hex_out: bool) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let b = if bits == 0 { 64 } else { bits }
+    let p = big_random_prime(b)?
+    let s = if hex_out { "0x${big_to_hex(p)}\n" } else { "${big_to_dec(p)?}\n" }
+    std.bytes.of_str(s)
+}

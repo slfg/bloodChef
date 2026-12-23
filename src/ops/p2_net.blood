@@ -1,0 +1,116 @@
+namespace bloodchef
+
+// === Networking Fingerprints P2 (4 ops): HASSH Client/Server, JA3S, JA4S ===
+
+priv fn netp2_u16_be(b: [u8], pos: u64) -> u64 { (b[pos].to_u64() << 8) | b[pos + 1].to_u64() }
+priv fn netp2_u32_be(b: [u8], pos: u64) -> u64 {
+    (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+}
+
+priv fn read_ssh_namelist(b: [u8], mut pos: u64) -> str fails { ChefError } {
+    if pos + 4 > b.len() { fail chef_err("truncated SSH KEXINIT name-list length") }
+    let n = netp2_u32_be(b, pos); pos += 4
+    if pos + n > b.len() { fail chef_err("truncated SSH KEXINIT name-list body") }
+    let s = std.text.from_utf8_lossy(b[pos..(pos + n)])
+    pos += n
+    s
+}
+
+/// HASSH (client) / HASSH-Server fingerprint from an RFC 4253 SSH_MSG_KEXINIT payload (with or without 5-byte binary packet header).
+pub fn run_hassh(input: [u8], server: bool) -> Vec<u8> fails { ChefError } {
+    let pos: u64 = 0
+    if input.len() >= 22 && input[5] == 20 { pos = 5 } // skip packet_length(4) + padding_length(1)
+    if pos + 17 > input.len() || input[pos] != 20 {
+        fail chef_err("HASSH requires an SSH_MSG_KEXINIT payload (msg type 20)")
+    }
+    pos += 1 + 16 // msg type + 16-byte cookie
+    let kex = read_ssh_namelist(input, mut pos)?
+    let _host_key = read_ssh_namelist(input, mut pos)?
+    let enc_cs = read_ssh_namelist(input, mut pos)?
+    let enc_sc = read_ssh_namelist(input, mut pos)?
+    let mac_cs = read_ssh_namelist(input, mut pos)?
+    let mac_sc = read_ssh_namelist(input, mut pos)?
+    let comp_cs = read_ssh_namelist(input, mut pos)?
+    let comp_sc = read_ssh_namelist(input, mut pos)?
+    let raw = if server { "$kex;$enc_sc;$mac_sc;$comp_sc" } else { "$kex;$enc_cs;$mac_cs;$comp_cs" }
+    let md5_h = std.enc.hex_str_in(std.crypto.md5(raw), .Lower)
+    let label = if server { "hasshServer" } else { "hassh" }
+    std.bytes.of_str("$label: $md5_h\nalgorithms: $raw\n")
+}
+
+priv fn parse_server_hello(input: [u8]) -> (u64, u64, Vec<u64>, str) fails { ChefError } {
+    if input.len() < 43 || input[0] != 22 || input[5] != 2 {
+        fail chef_err("JA3S/JA4S requires a TLS Handshake ServerHello record (content type 22, handshake type 2)")
+    }
+    let pos: u64 = 9
+    let ver = netp2_u16_be(input, pos); pos += 2
+    pos += 32 // random
+    if pos >= input.len() { fail chef_err("truncated ServerHello session_id") }
+    let sid_len = input[pos].to_u64(); pos += 1 + sid_len
+    if pos + 3 > input.len() { fail chef_err("truncated ServerHello cipher_suite") }
+    let cipher = netp2_u16_be(input, pos); pos += 2
+    pos += 1 // compression method
+    let exts: Vec<u64> = []
+    let alpn = "00"
+    if pos + 2 <= input.len() {
+        let ext_tot = netp2_u16_be(input, pos); pos += 2
+        let ext_end = if pos + ext_tot <= input.len() { pos + ext_tot } else { input.len() }
+        while pos + 4 <= ext_end {
+            let et = netp2_u16_be(input, pos)
+            let el = netp2_u16_be(input, pos + 2)
+            pos += 4
+            if (et & 0x0f0f) != 0x0a0a {
+                exts.push(et)
+                if et == 43 && el == 2 && pos + 2 <= ext_end {
+                    let v = netp2_u16_be(input, pos)
+                    if (v & 0x0f0f) != 0x0a0a { ver = v }
+                } else if et == 16 && el >= 4 && pos + el <= ext_end {
+                    let plen = input[pos + 2].to_u64()
+                    if plen >= 1 && 3 + plen <= el {
+                        let buf = std.bytes.Bytes.with_capacity(2)
+                        buf.push_byte(input[pos + 3])
+                        buf.push_byte(input[pos + 2 + plen])
+                        alpn = buf.into_str_lossy()
+                    }
+                }
+            }
+            pos += el
+        }
+    }
+    (ver, cipher, exts, alpn)
+}
+
+/// JA3S TLS ServerHello fingerprint: MD5(TLSVersion,Cipher,Extensions).
+pub fn run_ja3s(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let sh = parse_server_hello(input)?
+    let ext_strs: Vec<str> = []
+    for e in sh.2 { ext_strs.push(std.text.show(e)) }
+    let txt = "${sh.0},${sh.1},${std.text.join(ext_strs, "-")}"
+    let md5_h = std.enc.hex_str_in(std.crypto.md5(txt), .Lower)
+    std.bytes.of_str("ja3s:      $md5_h\nja3s_text: $txt\n")
+}
+
+/// JA4S TLS ServerHello fingerprint: `t{ver}{ext_cnt:02d}{alpn}_{cipher:04x}_{sha256_exts[:12]}`.
+pub fn run_ja4s(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let sh = parse_server_hello(input)?
+    let ver_s = match sh.0 {
+        0x0304 => "13", 0x0303 => "12", 0x0302 => "11", 0x0301 => "10", _ => "00",
+    }
+    let cnt = sh.2.len()
+    if cnt > 99 { cnt = 99 }
+    let cnt_s = if cnt < 10 { "0$cnt" } else { "$cnt" }
+    let cb: [u8; 2] = [((sh.1 >> 8) & 0xff).to_u8(), (sh.1 & 0xff).to_u8()]
+    let cipher_hex = std.enc.hex_str_in(cb, .Lower)
+    let ext_hex: Vec<str> = []
+    for e in sh.2 {
+        let eb: [u8; 2] = [((e >> 8) & 0xff).to_u8(), (e & 0xff).to_u8()]
+        ext_hex.push(std.enc.hex_str_in(eb, .Lower))
+    }
+    let eh = if ext_hex.len() == 0 {
+        "000000000000"
+    } else {
+        let full = std.enc.hex_str_in(std.crypto.sha256(std.text.join(ext_hex, ",")), .Lower)
+        full[0..12].clone()
+    }
+    std.bytes.of_str("t${ver_s}${cnt_s}${sh.3}_${cipher_hex}_${eh}\n")
+}

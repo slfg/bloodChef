@@ -1,0 +1,494 @@
+namespace bloodchef
+
+// === Code Tidy P2 (13 ops) ===
+
+// --- 1. Case Transforms: Camel, Kebab, Snake ---
+priv fn split_words(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let prev_lower = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !is_alnum {
+            if !cur.is_empty() { words.push(cur.into_str_lossy()); cur = std.bytes.Bytes.new() }
+            prev_lower = false
+            continue
+        }
+        let is_upper = b >= 'A' && b <= 'Z'
+        if is_upper && prev_lower && !cur.is_empty() {
+            words.push(cur.into_str_lossy()); cur = std.bytes.Bytes.new()
+        }
+        cur.push_byte(if is_upper { b + 32 } else { b })
+        prev_lower = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+    }
+    if !cur.is_empty() { words.push(cur.into_str_lossy()) }
+    words
+}
+
+pub fn run_case_conv(input: [u8], mode: str) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("case conversion expects UTF-8") }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let words = split_words(line)
+        match mode {
+            "camel" => {
+                for wi in 0..words.len() {
+                    let w = words[wi]
+                    if wi > 0 && w.len() > 0 {
+                        let c = w.byte(0)
+                        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+                        if w.len() > 1 { out.push_str(w[1..w.len()]) }
+                    } else { out.push_str(w) }
+                }
+            }
+            "snake" => out.push_str(std.text.join(words, "_")),
+            "kebab" => out.push_str(std.text.join(words, "-")),
+            _ => fail usage_err("unknown case mode '$mode'"),
+        }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+// --- 2. BSON Serialize (JSON -> BSON binary) ---
+priv fn bson_encode_val(name: str, val: JVal, mut out: std.bytes.Bytes) fails { ChefError } {
+    match val {
+        .Null => { out.push_byte(0x0a); out.push_str(name); out.push_byte(0) }
+        .Bool { v } => { out.push_byte(0x08); out.push_str(name); out.push_byte(0); out.push_byte(if v { 1 } else { 0 }) }
+        .Num { raw, is_float } => {
+            if !is_float {
+                let iv_opt: Option<i64> = try std.num.parse_i64(raw)
+                if iv_opt is .Some(iv) {
+                    if iv >= -2147483648 && iv <= 2147483647 {
+                        out.push_byte(0x10); out.push_str(name); out.push_byte(0); out.push_u32_le(iv.to_i32().to_u32())
+                    } else {
+                        out.push_byte(0x12); out.push_str(name); out.push_byte(0); out.push_u64_le(iv.to_u64())
+                    }
+                    return
+                }
+            }
+            let f = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => fail chef_err("invalid BSON number '$raw'") }
+            out.push_byte(0x01); out.push_str(name); out.push_byte(0); out.push_u64_le(std.f64.to_bits(f))
+        }
+        .Str { v } => {
+            out.push_byte(0x02); out.push_str(name); out.push_byte(0)
+            out.push_u32_le((v.len() + 1).to_u32()); out.push_str(v); out.push_byte(0)
+        }
+        .Arr { items } => {
+            out.push_byte(0x04); out.push_str(name); out.push_byte(0)
+            let body = std.bytes.Bytes.new()
+            for i in 0..items.len() { bson_encode_val(std.text.show(i), items[i], mut body)? }
+            out.push_u32_le((body.len() + 5).to_u32()); out.push_bytes(body); out.push_byte(0)
+        }
+        .Obj { keys, vals } => {
+            out.push_byte(0x03); out.push_str(name); out.push_byte(0)
+            let body = std.bytes.Bytes.new()
+            for i in 0..keys.len() { bson_encode_val(keys[i], vals[i], mut body)? }
+            out.push_u32_le((body.len() + 5).to_u32()); out.push_bytes(body); out.push_byte(0)
+        }
+    }
+}
+
+pub fn run_bson_encode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let j = parse_json_ast(input)?
+    let .Obj { keys, vals } = j else { fail chef_err("BSON root value must be a JSON object") }
+    let body = std.bytes.Bytes.new()
+    for i in 0..keys.len() { bson_encode_val(keys[i], vals[i], mut body)? }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    out.push_u32_le((body.len() + 5).to_u32())
+    out.push_bytes(body)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+// --- 3. PHP Serialize (JSON -> PHP serialize format) ---
+priv fn php_ser_val(val: JVal, mut out: std.bytes.Bytes) {
+    match val {
+        .Null => out.push_str("N;"),
+        .Bool { v } => out.push_str(if v { "b:1;" } else { "b:0;" }),
+        .Num { raw, is_float } => {
+            out.push_str(if is_float { "d:" } else { "i:" })
+            out.push_str(raw); out.push_byte(';')
+        }
+        .Str { v } => {
+            out.push_str("s:"); out.push_u64(v.len()); out.push_str(":\""); out.push_str(v); out.push_str("\";")
+        }
+        .Arr { items } => {
+            out.push_str("a:"); out.push_u64(items.len()); out.push_str(":{")
+            for i in 0..items.len() {
+                out.push_str("i:"); out.push_u64(i); out.push_byte(';')
+                php_ser_val(items[i], mut out)
+            }
+            out.push_byte('}')
+        }
+        .Obj { keys, vals } => {
+            out.push_str("a:"); out.push_u64(keys.len()); out.push_str(":{")
+            for i in 0..keys.len() {
+                out.push_str("s:"); out.push_u64(keys[i].len()); out.push_str(":\""); out.push_str(keys[i]); out.push_str("\";")
+                php_ser_val(vals[i], mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn run_php_serialize(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let j = parse_json_ast(input)?
+    let out = std.bytes.Bytes.new()
+    php_ser_val(j, mut out)
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+// --- 4. Strip comments & collapse whitespace helper ---
+priv fn strip_c_comments_keep_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b; out.push_byte(b); i += 1
+            while i < s.len() {
+                let c = s.byte(i); out.push_byte(c); i += 1
+                if c == '\\' && i < s.len() { out.push_byte(s.byte(i)); i += 1 }
+                else if c == q { break }
+            }
+            continue
+        }
+        if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < s.len() && !(s.byte(i) == '*' && s.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < s.len() { i + 2 } else { s.len() }
+            continue
+        }
+        if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        out.push_byte(b); i += 1
+    }
+    out.into_str_lossy()
+}
+
+// --- 5. CSS Beautify / Minify ---
+pub fn run_css_fmt(input: [u8], minify: bool) -> Vec<u8> fails { ChefError } {
+    let raw = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("css expects UTF-8") }
+    let s = if minify { strip_c_comments_keep_str(raw) } else { raw }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 32)
+    let indent: u64 = 0
+    let pending_ws = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            if pending_ws && minify && out.len() > 0 { out.push_byte(' ') }
+            pending_ws = false
+            let q = b; out.push_byte(b); i += 1
+            while i < s.len() {
+                let c = s.byte(i); out.push_byte(c); i += 1
+                if c == '\\' && i < s.len() { out.push_byte(s.byte(i)); i += 1 }
+                else if c == q { break }
+            }
+            continue
+        }
+        if minify {
+            if is_ascii_ws(b) { pending_ws = true; i += 1; continue }
+            if b == '{' || b == '}' || b == ';' || b == ':' || b == ',' {
+                pending_ws = false
+                out.push_byte(b); i += 1; continue
+            }
+            if pending_ws && out.len() > 0 {
+                let prev = out.view_of()[out.len() - 1]
+                if prev != '{' && prev != '}' && prev != ';' && prev != ':' && prev != ',' { out.push_byte(' ') }
+            }
+            pending_ws = false
+            out.push_byte(b); i += 1
+        } else {
+            if is_ascii_ws(b) { pending_ws = true; i += 1; continue }
+            if b == '{' {
+                out.push_str(" {\n"); indent += 1; pending_ws = false
+                for _ in 0..indent { out.push_str("  ") }
+            } else if b == '}' {
+                if indent > 0 { indent -= 1 }
+                out.push_byte('\n')
+                for _ in 0..indent { out.push_str("  ") }
+                out.push_str("}\n")
+                for _ in 0..indent { out.push_str("  ") }
+                pending_ws = false
+            } else if b == ';' {
+                out.push_str(";\n")
+                for _ in 0..indent { out.push_str("  ") }
+                pending_ws = false
+            } else {
+                if pending_ws && out.len() > 0 {
+                    let prev = out.view_of()[out.len() - 1]
+                    if prev != '\n' && prev != ' ' { out.push_byte(' ') }
+                }
+                pending_ws = false
+                out.push_byte(b)
+            }
+            i += 1
+        }
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+// --- 6. JavaScript Minify ---
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+pub fn run_js_minify(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("js-min expects UTF-8") }
+    let s = strip_c_comments_keep_str(raw)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pending_ws = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' || b == '`' {
+            if pending_ws && out.len() > 0 && is_ident_char(out.view_of()[out.len() - 1]) { out.push_byte(' ') }
+            pending_ws = false
+            let q = b; out.push_byte(b); i += 1
+            while i < s.len() {
+                let c = s.byte(i); out.push_byte(c); i += 1
+                if c == '\\' && i < s.len() { out.push_byte(s.byte(i)); i += 1 }
+                else if c == q { break }
+            }
+            continue
+        }
+        if is_ascii_ws(b) { pending_ws = true; i += 1; continue }
+        if pending_ws && out.len() > 0 {
+            let prev = out.view_of()[out.len() - 1]
+            if (is_ident_char(prev) && is_ident_char(b)) || (prev == '+' && b == '+') || (prev == '-' && b == '-') {
+                out.push_byte(' ')
+            }
+        }
+        pending_ws = false
+        out.push_byte(b); i += 1
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+// --- 7. JavaScript Parser (lexer + structural outline AST JSON) ---
+pub fn run_js_parse(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("js-ast expects UTF-8") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tokens\":[")
+    let first = true
+    let funcs: Vec<str> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    let prev_tok = ""
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' { line += 1; i += 1; continue }
+        if is_ascii_ws(b) { i += 1; continue }
+        let kind = ""
+        let val = ""
+        let tok_line = line
+        if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' {
+            let st = i; while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            kind = "comment"; val = s[st..i].clone()
+        } else if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' {
+            let st = i; i += 2
+            while i + 1 < s.len() && !(s.byte(i) == '*' && s.byte(i + 1) == '/') { if s.byte(i) == '\n' { line += 1 }; i += 1 }
+            i = if i + 1 < s.len() { i + 2 } else { s.len() }
+            kind = "comment"; val = s[st..i].clone()
+        } else if b == '"' || b == '\'' || b == '`' {
+            let q = b; let st = i; i += 1
+            while i < s.len() {
+                let c = s.byte(i); if c == '\n' { line += 1 }; i += 1
+                if c == '\\' && i < s.len() { i += 1 }
+                else if c == q { break }
+            }
+            kind = "string"; val = s[st..i].clone()
+        } else if b >= '0' && b <= '9' {
+            let st = i
+            while i < s.len() && (is_ident_char(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+            kind = "number"; val = s[st..i].clone()
+        } else if is_ident_char(b) {
+            let st = i
+            while i < s.len() && is_ident_char(s.byte(i)) { i += 1 }
+            val = s[st..i].clone()
+            kind = match val {
+                "function" | "var" | "let" | "const" | "return" | "if" | "else" | "for" | "while" | "do" |
+                "switch" | "case" | "break" | "continue" | "class" | "new" | "this" | "try" | "catch" |
+                "finally" | "throw" | "import" | "export" | "from" | "async" | "await" | "true" | "false" |
+                "null" | "undefined" | "typeof" | "instanceof" | "in" | "of" => "keyword",
+                _ => "ident",
+            }
+            if prev_tok == "function" || prev_tok == "class" { funcs.push("$prev_tok:$val") }
+            prev_tok = val.clone()
+        } else {
+            let st = i; i += 1
+            kind = "punct"; val = s[st..i].clone()
+            prev_tok = val.clone()
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"type\":\"$kind\",\"line\":$tok_line,\"value\":")
+        push_json_str(mut out, val)
+        out.push_byte('}')
+    }
+    out.push_str("],\"declarations\":[")
+    for fi in 0..funcs.len() {
+        if fi > 0 { out.push_byte(',') }
+        push_json_str(mut out, funcs[fi])
+    }
+    out.push_str("]}\n")
+    out.into_vec()
+}
+
+// --- 8. Generic Code Beautify ---
+pub fn run_code_beautify(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("code-fmt expects UTF-8") }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 64)
+    let indent: u64 = 0
+    let at_sol = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            if at_sol { for _ in 0..indent { out.push_str("  ") }; at_sol = false }
+            let q = b; out.push_byte(b); i += 1
+            while i < s.len() {
+                let c = s.byte(i); out.push_byte(c); i += 1
+                if c == '\\' && i < s.len() { out.push_byte(s.byte(i)); i += 1 }
+                else if c == q { break }
+            }
+            continue
+        }
+        if b == '{' {
+            if !at_sol { out.push_byte(' ') } else { for _ in 0..indent { out.push_str("  ") } }
+            out.push_str("{\n"); indent += 1; at_sol = true; i += 1
+        } else if b == '}' {
+            if indent > 0 { indent -= 1 }
+            if !at_sol { out.push_byte('\n') }
+            for _ in 0..indent { out.push_str("  ") }
+            out.push_str("}\n"); at_sol = true; i += 1
+        } else if b == ';' {
+            out.push_str(";\n"); at_sol = true; i += 1
+        } else if b == '\n' || b == '\r' {
+            if !at_sol { out.push_byte('\n'); at_sol = true }
+            i += 1
+        } else if at_sol && (b == ' ' || b == '\t') {
+            i += 1
+        } else {
+            if at_sol { for _ in 0..indent { out.push_str("  ") }; at_sol = false }
+            out.push_byte(b); i += 1
+        }
+    }
+    if !at_sol { out.push_byte('\n') }
+    out.into_vec()
+}
+
+// --- 9. SQL Beautify / Minify ---
+priv fn is_sql_clause(up: str) -> bool {
+    match up {
+        "SELECT" | "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" |
+        "INSERT" | "UPDATE" | "DELETE" | "SET" | "VALUES" | "JOIN" | "INNER" | "LEFT" |
+        "RIGHT" | "FULL" | "OUTER" | "CROSS" | "UNION" | "CREATE" | "ALTER" | "DROP" | "AND" | "OR" => true,
+        _ => false,
+    }
+}
+
+priv fn to_upper_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+pub fn run_sql_fmt(input: [u8], minify: bool) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("sql expects UTF-8") }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 32)
+    let pending_ws = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '-' && i + 1 < s.len() && s.byte(i + 1) == '-' {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            pending_ws = true; continue
+        }
+        if b == '\'' || b == '"' {
+            if pending_ws && out.len() > 0 { out.push_byte(' ') }
+            pending_ws = false
+            let q = b; out.push_byte(b); i += 1
+            while i < s.len() {
+                let c = s.byte(i); out.push_byte(c); i += 1
+                if c == q {
+                    if i < s.len() && s.byte(i) == q { out.push_byte(q); i += 1 }
+                    else { break }
+                }
+            }
+            continue
+        }
+        if is_ascii_ws(b) { pending_ws = true; i += 1; continue }
+        if is_ident_char(b) {
+            let st = i
+            while i < s.len() && is_ident_char(s.byte(i)) { i += 1 }
+            let word = s[st..i]
+            let up = to_upper_ascii(word)
+            if !minify && out.len() > 0 && is_sql_clause(up) {
+                if up == "AND" || up == "OR" { out.push_str("\n  ") }
+                else { out.push_byte('\n') }
+                out.push_str(up)
+            } else {
+                if pending_ws && out.len() > 0 { out.push_byte(' ') }
+                out.push_str(if !minify && is_sql_clause(up) { up } else { word.clone() })
+            }
+            pending_ws = false
+            continue
+        }
+        if b == ';' {
+            out.push_str(if minify { ";" } else { ";\n" })
+            pending_ws = false; i += 1; continue
+        }
+        if pending_ws && out.len() > 0 && b != ',' && b != ')' {
+            out.push_byte(' ')
+        }
+        pending_ws = false
+        out.push_byte(b); i += 1
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+// --- 10. XML Minify ---
+pub fn run_xml_minify(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("xml-min expects UTF-8") }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '<' {
+            if i + 4 <= s.len() && s[i..(i + 4)] == "<!--" {
+                let end = i + 4
+                while end + 3 <= s.len() && s[end..(end + 3)] != "-->" { end += 1 }
+                i = if end + 3 <= s.len() { end + 3 } else { s.len() }
+                continue
+            }
+            if i + 9 <= s.len() && s[i..(i + 9)] == "<![CDATA[" {
+                let end = i + 9
+                while end + 3 <= s.len() && s[end..(end + 3)] != "]]>" { end += 1 }
+                let stop = if end + 3 <= s.len() { end + 3 } else { s.len() }
+                out.push_str(s[i..stop]); i = stop; continue
+            }
+            let st = i; while i < s.len() && s.byte(i) != '>' { i += 1 }
+            if i < s.len() { i += 1 }
+            out.push_str(s[st..i])
+        } else {
+            let st = i; while i < s.len() && s.byte(i) != '<' { i += 1 }
+            let txt = s[st..i].trim()
+            if !txt.is_empty() { out.push_str(txt) }
+        }
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}

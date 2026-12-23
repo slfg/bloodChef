@@ -1,0 +1,213 @@
+namespace bloodchef
+
+// === Compression P2 (2 ops): LZString Compress & LZMA-Alone (.lzma) Compress ===
+
+const LZSTR_B64_KEY: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+
+priv struct LzStrBitWriter {
+    bits_per_char: u64
+    out: Vec<u32>
+    val: u64 = 0
+    pos: u64 = 0
+}
+
+priv fn lzs_write_bit(mut bw: LzStrBitWriter, bit: u64) {
+    bw.val = (bw.val << 1) | (bit & 1)
+    if bw.pos == bw.bits_per_char - 1 {
+        bw.pos = 0
+        bw.out.push(bw.val.to_u32())
+        bw.val = 0
+    } else {
+        bw.pos += 1
+    }
+}
+
+priv fn lzs_write_bits_lsb(mut bw: LzStrBitWriter, count: u64, value: u64) {
+    let v = value
+    for _ in 0..count {
+        lzs_write_bit(mut bw, v & 1)
+        v >>= 1
+    }
+}
+
+/// Pure-Blood Pieroxy LZ-String compressor (pairs with `lzstring -d`; `--b64` emits Base64 form).
+pub fn run_lzstring_compress(input: [u8], b64: bool) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("lzstring -c expects UTF-8") }
+    if text.is_empty() { return [] }
+    let dict: Map<str, u64> = Map.new()
+    let fresh: Set<str> = Set.new()
+    let bw = LzStrBitWriter { bits_per_char: if b64 { 6 } else { 16 }, out: [] }
+    let enlarge_in: u64 = 2
+    let dict_size: u64 = 3
+    let num_bits: u64 = 2
+    let w = ""
+
+    for cp in text.chars() {
+        let cb = std.bytes.Bytes.new(); let _ok = push_utf8(mut cb, cp)
+        let c = cb.into_str_lossy()
+        if !dict.contains(c) {
+            dict.insert(c.clone(), dict_size)
+            dict_size += 1
+            let _ins = fresh.insert(c.clone())
+        }
+        let wc = if w.is_empty() { c.clone() } else { "$w$c" }
+        if dict.contains(wc) {
+            w = wc
+        } else {
+            if fresh.contains(w) {
+                let d0 = std.text.decode_char(w, 0)
+                let code = d0.c.to_u64()
+                if code < 256 {
+                    lzs_write_bits_lsb(mut bw, num_bits, 0)
+                    lzs_write_bits_lsb(mut bw, 8, code)
+                } else {
+                    lzs_write_bits_lsb(mut bw, num_bits, 1)
+                    lzs_write_bits_lsb(mut bw, 16, code)
+                }
+                enlarge_in -= 1
+                if enlarge_in == 0 { enlarge_in = 1u64 << num_bits; num_bits += 1 }
+                let _rm = fresh.remove(w)
+            } else {
+                lzs_write_bits_lsb(mut bw, num_bits, dict.lookup(w) ?? 0)
+            }
+            enlarge_in -= 1
+            if enlarge_in == 0 { enlarge_in = 1u64 << num_bits; num_bits += 1 }
+            dict.insert(wc, dict_size)
+            dict_size += 1
+            w = c
+        }
+    }
+    if !w.is_empty() {
+        if fresh.contains(w) {
+            let d0 = std.text.decode_char(w, 0)
+            let code = d0.c.to_u64()
+            if code < 256 {
+                lzs_write_bits_lsb(mut bw, num_bits, 0)
+                lzs_write_bits_lsb(mut bw, 8, code)
+            } else {
+                lzs_write_bits_lsb(mut bw, num_bits, 1)
+                lzs_write_bits_lsb(mut bw, 16, code)
+            }
+            enlarge_in -= 1
+            if enlarge_in == 0 { enlarge_in = 1u64 << num_bits; num_bits += 1 }
+            let _rm = fresh.remove(w)
+        } else {
+            lzs_write_bits_lsb(mut bw, num_bits, dict.lookup(w) ?? 0)
+        }
+        enlarge_in -= 1
+        if enlarge_in == 0 { enlarge_in = 1u64 << num_bits; num_bits += 1 }
+    }
+    lzs_write_bits_lsb(mut bw, num_bits, 2) // EOS
+    while true {
+        bw.val <<= 1
+        if bw.pos == bw.bits_per_char - 1 { bw.out.push(bw.val.to_u32()); break }
+        bw.pos += 1
+    }
+
+    if b64 {
+        let out = std.bytes.Bytes.with_capacity(bw.out.len() + 4)
+        for v in bw.out { out.push_byte(LZSTR_B64_KEY.byte(v.to_u64())) }
+        let rem = bw.out.len() % 4
+        if rem == 1 { out.push_str("===") }
+        else if rem == 2 { out.push_str("==") }
+        else if rem == 3 { out.push_byte('=') }
+        out.push_byte('\n')
+        return out.into_vec()
+    }
+    let out = std.bytes.Bytes.with_capacity(bw.out.len() * 3)
+    for v in bw.out {
+        let _ok = push_utf8(mut out, v)
+    }
+    out.into_vec()
+}
+
+// === LZMA-Alone (.lzma) Range-Coded Compressor (readable by `xz`/`lzma`/Python `lzma.decompress`) ===
+// Uses valid LZMA1 properties (lc=3, lp=0, pb=2 -> props byte 0x5d, dict=4 MiB) and exact LZMA range coder!
+struct LzmaRC {
+    out: std.bytes.Bytes
+    range: u32 = 0xffffffff
+    low: u64 = 0
+    cache: u8 = 0
+    cache_size: u64 = 1
+}
+
+priv fn rc_shift_low(mut rc: LzmaRC) {
+    if (rc.low >> 32) != 0 || (rc.low & 0xffffffff) < 0xff000000 {
+        let temp = rc.cache
+        let carry = (rc.low >> 32).to_u8()
+        while rc.cache_size > 0 {
+            rc.out.push_byte(temp.wrapping_add(carry))
+            temp = 0xff
+            rc.cache_size -= 1
+        }
+        rc.cache = ((rc.low >> 24) & 0xff).to_u8()
+    }
+    rc.cache_size += 1
+    rc.low = (rc.low << 8) & 0xffffffff
+}
+
+priv fn rc_encode_bit(mut rc: LzmaRC, mut prob: u16, bit: u32) {
+    let bound = (rc.range >> 11).wrapping_mul(prob.to_u32())
+    if bit == 0 {
+        rc.range = bound
+        prob = prob.wrapping_add((2048u16 - prob) >> 5)
+    } else {
+        rc.low += bound.to_u64()
+        rc.range = rc.range.wrapping_sub(bound)
+        prob = prob.wrapping_sub(prob >> 5)
+    }
+    if (rc.range & 0xff000000) == 0 {
+        rc.range <<= 8
+        rc_shift_low(mut rc)
+    }
+}
+
+priv fn rc_encode_bit_idx(mut rc: LzmaRC, mut probs: [u16], idx: u64, bit: u32) {
+    let prob = probs[idx]
+    let bound = (rc.range >> 11).wrapping_mul(prob.to_u32())
+    if bit == 0 {
+        rc.range = bound
+        probs[idx] = prob.wrapping_add((2048u16 - prob) >> 5)
+    } else {
+        rc.low += bound.to_u64()
+        rc.range = rc.range.wrapping_sub(bound)
+        probs[idx] = prob.wrapping_sub(prob >> 5)
+    }
+    if (rc.range & 0xff000000) == 0 {
+        rc.range <<= 8
+        rc_shift_low(mut rc)
+    }
+}
+
+/// Pure-Blood LZMA1-Alone (`.lzma`) compressor (valid 13-byte header + LZMA range-coded literals; compatible with Python `lzma.decompress`).
+pub fn run_lzma_compress(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 64)
+    // LZMA-Alone 13-byte header: props=0x5d (lc=3, lp=0, pb=2), dict_size=4096 (0x00001000 LE), unpacked_size LE u64
+    out.push_byte(0x5d)
+    out.push_u32_le(4096)
+    out.push_u64_le(input.len())
+
+    let rc = LzmaRC { out }
+    let is_match: [u16; 192] = [1024; 192]
+    let lit_probs: Vec<u16> = Vec.with_capacity(0x300 * 8)
+    for _ in 0..(0x300u64 * 8) { lit_probs.push(1024) }
+    // Initial leading 0 byte required by LZMA range decoder
+    let prev: u8 = 0
+    for i in 0..input.len() {
+        let pos_state = i & 3
+        rc_encode_bit_idx(mut rc, mut is_match, pos_state, 0) // state=0, literal
+        let ctx = (prev >> 5).to_u64() * 0x300
+        let sym = input[i].to_u32() | 0x100
+        let b: u32 = 8
+        while b > 0 {
+            b -= 1
+            let bit = (sym >> b) & 1
+            let tree_idx = sym >> (b + 1)
+            rc_encode_bit_idx(mut rc, mut lit_probs, ctx + tree_idx.to_u64(), bit)
+        }
+        prev = input[i]
+    }
+    // Flush 5 range coder bytes
+    for _ in 0..5u64 { rc_shift_low(mut rc) }
+    rc.out.into_vec()
+}

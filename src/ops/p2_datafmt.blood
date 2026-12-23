@@ -1,0 +1,961 @@
+namespace bloodchef
+
+// === 1. Escape Smart Characters ===
+/// Replaces curly quotes, en/em dashes, ellipsis, NBSP, bullets, etc. with plain ASCII equivalents.
+pub fn run_smart_ascii(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("smart-ascii expects UTF-8") }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        match cp {
+            0x2018 | 0x2019 | 0x201a | 0x201b | 0x2032 | 0x00b4 => out.push_byte('\''),
+            0x201c | 0x201d | 0x201e | 0x201f | 0x2033 => out.push_byte('"'),
+            0x00ab => out.push_str("<<"),
+            0x00bb => out.push_str(">>"),
+            0x2039 => out.push_byte('<'),
+            0x203a => out.push_byte('>'),
+            0x2010 | 0x2011 | 0x2012 | 0x2013 | 0x2212 => out.push_byte('-'),
+            0x2014 | 0x2015 => out.push_str("--"),
+            0x2026 => out.push_str("..."),
+            0x00a0 | 0x2002 | 0x2003 | 0x2009 | 0x202f => out.push_byte(' '),
+            0x200b | 0x200c | 0x200d | 0xfeff => {}
+            0x2022 | 0x2023 | 0x25e6 => out.push_byte('*'),
+            0x00b7 => out.push_byte('.'),
+            0x00d7 => out.push_byte('x'),
+            0x00f7 => out.push_byte('/'),
+            0x00bc => out.push_str("1/4"),
+            0x00bd => out.push_str("1/2"),
+            0x00be => out.push_str("3/4"),
+            0x00a9 => out.push_str("(c)"),
+            0x00ae => out.push_str("(R)"),
+            0x2122 => out.push_str("(TM)"),
+            _ => { let _ok = push_utf8(mut out, cp) }
+        }
+    }
+    out.into_vec()
+}
+
+// === 2. Escape / Unescape Unicode Characters (JS, CSS, HTML, Python, %uXXXX) ===
+@derive(Copy, Eq)
+pub enum UniEscStyle {
+    Js
+    JsBrace
+    Css
+    HtmlHex
+    HtmlDec
+    PctU
+    Python
+}
+
+@derive(Copy)
+pub struct UniEscOptions {
+    pub decode: bool = false
+    pub style: UniEscStyle = .Js
+    pub all: bool = false
+}
+
+priv fn push_hex_fixed(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let i = width
+    while i > 0 {
+        i -= 1
+        let nib = (v >> (i * 4)) & 0x0f
+        out.push_byte(std.enc.hex_digit_in(nib, .Lower))
+    }
+}
+
+/// Escapes or unescapes Unicode characters across JS (\uHHHH/\u{...}), CSS (\HHHH ), HTML (&#xHHHH;/&#DDDD;), Python (\UHHHHHHHH), and %uXXXX.
+pub fn run_uni_escape(input: [u8], opts: UniEscOptions) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("u-escape expects UTF-8") }
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+        for cp in s.chars() {
+            if !opts.all && cp >= 0x20 && cp <= 0x7e {
+                let _ok = push_utf8(mut out, cp)
+                continue
+            }
+            match opts.style {
+                .Js => {
+                    if cp <= 0xffff {
+                        out.push_str("\\u")
+                        push_hex_fixed(mut out, cp.to_u64(), 4)
+                    } else {
+                        let u = cp - 0x10000
+                        let hi = 0xd800 + (u >> 10)
+                        let lo = 0xdc00 + (u & 0x3ff)
+                        out.push_str("\\u"); push_hex_fixed(mut out, hi.to_u64(), 4)
+                        out.push_str("\\u"); push_hex_fixed(mut out, lo.to_u64(), 4)
+                    }
+                }
+                .JsBrace => { out.push_str("\\u{"); out.push_str(std.enc.hex_str_in(big_to_be_bytes(big_from_u64(cp.to_u64())), .Lower)); out.push_byte('}') }
+                .Css => { out.push_byte('\\'); push_hex_fixed(mut out, cp.to_u64(), 4); out.push_byte(' ') }
+                .HtmlHex => { out.push_str("&#x"); out.push_str(std.enc.hex_str_in(big_to_be_bytes(big_from_u64(cp.to_u64())), .Lower)); out.push_byte(';') }
+                .HtmlDec => { out.push_str("&#"); out.push_u64(cp.to_u64()); out.push_byte(';') }
+                .PctU => {
+                    if cp <= 0xffff { out.push_str("%u"); push_hex_fixed(mut out, cp.to_u64(), 4) }
+                    else {
+                        let u = cp - 0x10000
+                        out.push_str("%u"); push_hex_fixed(mut out, (0xd800 + (u >> 10)).to_u64(), 4)
+                        out.push_str("%u"); push_hex_fixed(mut out, (0xdc00 + (u & 0x3ff)).to_u64(), 4)
+                    }
+                }
+                .Python => {
+                    if cp <= 0xffff { out.push_str("\\u"); push_hex_fixed(mut out, cp.to_u64(), 4) }
+                    else { out.push_str("\\U"); push_hex_fixed(mut out, cp.to_u64(), 8) }
+                }
+            }
+        }
+        return out.into_vec()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 6 <= s.len() && s.byte(i + 1) == 'u' {
+            let val: u32 = 0
+            let ok = for k in 0..4u64 {
+                match std.enc.hex_nibble(s.byte(i + 2 + k)) {
+                    .Some(d) => val = (val << 4) | d.to_u32(),
+                    .None => break false,
+                }
+            } else { true }
+            if ok {
+                if val >= 0xd800 && val <= 0xdbff && i + 12 <= s.len() && s.byte(i + 6) == '%' && s.byte(i + 7) == 'u' {
+                    let lo: u32 = 0
+                    let lok = for k in 0..4u64 {
+                        match std.enc.hex_nibble(s.byte(i + 8 + k)) {
+                            .Some(d) => lo = (lo << 4) | d.to_u32(),
+                            .None => break false,
+                        }
+                    } else { true }
+                    if lok && lo >= 0xdc00 && lo <= 0xdfff {
+                        let _ok = push_utf8(mut out, 0x10000 + ((val - 0xd800) << 10) + (lo - 0xdc00))
+                        i += 12; continue
+                    }
+                }
+                if push_utf8(mut out, val) { i += 6; continue }
+            }
+        }
+        if b == '\\' && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == 'U' && i + 10 <= s.len() {
+                let val: u32 = 0
+                let ok = for k in 0..8u64 {
+                    match std.enc.hex_nibble(s.byte(i + 2 + k)) {
+                        .Some(d) => val = (val << 4) | d.to_u32(),
+                        .None => break false,
+                    }
+                } else { true }
+                if ok && push_utf8(mut out, val) { i += 10; continue }
+            }
+            if n == 'u' && i + 2 < s.len() && s.byte(i + 2) == '{' {
+                let j = i + 3; let cp: u32 = 0; let digits: u64 = 0
+                while j < s.len() && s.byte(j) != '}' {
+                    match std.enc.hex_nibble(s.byte(j)) {
+                        .Some(d) => { cp = (cp << 4) | d.to_u32(); digits += 1; j += 1 }
+                        .None => { digits = 0; break }
+                    }
+                }
+                if digits > 0 && j < s.len() && s.byte(j) == '}' && push_utf8(mut out, cp) {
+                    i = j + 1; continue
+                }
+            }
+            if n == 'u' && i + 6 <= s.len() {
+                let val: u32 = 0
+                let ok = for k in 0..4u64 {
+                    match std.enc.hex_nibble(s.byte(i + 2 + k)) {
+                        .Some(d) => val = (val << 4) | d.to_u32(),
+                        .None => break false,
+                    }
+                } else { true }
+                if ok {
+                    if val >= 0xd800 && val <= 0xdbff && i + 12 <= s.len() && s.byte(i + 6) == '\\' && s.byte(i + 7) == 'u' {
+                        let lo: u32 = 0
+                        let lok = for k in 0..4u64 {
+                            match std.enc.hex_nibble(s.byte(i + 8 + k)) {
+                                .Some(d) => lo = (lo << 4) | d.to_u32(),
+                                .None => break false,
+                            }
+                        } else { true }
+                        if lok && lo >= 0xdc00 && lo <= 0xdfff {
+                            let _ok = push_utf8(mut out, 0x10000 + ((val - 0xd800) << 10) + (lo - 0xdc00))
+                            i += 12; continue
+                        }
+                    }
+                    if push_utf8(mut out, val) { i += 6; continue }
+                }
+            }
+            // CSS hex escape \HHHH( )
+            if std.enc.hex_nibble(n) is .Some(_) {
+                let j = i + 1; let cp: u32 = 0; let cnt: u64 = 0
+                while j < s.len() && cnt < 6 {
+                    match std.enc.hex_nibble(s.byte(j)) {
+                        .Some(d) => { cp = (cp << 4) | d.to_u32(); cnt += 1; j += 1 }
+                        .None => break,
+                    }
+                }
+                if cnt > 0 && push_utf8(mut out, cp) {
+                    if j < s.len() && s.byte(j) == ' ' { j += 1 }
+                    i = j; continue
+                }
+            }
+        }
+        if b == '&' && i + 3 < s.len() && s.byte(i + 1) == '#' {
+            let is_hex = s.byte(i + 2) == 'x' || s.byte(i + 2) == 'X'
+            let j = if is_hex { i + 3 } else { i + 2 }
+            let cp: u64 = 0; let cnt: u64 = 0
+            while j < s.len() && s.byte(j) != ';' && cnt < 8 {
+                let c = s.byte(j)
+                if is_hex {
+                    match std.enc.hex_nibble(c) {
+                        .Some(d) => cp = cp * 16 + d.to_u64(),
+                        .None => { cnt = 0; break },
+                    }
+                } else {
+                    if c >= '0' && c <= '9' { cp = cp * 10 + (c - '0').to_u64() } else { cnt = 0; break }
+                }
+                cnt += 1; j += 1
+            }
+            if cnt > 0 && j < s.len() && s.byte(j) == ';' && cp <= 0x10ffff && push_utf8(mut out, cp.to_u32()) {
+                i = j + 1; continue
+            }
+        }
+        out.push_byte(b); i += 1
+    }
+    out.into_vec()
+}
+
+// === 3. BCD (Binary-Coded Decimal) ===
+@derive(Copy)
+pub struct BcdOptions {
+    pub decode: bool = false
+    pub unpacked: bool = false
+    pub little_endian: bool = false
+    pub signed: bool = false
+}
+
+/// Encodes decimal integers to packed/unpacked BCD (output as hex bytes) or decodes BCD bytes to decimal text.
+pub fn run_bcd(input: [u8], opts: BcdOptions) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("bcd expects ASCII decimal digits") }).trim()
+        let neg = false
+        let digits: Vec<u8> = []
+        for i in 0..raw.len() {
+            let c = raw.byte(i)
+            if i == 0 && (c == '-' || c == '+') { neg = c == '-'; continue }
+            if c == ' ' || c == '_' { continue }
+            if c < '0' || c > '9' { fail chef_err("invalid BCD digit") }
+            digits.push(c - '0')
+        }
+        if digits.len() == 0 { fail chef_err("bcd input has no digits") }
+        let out = std.bytes.Bytes.new()
+        if opts.unpacked {
+            for d in digits { out.push_byte(d) }
+            if opts.signed { out.push_byte(if neg { 0x0d } else { 0x0c }) }
+        } else {
+            let nibs: Vec<u8> = []
+            for d in digits { nibs.push(d) }
+            if opts.signed { nibs.push(if neg { 0x0d } else { 0x0c }) }
+            if nibs.len() % 2 == 1 {
+                let padded: Vec<u8> = [0]
+                for x in nibs { padded.push(x) }
+                nibs = padded
+            }
+            let i: u64 = 0
+            while i < nibs.len() {
+                let hi = nibs[i]; let lo = nibs[i + 1]
+                out.push_byte(if opts.little_endian { (lo << 4) | hi } else { (hi << 4) | lo })
+                i += 2
+            }
+        }
+        return out.into_vec()
+    }
+    let out = std.bytes.Bytes.new()
+    let neg = false
+    if opts.unpacked {
+        for i in 0..input.len() {
+            let b = input[i] & 0x0f
+            if b <= 9 { out.push_byte('0' + b) }
+            else if b == 0x0d || b == 0x0b { neg = true }
+            else if b == 0x0c || b == 0x0a || b == 0x0e || b == 0x0f {}
+            else { fail chef_err("invalid unpacked BCD byte at $i") }
+        }
+    } else {
+        for i in 0..input.len() {
+            let b = input[i]
+            let n1 = if opts.little_endian { b & 0x0f } else { (b >> 4) & 0x0f }
+            let n2 = if opts.little_endian { (b >> 4) & 0x0f } else { b & 0x0f }
+            if n1 <= 9 { out.push_byte('0' + n1) } else if n1 == 0x0d || n1 == 0x0b { neg = true }
+            if n2 <= 9 { out.push_byte('0' + n2) } else if n2 == 0x0d || n2 == 0x0b { neg = true }
+        }
+    }
+    let s = out.into_str_lossy()
+    let res = if neg { "-$s\n" } else { "$s\n" }
+    std.bytes.of_str(res)
+}
+
+// === 4. Braille (Unicode U+2800..U+283F Grade-1 English) ===
+const BRAILLE_ALPHA: [u8; 26] = [
+    0x01,0x03,0x09,0x19,0x11,0x0b,0x1b,0x13,0x0a,0x1a,
+    0x05,0x07,0x0d,0x1d,0x15,0x0f,0x1f,0x17,0x0e,0x1e,
+    0x25,0x27,0x3a,0x2d,0x3d,0x35,
+]
+
+pub fn run_braille(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("braille expects UTF-8") }
+    let out = std.bytes.Bytes.new()
+    if !decode {
+        let in_num = false
+        for cp in s.chars() {
+            if cp >= '0' && cp <= '9' {
+                if !in_num { let _ok = push_utf8(mut out, 0x283c); in_num = true }
+                let idx: u64 = if cp == '0' { 9 } else { (cp - '1').to_u64() }
+                let _ok = push_utf8(mut out, 0x2800 + BRAILLE_ALPHA[idx].to_u32())
+                continue
+            }
+            in_num = false
+            if cp >= 'A' && cp <= 'Z' {
+                let _ok = push_utf8(mut out, 0x2820)
+                let _ok2 = push_utf8(mut out, 0x2800 + BRAILLE_ALPHA[(cp - 'A').to_u64()].to_u32())
+            } else if cp >= 'a' && cp <= 'z' {
+                let _ok = push_utf8(mut out, 0x2800 + BRAILLE_ALPHA[(cp - 'a').to_u64()].to_u32())
+            } else if cp == ' ' { let _ok = push_utf8(mut out, 0x2800) }
+            else if cp == '.' { let _ok = push_utf8(mut out, 0x2832) }
+            else if cp == ',' { let _ok = push_utf8(mut out, 0x2802) }
+            else if cp == ';' { let _ok = push_utf8(mut out, 0x2806) }
+            else if cp == ':' { let _ok = push_utf8(mut out, 0x2812) }
+            else if cp == '!' { let _ok = push_utf8(mut out, 0x2816) }
+            else if cp == '?' { let _ok = push_utf8(mut out, 0x2826) }
+            else if cp == '-' { let _ok = push_utf8(mut out, 0x2824) }
+            else if cp == '\'' { let _ok = push_utf8(mut out, 0x2804) }
+            else { let _ok = push_utf8(mut out, cp) }
+        }
+        return out.into_vec()
+    }
+    let cap = false; let num = false
+    for cp in s.chars() {
+        if cp < 0x2800 || cp > 0x28ff {
+            cap = false; num = false
+            let _ok = push_utf8(mut out, cp)
+            continue
+        }
+        let pat = (cp - 0x2800).to_u8()
+        if pat == 0x20 { cap = true; continue }
+        if pat == 0x3c { num = true; continue }
+        if pat == 0x00 { out.push_byte(' '); cap = false; num = false; continue }
+        if pat == 0x32 { out.push_byte('.'); num = false; continue }
+        if pat == 0x02 { out.push_byte(','); num = false; continue }
+        if pat == 0x06 { out.push_byte(';'); num = false; continue }
+        if pat == 0x12 { out.push_byte(':'); num = false; continue }
+        if pat == 0x16 { out.push_byte('!'); num = false; continue }
+        if pat == 0x26 { out.push_byte('?'); num = false; continue }
+        if pat == 0x24 { out.push_byte('-'); num = false; continue }
+        if pat == 0x04 { out.push_byte('\''); num = false; continue }
+        let found: i64 = -1
+        for i in 0..26u64 { if BRAILLE_ALPHA[i] == pat { found = i.to_i64(); break } }
+        if found >= 0 {
+            if num && found <= 9 {
+                out.push_byte(if found == 9 { '0' } else { '1' + found.to_u8() })
+            } else {
+                let base: u8 = if cap { 'A' } else { 'a' }
+                out.push_byte(base + found.to_u8())
+                cap = false
+            }
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.into_vec()
+}
+
+// === 5. Modhex (YubiKey OTP) ===
+const MODHEX_ALPH: str = "cbdefghijklnrtuv"
+
+pub fn run_modhex(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    if !decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 2)
+        for i in 0..input.len() {
+            let b = input[i]
+            out.push_byte(MODHEX_ALPH.byte(((b >> 4) & 0x0f).to_u64()))
+            out.push_byte(MODHEX_ALPH.byte((b & 0x0f).to_u64()))
+        }
+        return out.into_vec()
+    }
+    let clean = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b = input[i]
+        if is_ascii_ws(b) { continue }
+        let c = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        clean.push_byte(c)
+    }
+    let cv = clean.view_of()
+    if cv.len() % 2 != 0 { fail chef_err("modhex input must have an even number of symbols") }
+    let out = std.bytes.Bytes.with_capacity(cv.len() / 2)
+    let i: u64 = 0
+    while i < cv.len() {
+        let hi: i64 = -1; let lo: i64 = -1
+        for k in 0..16u64 {
+            if MODHEX_ALPH.byte(k) == cv[i] { hi = k.to_i64() }
+            if MODHEX_ALPH.byte(k) == cv[i + 1] { lo = k.to_i64() }
+        }
+        if hi < 0 || lo < 0 { fail chef_err("invalid modhex character at byte $i") }
+        out.push_byte(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    out.into_vec()
+}
+
+// === 6. Text-Integer Conversion ===
+pub fn run_txt2int(input: [u8], decode: bool, little_endian: bool, hex_out: bool) -> Vec<u8> fails { ChefError } {
+    if !decode {
+        let n = if little_endian { big_from_le_bytes(input) } else { big_from_be_bytes(input) }
+        let s = if hex_out { "0x${big_to_hex(n)}\n" } else { "${big_to_dec(n)?}\n" }
+        return std.bytes.of_str(s)
+    }
+    let text = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("txt2int -d expects UTF-8 integer") }).trim()
+    let n = if hex_out || text.starts_with("0x") || text.starts_with("0X") { big_from_hex(text)? } else { big_from_dec(text)? }
+    if little_endian { big_to_le_bytes(n) } else { big_to_be_bytes(n) }
+}
+
+// === 7. Rison Encode / Decode ===
+priv fn rison_id_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '.' || b == '/' || b == '~'
+}
+priv fn rison_id_char(b: u8) -> bool {
+    rison_id_start(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn rison_enc_str(s: str, mut out: std.bytes.Bytes) {
+    let bare = !s.is_empty() && rison_id_start(s.byte(0))
+    if bare {
+        for i in 1..s.len() { if !rison_id_char(s.byte(i)) { bare = false; break } }
+    }
+    if bare && s != "true" && s != "false" && s != "null" { out.push_str(s); return }
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' || b == '!' { out.push_byte('!') }
+        out.push_byte(b)
+    }
+    out.push_byte('\'')
+}
+
+priv fn jval_to_rison(val: JVal, mut out: std.bytes.Bytes) {
+    match val {
+        .Null => out.push_str("!n"),
+        .Bool { v } => out.push_str(if v { "!t" } else { "!f" }),
+        .Num { raw, .. } => out.push_str(raw),
+        .Str { v } => rison_enc_str(v, mut out),
+        .Arr { items } => {
+            out.push_str("!(")
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                jval_to_rison(items[i], mut out)
+            }
+            out.push_byte(')')
+        }
+        .Obj { keys, vals } => {
+            out.push_byte('(')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                rison_enc_str(keys[i], mut out)
+                out.push_byte(':')
+                jval_to_rison(vals[i], mut out)
+            }
+            out.push_byte(')')
+        }
+    }
+}
+
+priv fn rison_parse_val(s: str, mut pos: u64, depth: u64) -> JVal fails { ChefError } {
+    if depth > 64 { fail chef_err("Rison nesting limit exceeded") }
+    if pos >= s.len() { fail chef_err("unexpected end of Rison") }
+    let b = s.byte(pos)
+    if b == '!' {
+        pos += 1
+        if pos >= s.len() { fail chef_err("truncated '!' in Rison") }
+        let n = s.byte(pos)
+        match n {
+            't' => { pos += 1; .Bool { v: true } }
+            'f' => { pos += 1; .Bool { v: false } }
+            'n' => { pos += 1; .Null }
+            '(' => {
+                pos += 1
+                let items: Vec<JVal> = []
+                if pos < s.len() && s.byte(pos) == ')' { pos += 1; return .Arr { items } }
+                while true {
+                    items.push(rison_parse_val(s, mut pos, depth + 1)?)
+                    if pos >= s.len() { fail chef_err("unterminated Rison array") }
+                    let ch = s.byte(pos)
+                    if ch == ')' { pos += 1; break }
+                    if ch != ',' { fail chef_err("expected ',' or ')' in Rison array") }
+                    pos += 1
+                }
+                .Arr { items }
+            }
+            _ => fail chef_err("unknown Rison '!' token"),
+        }
+    } else if b == '(' {
+        pos += 1
+        let keys: Vec<str> = []; let vals: Vec<JVal> = []
+        if pos < s.len() && s.byte(pos) == ')' { pos += 1; return .Obj { keys, vals } }
+        while true {
+            let k = rison_parse_val(s, mut pos, depth + 1)?
+            let ks = match k { .Str { v } => v, _ => fail chef_err("Rison object key must be string") }
+            if pos >= s.len() || s.byte(pos) != ':' { fail chef_err("expected ':' in Rison object") }
+            pos += 1
+            let v = rison_parse_val(s, mut pos, depth + 1)?
+            keys.push(ks); vals.push(v)
+            if pos >= s.len() { fail chef_err("unterminated Rison object") }
+            let ch = s.byte(pos)
+            if ch == ')' { pos += 1; break }
+            if ch != ',' { fail chef_err("expected ',' or ')' in Rison object") }
+            pos += 1
+        }
+        .Obj { keys, vals }
+    } else if b == '\'' {
+        pos += 1
+        let buf = std.bytes.Bytes.new()
+        while pos < s.len() {
+            let c = s.byte(pos); pos += 1
+            if c == '\'' { return .Str { v: buf.into_str_lossy() } }
+            if c == '!' {
+                if pos >= s.len() { fail chef_err("unterminated Rison escape") }
+                buf.push_byte(s.byte(pos)); pos += 1
+            } else {
+                buf.push_byte(c)
+            }
+        }
+        fail chef_err("unterminated Rison string")
+    } else if b == '-' || (b >= '0' && b <= '9') {
+        let start = pos; let is_float = false
+        while pos < s.len() {
+            let c = s.byte(pos)
+            if c == '.' || c == 'e' || c == 'E' { is_float = true }
+            if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' { pos += 1 }
+            else { break }
+        }
+        .Num { raw: s[start..pos].clone(), is_float }
+    } else if rison_id_start(b) {
+        let start = pos
+        while pos < s.len() && rison_id_char(s.byte(pos)) { pos += 1 }
+        .Str { v: s[start..pos].clone() }
+    } else {
+        fail chef_err("unexpected Rison character at byte $pos")
+    }
+}
+
+pub fn run_rison(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    if !decode {
+        let j = parse_json_ast(input)?
+        let out = std.bytes.Bytes.new()
+        jval_to_rison(j, mut out)
+        out.push_byte('\n')
+        return out.into_vec()
+    }
+    let s = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("rison -d expects UTF-8") }).trim()
+    let pos: u64 = 0
+    let j = rison_parse_val(s, mut pos, 0)?
+    let out = std.bytes.Bytes.new()
+    jval_to_json(j, mut out)
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+// === 8. AMF0 / AMF3 Encode & Decode ===
+priv fn read_be_f64(b: [u8], pos: u64) -> f64 {
+    let bits: u64 = 0
+    for i in 0..8u64 { bits = (bits << 8) | b[pos + i].to_u64() }
+    std.f64.from_bits(bits)
+}
+
+priv fn push_be_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_be(std.f64.to_bits(v))
+}
+
+priv fn amf0_decode_val(b: [u8], mut pos: u64, depth: u64, mut out: std.bytes.Bytes) fails { ChefError } {
+    if depth > 32 { fail chef_err("AMF nesting limit exceeded") }
+    if pos >= b.len() { fail chef_err("truncated AMF0 value") }
+    let t = b[pos]; pos += 1
+    match t {
+        0x00 => {
+            if pos + 8 > b.len() { fail chef_err("truncated AMF0 number") }
+            let f = read_be_f64(b, pos); pos += 8
+            out.push_str(std.text.show(f))
+        }
+        0x01 => {
+            if pos >= b.len() { fail chef_err("truncated AMF0 bool") }
+            out.push_str(if b[pos] != 0 { "true" } else { "false" }); pos += 1
+        }
+        0x02 => {
+            if pos + 2 > b.len() { fail chef_err("truncated AMF0 string len") }
+            let l = (b[pos].to_u64() << 8) | b[pos + 1].to_u64(); pos += 2
+            if pos + l > b.len() { fail chef_err("truncated AMF0 string") }
+            push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + l)]))
+            pos += l
+        }
+        0x03 | 0x08 => {
+            if t == 0x08 {
+                if pos + 4 > b.len() { fail chef_err("truncated AMF0 ECMA array count") }
+                pos += 4
+            }
+            out.push_byte('{')
+            let first = true
+            while true {
+                if pos + 2 > b.len() { fail chef_err("truncated AMF0 object key") }
+                let kl = (b[pos].to_u64() << 8) | b[pos + 1].to_u64(); pos += 2
+                if kl == 0 && pos < b.len() && b[pos] == 0x09 { pos += 1; break }
+                if pos + kl > b.len() { fail chef_err("truncated AMF0 key body") }
+                if !first { out.push_byte(',') }
+                first = false
+                push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + kl)]))
+                pos += kl
+                out.push_byte(':')
+                amf0_decode_val(b, mut pos, depth + 1, mut out)?
+            }
+            out.push_byte('}')
+        }
+        0x05 | 0x06 => out.push_str("null"),
+        0x0a => {
+            if pos + 4 > b.len() { fail chef_err("truncated AMF0 array len") }
+            let cnt = (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+            pos += 4
+            out.push_byte('[')
+            for i in 0..cnt {
+                if i > 0 { out.push_byte(',') }
+                amf0_decode_val(b, mut pos, depth + 1, mut out)?
+            }
+            out.push_byte(']')
+        }
+        0x0b => {
+            if pos + 10 > b.len() { fail chef_err("truncated AMF0 date") }
+            let ms = read_be_f64(b, pos); pos += 10
+            out.push_str("{\"$$date_ms\":${std.text.show(ms)}}")
+        }
+        0x0c => {
+            if pos + 4 > b.len() { fail chef_err("truncated AMF0 long string len") }
+            let l = (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+            pos += 4
+            if pos + l > b.len() { fail chef_err("truncated AMF0 long string") }
+            push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + l)]))
+            pos += l
+        }
+        0x11 => amf3_decode_val(b, mut pos, depth + 1, mut out)?,
+        _ => fail chef_err("unsupported AMF0 marker 0x${std.enc.hex_str_in([t], .Lower)} at byte ${pos - 1}"),
+    }
+}
+
+priv fn amf3_u29(b: [u8], mut pos: u64) -> u64 fails { ChefError } {
+    let val: u64 = 0
+    for i in 0..4u64 {
+        if pos >= b.len() { fail chef_err("truncated AMF3 u29") }
+        let c = b[pos]; pos += 1
+        if i == 3 { return (val << 8) | c.to_u64() }
+        val = (val << 7) | (c & 0x7f).to_u64()
+        if (c & 0x80) == 0 { return val }
+    }
+    val
+}
+
+priv fn amf3_decode_val(b: [u8], mut pos: u64, depth: u64, mut out: std.bytes.Bytes) fails { ChefError } {
+    if depth > 32 { fail chef_err("AMF3 nesting limit exceeded") }
+    if pos >= b.len() { fail chef_err("truncated AMF3 value") }
+    let t = b[pos]; pos += 1
+    match t {
+        0x00 | 0x01 => out.push_str("null"),
+        0x02 => out.push_str("false"),
+        0x03 => out.push_str("true"),
+        0x04 => {
+            let v = amf3_u29(b, mut pos)?
+            let iv: i64 = if (v & 0x10000000) != 0 { (v | 0xffffffffe0000000u64).to_i64() } else { v.to_i64() }
+            out.push_i64(iv)
+        }
+        0x05 => {
+            if pos + 8 > b.len() { fail chef_err("truncated AMF3 double") }
+            out.push_str(std.text.show(read_be_f64(b, pos))); pos += 8
+        }
+        0x06 => {
+            let h = amf3_u29(b, mut pos)?
+            if (h & 1) == 0 { out.push_str("\"<str-ref:${h >> 1}>\""); return }
+            let l = h >> 1
+            if pos + l > b.len() { fail chef_err("truncated AMF3 string") }
+            push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + l)])); pos += l
+        }
+        0x09 => {
+            let h = amf3_u29(b, mut pos)?
+            if (h & 1) == 0 { out.push_str("\"<arr-ref:${h >> 1}>\""); return }
+            let dense = h >> 1
+            // skip associative keys (until empty key)
+            let assoc_k: Vec<str> = []; let assoc_v: Vec<str> = []
+            while true {
+                let kh = amf3_u29(b, mut pos)?
+                let kl = kh >> 1
+                if kl == 0 { break }
+                if pos + kl > b.len() { fail chef_err("truncated AMF3 assoc key") }
+                let k = std.text.from_utf8_lossy(b[pos..(pos + kl)]); pos += kl
+                let vb = std.bytes.Bytes.new()
+                amf3_decode_val(b, mut pos, depth + 1, mut vb)?
+                assoc_k.push(k); assoc_v.push(vb.into_str_lossy())
+            }
+            if assoc_k.len() > 0 {
+                out.push_byte('{')
+                for i in 0..assoc_k.len() {
+                    if i > 0 { out.push_byte(',') }
+                    push_json_str(mut out, assoc_k[i]); out.push_byte(':'); out.push_str(assoc_v[i])
+                }
+                out.push_byte('}')
+            } else {
+                out.push_byte('[')
+                for i in 0..dense {
+                    if i > 0 { out.push_byte(',') }
+                    amf3_decode_val(b, mut pos, depth + 1, mut out)?
+                }
+                out.push_byte(']')
+            }
+        }
+        0x0c => {
+            let h = amf3_u29(b, mut pos)?
+            if (h & 1) == 0 { out.push_str("\"<bytes-ref:${h >> 1}>\""); return }
+            let l = h >> 1
+            if pos + l > b.len() { fail chef_err("truncated AMF3 bytearray") }
+            out.push_byte('"'); out.push_str(std.enc.hex_str_in(b[pos..(pos + l)], .Lower)); out.push_byte('"')
+            pos += l
+        }
+        _ => fail chef_err("unsupported AMF3 marker 0x${std.enc.hex_str_in([t], .Lower)}"),
+    }
+}
+
+priv fn amf0_encode_jval(val: JVal, mut out: std.bytes.Bytes) fails { ChefError } {
+    match val {
+        .Null => out.push_byte(0x05),
+        .Bool { v } => { out.push_byte(0x01); out.push_byte(if v { 1 } else { 0 }) }
+        .Num { raw, .. } => {
+            let f = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => fail chef_err("invalid number '$raw'") }
+            out.push_byte(0x00); push_be_f64(mut out, f)
+        }
+        .Str { v } => {
+            if v.len() <= 65535 {
+                out.push_byte(0x02); out.push_u16_be(v.len().to_u16()); out.push_str(v)
+            } else {
+                out.push_byte(0x0c); out.push_u32_be(v.len().to_u32()); out.push_str(v)
+            }
+        }
+        .Arr { items } => {
+            out.push_byte(0x0a); out.push_u32_be(items.len().to_u32())
+            for item in items { amf0_encode_jval(item, mut out)? }
+        }
+        .Obj { keys, vals } => {
+            out.push_byte(0x03)
+            for i in 0..keys.len() {
+                out.push_u16_be(keys[i].len().to_u16()); out.push_str(keys[i])
+                amf0_encode_jval(vals[i], mut out)?
+            }
+            out.push_u16_be(0); out.push_byte(0x09)
+        }
+    }
+}
+
+pub fn run_amf(input: [u8], decode: bool, amf3: bool) -> Vec<u8> fails { ChefError } {
+    if !decode {
+        let j = parse_json_ast(input)?
+        let out = std.bytes.Bytes.new()
+        amf0_encode_jval(j, mut out)?
+        return out.into_vec()
+    }
+    let pos: u64 = 0
+    let out = std.bytes.Bytes.new()
+    if amf3 { amf3_decode_val(input, mut pos, 0, mut out)? } else { amf0_decode_val(input, mut pos, 0, mut out)? }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+// === 9. Avro Object Container File to JSON ===
+priv fn avro_zigzag(b: [u8], mut pos: u64) -> i64 fails { ChefError } {
+    let shift: u64 = 0; let val: u64 = 0
+    while true {
+        if pos >= b.len() { fail chef_err("truncated Avro varint") }
+        let c = b[pos]; pos += 1
+        val |= (c & 0x7f).to_u64() << shift
+        if (c & 0x80) == 0 { break }
+        shift += 7
+        if shift >= 64 { fail chef_err("Avro varint overflow") }
+    }
+    let s = val >> 1
+    if (val & 1) != 0 { -(s.to_i64()) - 1 } else { s.to_i64() }
+}
+
+priv fn avro_jfield(obj: JVal, name: str) -> Option<JVal> {
+    match obj {
+        .Obj { keys, vals } => {
+            for i in 0..keys.len() { if keys[i] == name { return .Some(vals[i].clone()) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn avro_decode_datum(schema: JVal, b: [u8], mut pos: u64, mut out: std.bytes.Bytes) fails { ChefError } {
+    match schema {
+        .Str { v } => match v {
+            "null" => out.push_str("null"),
+            "boolean" => {
+                if pos >= b.len() { fail chef_err("truncated Avro boolean") }
+                out.push_str(if b[pos] != 0 { "true" } else { "false" }); pos += 1
+            }
+            "int" | "long" => out.push_i64(avro_zigzag(b, mut pos)?),
+            "float" => {
+                if pos + 4 > b.len() { fail chef_err("truncated Avro float") }
+                let bits = b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
+                pos += 4
+                let f = std.f32.from_bits(bits).to_f64()
+                out.push_str(std.text.show(f))
+            }
+            "double" => {
+                if pos + 8 > b.len() { fail chef_err("truncated Avro double") }
+                let bits: u64 = 0
+                for k in 0..8u64 { bits |= b[pos + k].to_u64() << (k * 8) }
+                pos += 8
+                out.push_str(std.text.show(std.f64.from_bits(bits)))
+            }
+            "string" => {
+                let n = avro_zigzag(b, mut pos)?
+                if n < 0 || pos + n.to_u64() > b.len() { fail chef_err("truncated Avro string") }
+                let l = n.to_u64()
+                push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + l)])); pos += l
+            }
+            "bytes" => {
+                let n = avro_zigzag(b, mut pos)?
+                if n < 0 || pos + n.to_u64() > b.len() { fail chef_err("truncated Avro bytes") }
+                let l = n.to_u64()
+                out.push_byte('"'); out.push_str(std.enc.hex_str_in(b[pos..(pos + l)], .Lower)); out.push_byte('"'); pos += l
+            }
+            _ => fail chef_err("unsupported Avro primitive/named type '$v'"),
+        },
+        .Arr { items } => {
+            let idx = avro_zigzag(b, mut pos)?
+            if idx < 0 || idx.to_u64() >= items.len() { fail chef_err("Avro union index out of bounds") }
+            avro_decode_datum(items[idx.to_u64()], b, mut pos, mut out)?
+        }
+        .Obj { .. } => {
+            let t = match avro_jfield(schema, "type") { .Some(.Str { v }) => v, _ => fail chef_err("Avro schema missing type") }
+            match t {
+                "record" => {
+                    let fields = match avro_jfield(schema, "fields") { .Some(.Arr { items }) => items, _ => [] }
+                    out.push_byte('{')
+                    for i in 0..fields.len() {
+                        if i > 0 { out.push_byte(',') }
+                        let fname = match avro_jfield(fields[i], "name") { .Some(.Str { v }) => v, _ => "?" }
+                        let ftype = avro_jfield(fields[i], "type") ?? JVal.Str { v: "null" }
+                        push_json_str(mut out, fname); out.push_byte(':')
+                        avro_decode_datum(ftype, b, mut pos, mut out)?
+                    }
+                    out.push_byte('}')
+                }
+                "enum" => {
+                    let syms = match avro_jfield(schema, "symbols") { .Some(.Arr { items }) => items, _ => [] }
+                    let idx = avro_zigzag(b, mut pos)?
+                    if idx < 0 || idx.to_u64() >= syms.len() { fail chef_err("Avro enum index out of range") }
+                    match syms[idx.to_u64()] { .Str { v } => push_json_str(mut out, v), _ => out.push_i64(idx) }
+                }
+                "array" => {
+                    let item_s = avro_jfield(schema, "items") ?? JVal.Str { v: "null" }
+                    out.push_byte('['); let first = true
+                    while true {
+                        let cnt = avro_zigzag(b, mut pos)?
+                        if cnt == 0 { break }
+                        if cnt < 0 { cnt = -cnt; let _bs = avro_zigzag(b, mut pos)? }
+                        for _ in 0..cnt.to_u64() {
+                            if !first { out.push_byte(',') }; first = false
+                            avro_decode_datum(item_s, b, mut pos, mut out)?
+                        }
+                    }
+                    out.push_byte(']')
+                }
+                "map" => {
+                    let val_s = avro_jfield(schema, "values") ?? JVal.Str { v: "null" }
+                    out.push_byte('{'); let first = true
+                    while true {
+                        let cnt = avro_zigzag(b, mut pos)?
+                        if cnt == 0 { break }
+                        if cnt < 0 { cnt = -cnt; let _bs = avro_zigzag(b, mut pos)? }
+                        for _ in 0..cnt.to_u64() {
+                            if !first { out.push_byte(',') }; first = false
+                            let kl = avro_zigzag(b, mut pos)?
+                            if kl < 0 || pos + kl.to_u64() > b.len() { fail chef_err("truncated Avro map key") }
+                            push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + kl.to_u64())])); pos += kl.to_u64()
+                            out.push_byte(':')
+                            avro_decode_datum(val_s, b, mut pos, mut out)?
+                        }
+                    }
+                    out.push_byte('}')
+                }
+                "fixed" => {
+                    let sz = match avro_jfield(schema, "size") {
+                        .Some(.Num { raw, .. }) => parse_u64_arg(raw, "avro fixed size")?,
+                        _ => 0,
+                    }
+                    if pos + sz > b.len() { fail chef_err("truncated Avro fixed field") }
+                    out.push_byte('"'); out.push_str(std.enc.hex_str_in(b[pos..(pos + sz)], .Lower)); out.push_byte('"'); pos += sz
+                }
+                _ => avro_decode_datum(.Str { v: t }, b, mut pos, mut out)?,
+            }
+        }
+        _ => fail chef_err("invalid Avro schema node"),
+    }
+}
+
+/// Decodes an Apache Avro Object Container File (`Obj\x01`, null/deflate codecs) into JSON array.
+pub fn run_avro_to_json(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if input.len() < 20 || input[0] != 'O' || input[1] != 'b' || input[2] != 'j' || input[3] != 1 {
+        fail chef_err("not an Avro Object Container File (missing Obj\\x01 magic)")
+    }
+    let pos: u64 = 4
+    let schema_json = ""
+    let codec = "null"
+    while true {
+        let cnt = avro_zigzag(input, mut pos)?
+        if cnt == 0 { break }
+        if cnt < 0 { cnt = -cnt; let _bs = avro_zigzag(input, mut pos)? }
+        for _ in 0..cnt.to_u64() {
+            let kl = avro_zigzag(input, mut pos)?
+            if kl < 0 || pos + kl.to_u64() > input.len() { fail chef_err("truncated Avro meta key") }
+            let key = std.text.from_utf8_lossy(input[pos..(pos + kl.to_u64())]); pos += kl.to_u64()
+            let vl = avro_zigzag(input, mut pos)?
+            if vl < 0 || pos + vl.to_u64() > input.len() { fail chef_err("truncated Avro meta val") }
+            let val = std.text.from_utf8_lossy(input[pos..(pos + vl.to_u64())]); pos += vl.to_u64()
+            if key == "avro.schema" { schema_json = val }
+            else if key == "avro.codec" { codec = val }
+        }
+    }
+    if pos + 16 > input.len() { fail chef_err("truncated Avro sync marker") }
+    pos += 16
+    if schema_json.is_empty() { fail chef_err("Avro file missing avro.schema metadata") }
+    let schema = parse_json_ast(schema_json)?
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    while pos < input.len() {
+        let obj_cnt = avro_zigzag(input, mut pos)?
+        let byte_len = avro_zigzag(input, mut pos)?
+        if obj_cnt < 0 || byte_len < 0 || pos + byte_len.to_u64() > input.len() {
+            fail chef_err("invalid Avro block header")
+        }
+        let raw_block = input[pos..(pos + byte_len.to_u64())]
+        pos += byte_len.to_u64()
+        let block: Vec<u8> = if codec == "null" || codec.is_empty() {
+            raw_block.to_vec()
+        } else if codec == "deflate" {
+            run_zlib(raw_block, ZlibOptions { decompress: true, format: .Raw })?
+        } else {
+            fail chef_err("unsupported Avro codec '$codec' (supported: null, deflate)")
+        }
+        let bp: u64 = 0
+        for _ in 0..obj_cnt.to_u64() {
+            if !first { out.push_byte(',') }; first = false
+            avro_decode_datum(schema, block, mut bp, mut out)?
+        }
+        if pos + 16 <= input.len() { pos += 16 }
+    }
+    out.push_str("]\n")
+    out.into_vec()
+}

@@ -40,7 +40,7 @@ priv fn write_output(io: IoConfig, move data: Vec<u8>) needs { std.sys.Fs, std.s
     }
 }
 
-priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { ChefError } {
+priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { ChefError } {
     let parsed = parse_cli_args(args)?
     if parsed.io.show_version {
         write_output(parsed.io, std.bytes.of_str("bloodchef $VERSION\n"))?
@@ -63,14 +63,7 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
         let steps = parse_recipe(parsed.recipe)?
         let data = read_input(parsed.io)?
         let out: Vec<u8> = if parsed.io.trace {
-            let total_steps = steps.len()
-            let cur = move data
-            for i in 0..total_steps {
-                let before = cur.len()
-                cur = apply_op(steps[i].op, cur)?
-                std.sys.Stdio.eprintln("[${i + 1}/$total_steps] ${steps[i].name}: $before B -> ${cur.len()} B")
-            }
-            cur
+            bake_steps_trace(steps, move data)?
         } else {
             bake_steps(steps, move data)?
         }
@@ -79,13 +72,13 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
     }
 
     let op = parse_op(parsed.command, parsed.op_args)?
-    let skip_stdin = parsed.io.inline_input is .None && parsed.io.input_file is .None && (op is .Uuid { generate: true } | .DeBruijn { find: false, .. })
+    let skip_stdin = parsed.io.inline_input is .None && parsed.io.input_file is .None && (op is .Uuid { generate: true } | .DeBruijn { find: false, .. } | .Now { .. } | .Prng { .. } | .RandInt { .. } | .RandPrime { .. } | .RsaKeygen { .. } | .EcdsaKeygen)
     let input: Vec<u8> = if skip_stdin { [] } else { read_input(parsed.io)? }
     let output = apply_op(op, input)?
     write_output(parsed.io, move output)?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let args = std.os.args()
     try {
         run_cli(args)?

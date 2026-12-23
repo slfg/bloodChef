@@ -1,0 +1,443 @@
+namespace bloodchef
+
+// === Public Key P2 (7 ops) ===
+// Note: Pre-alpha unaudited pure-Blood math/crypto for RE/CTF/inspection only — NOT for production!
+
+// --- 1. ECDSA Signature Conversion (ASN.1 DER SEQUENCE{r,s} <-> raw r||s) ---
+priv fn der_read_len(b: [u8], mut pos: u64) -> u64 fails { ChefError } {
+    if pos >= b.len() { fail chef_err("truncated DER length") }
+    let first = b[pos].to_u64(); pos += 1
+    if (first & 0x80) == 0 { return first }
+    let nbytes = first & 0x7f
+    if nbytes == 0 || nbytes > 4 || pos + nbytes > b.len() { fail chef_err("invalid DER length") }
+    let val: u64 = 0
+    for _ in 0..nbytes { val = (val << 8) | b[pos].to_u64(); pos += 1 }
+    val
+}
+
+priv fn der_push_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 0x80 { out.push_byte(len.to_u8()) }
+    else if len < 0x100 { out.push_byte(0x81); out.push_byte(len.to_u8()) }
+    else { out.push_byte(0x82); out.push_byte((len >> 8).to_u8()); out.push_byte((len & 0xff).to_u8()) }
+}
+
+priv fn der_push_int(mut out: std.bytes.Bytes, raw: [u8]) {
+    let st: u64 = 0
+    while st + 1 < raw.len() && raw[st] == 0 { st += 1 }
+    let trimmed = raw[st..raw.len()]
+    let pad = trimmed.len() > 0 && (trimmed[0] & 0x80) != 0
+    out.push_byte(0x02)
+    der_push_len(mut out, trimmed.len() + (if pad { 1 } else { 0 }))
+    if pad { out.push_byte(0) }
+    out.push_bytes(trimmed)
+}
+
+pub fn run_ecdsa_sig_conv(input: [u8], to_der: bool) -> Vec<u8> fails { ChefError } {
+    if to_der {
+        if input.len() == 0 || input.len() % 2 != 0 { fail chef_err("raw ECDSA signature must have even length (r||s)") }
+        let half = input.len() / 2
+        let body = std.bytes.Bytes.new()
+        der_push_int(mut body, input[0..half])
+        der_push_int(mut body, input[half..input.len()])
+        let out = std.bytes.Bytes.with_capacity(body.len() + 4)
+        out.push_byte(0x30)
+        der_push_len(mut out, body.len())
+        out.push_bytes(body)
+        return out.into_vec()
+    }
+    let pos: u64 = 0
+    if pos >= input.len() || input[pos] != 0x30 { fail chef_err("expected ASN.1 SEQUENCE (0x30)") }
+    pos += 1
+    let _seq_len = der_read_len(input, mut pos)?
+    if pos >= input.len() || input[pos] != 0x02 { fail chef_err("expected ASN.1 INTEGER for r") }
+    pos += 1
+    let rl = der_read_len(input, mut pos)?
+    if pos + rl > input.len() { fail chef_err("truncated r") }
+    let r = input[pos..(pos + rl)]; pos += rl
+    if pos >= input.len() || input[pos] != 0x02 { fail chef_err("expected ASN.1 INTEGER for s") }
+    pos += 1
+    let sl = der_read_len(input, mut pos)?
+    if pos + sl > input.len() { fail chef_err("truncated s") }
+    let s = input[pos..(pos + sl)]
+    // Strip leading zero padding
+    let rs: u64 = 0; while rs + 1 < r.len() && r[rs] == 0 { rs += 1 }
+    let ss: u64 = 0; while ss + 1 < s.len() && s[ss] == 0 { ss += 1 }
+    let r_t = r[rs..r.len()]; let s_t = s[ss..s.len()]
+    let max_l = if r_t.len() > s_t.len() { r_t.len() } else { s_t.len() }
+    let sz: u64 = if max_l <= 32 { 32 } else if max_l <= 48 { 48 } else if max_l <= 66 { 66 } else { max_l }
+    let out = std.bytes.Bytes.with_capacity(sz * 2)
+    for _ in r_t.len()..sz { out.push_byte(0) }
+    out.push_bytes(r_t)
+    for _ in s_t.len()..sz { out.push_byte(0) }
+    out.push_bytes(s_t)
+    out.into_vec()
+}
+
+// --- 2. Parse OpenPGP Public/Secret Key (RFC 4880 ASCII-armored or binary) ---
+priv fn pgp_algo_name(a: u8) -> str {
+    match a { 1 | 2 | 3 => "RSA", 16 => "Elgamal", 17 => "DSA", 18 => "ECDH", 19 => "ECDSA", 22 => "EdDSA", _ => "unknown" }
+}
+
+priv fn decode_pem_or_der(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if (try std.text.from_utf8_slice(input)) is .Ok(txt) {
+        if txt.contains("-----BEGIN ") {
+            let b64 = std.bytes.Bytes.new()
+            for line in txt.lines() {
+                let t = line.trim()
+                if t.starts_with("-----") || t.contains(":") || t.starts_with("=") || t.is_empty() { continue }
+                b64.push_str(t)
+            }
+            return from_base64(b64, Base64Options {})?
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes(input)
+    out.into_vec()
+}
+
+pub fn run_pgp_key(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let data = decode_pem_or_der(input)?
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let ptag = data[pos]; pos += 1
+        if (ptag & 0x80) == 0 { fail chef_err("invalid OpenPGP packet tag at byte ${pos - 1}") }
+        let tag: u8 = 0
+        let body_len: u64 = 0
+        if (ptag & 0x40) != 0 {
+            tag = ptag & 0x3f
+            if pos >= data.len() { fail chef_err("truncated new-format PGP packet length") }
+            let l1 = data[pos].to_u64(); pos += 1
+            if l1 < 192 { body_len = l1 }
+            else if l1 < 224 {
+                if pos >= data.len() { fail chef_err("truncated 2-byte PGP len") }
+                body_len = ((l1 - 192) << 8) + data[pos].to_u64() + 192; pos += 1
+            } else if l1 == 255 {
+                if pos + 4 > data.len() { fail chef_err("truncated 5-byte PGP len") }
+                body_len = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16) | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+                pos += 4
+            } else { break }
+        } else {
+            tag = (ptag >> 2) & 0x0f
+            match ptag & 3 {
+                0 => { if pos >= data.len() { fail chef_err("truncated PGP len") }; body_len = data[pos].to_u64(); pos += 1 }
+                1 => { if pos + 2 > data.len() { fail chef_err("truncated PGP len") }; body_len = (data[pos].to_u64() << 8) | data[pos + 1].to_u64(); pos += 2 }
+                2 => {
+                    if pos + 4 > data.len() { fail chef_err("truncated PGP len") }
+                    body_len = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16) | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+                    pos += 4
+                }
+                _ => body_len = data.len() - pos,
+            }
+        }
+        if pos + body_len > data.len() { fail chef_err("truncated OpenPGP packet body (need $body_len bytes)") }
+        let body = data[pos..(pos + body_len)]
+        pos += body_len
+        match tag {
+            5 | 6 | 7 | 14 => {
+                let kind = match tag { 5 => "Secret Key", 6 => "Public Key", 7 => "Secret Subkey", _ => "Public Subkey" }
+                if body.len() >= 6 {
+                    let ver = body[0]
+                    if ver == 4 {
+                        let created = (body[1].to_u64() << 24) | (body[2].to_u64() << 16) | (body[3].to_u64() << 8) | body[4].to_u64()
+                        let algo = body[5]
+                        let fp_in = std.bytes.Bytes.with_capacity(3 + body.len())
+                        fp_in.push_byte(0x99)
+                        fp_in.push_u16_be(body.len().to_u16())
+                        fp_in.push_bytes(body)
+                        let fp = std.enc.hex_str_in(std.crypto.sha1(fp_in), .Upper)
+                        let key_id = fp[(fp.len() - 16)..fp.len()]
+                        let ts = std.time.format_rfc3339(std.time.Timestamp { ns: created.to_i64() * 1_000_000_000 })
+                        out.push_str("packet: $kind (v4)\nalgo:   ${pgp_algo_name(algo)} ($algo)\ncreated: $ts\nkey_id: $key_id\nfingerprint: $fp\n")
+                    } else {
+                        out.push_str("packet: $kind (v$ver, $body_len bytes)\n")
+                    }
+                }
+            }
+            13 => out.push_str("uid:    ${std.text.from_utf8_lossy(body)}\n"),
+            2 => {
+                let ver = if body.len() > 0 { body[0].to_u64() } else { 0 }
+                let stype = if body.len() > 1 { body[1].to_u64() } else { 0 }
+                out.push_str("sig:    v$ver type=0x${std.enc.hex_str_in([stype.to_u8()], .Lower)} ($body_len bytes)\n")
+            }
+            _ => out.push_str("packet: tag=$tag ($body_len bytes)\n"),
+        }
+    }
+    out.into_vec()
+}
+
+// --- 3. NIST P-256 Jacobian Curve Arithmetic (for ECDSA Keygen & Pubkey from Privkey) ---
+struct P256Pt { x: BigU, y: BigU, z: BigU }
+
+priv fn p256_p() -> BigU fails { ChefError } {
+    big_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")?
+}
+priv fn p256_n() -> BigU fails { ChefError } {
+    big_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")?
+}
+priv fn p256_g() -> P256Pt fails { ChefError } {
+    P256Pt {
+        x: big_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")?,
+        y: big_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")?,
+        z: big_from_u64(1),
+    }
+}
+priv fn fp_add(a: BigU, b: BigU, p: BigU) -> BigU fails { ChefError } { big_mod(big_add(a, b), p)? }
+priv fn fp_sub(a: BigU, b: BigU, p: BigU) -> BigU fails { ChefError } {
+    if big_cmp(a, b) >= 0 { big_mod(big_sub(a, b)?, p)? }
+    else { big_mod(big_sub(big_add(a, p), b)?, p)? }
+}
+priv fn fp_mul(a: BigU, b: BigU, p: BigU) -> BigU fails { ChefError } { big_mod(big_mul(a, b), p)? }
+
+priv fn p256_double(pt: P256Pt, p: BigU) -> P256Pt fails { ChefError } {
+    if big_is_zero(pt.z) || big_is_zero(pt.y) { return P256Pt { x: big_zero(), y: big_zero(), z: big_zero() } }
+    let z2 = fp_mul(pt.z, pt.z, p)?
+    let x_sub = fp_sub(pt.x, z2, p)?
+    let x_add = fp_add(pt.x, z2, p)?
+    let m = fp_mul(big_from_u64(3), fp_mul(x_sub, x_add, p)?, p)? // 3*(x^2 - z^4) since a=-3!
+    let y2 = fp_mul(pt.y, pt.y, p)?
+    let s = fp_mul(big_from_u64(4), fp_mul(pt.x, y2, p)?, p)?
+    let x3 = fp_sub(fp_mul(m, m, p)?, fp_mul(big_from_u64(2), s, p)?, p)?
+    let y4 = fp_mul(y2, y2, p)?
+    let y3 = fp_sub(fp_mul(m, fp_sub(s, x3, p)?, p)?, fp_mul(big_from_u64(8), y4, p)?, p)?
+    let z3 = fp_mul(big_from_u64(2), fp_mul(pt.y, pt.z, p)?, p)?
+    P256Pt { x: x3, y: y3, z: z3 }
+}
+
+priv fn p256_add(a: P256Pt, b: P256Pt, p: BigU) -> P256Pt fails { ChefError } {
+    if big_is_zero(a.z) { return P256Pt { x: big_clone(b.x), y: big_clone(b.y), z: big_clone(b.z) } }
+    if big_is_zero(b.z) { return P256Pt { x: big_clone(a.x), y: big_clone(a.y), z: big_clone(a.z) } }
+    let z1z1 = fp_mul(a.z, a.z, p)?
+    let z2z2 = fp_mul(b.z, b.z, p)?
+    let u1 = fp_mul(a.x, z2z2, p)?
+    let u2 = fp_mul(b.x, z1z1, p)?
+    let s1 = fp_mul(a.y, fp_mul(b.z, z2z2, p)?, p)?
+    let s2 = fp_mul(b.y, fp_mul(a.z, z1z1, p)?, p)?
+    if big_cmp(u1, u2) == 0 {
+        if big_cmp(s1, s2) == 0 { return p256_double(a, p)? }
+        return P256Pt { x: big_zero(), y: big_zero(), z: big_zero() }
+    }
+    let h = fp_sub(u2, u1, p)?
+    let r = fp_sub(s2, s1, p)?
+    let h2 = fp_mul(h, h, p)?
+    let h3 = fp_mul(h, h2, p)?
+    let u1h2 = fp_mul(u1, h2, p)?
+    let x3 = fp_sub(fp_sub(fp_mul(r, r, p)?, h3, p)?, fp_mul(big_from_u64(2), u1h2, p)?, p)?
+    let y3 = fp_sub(fp_mul(r, fp_sub(u1h2, x3, p)?, p)?, fp_mul(s1, h3, p)?, p)?
+    let z3 = fp_mul(fp_mul(a.z, b.z, p)?, h, p)?
+    P256Pt { x: x3, y: y3, z: z3 }
+}
+
+priv fn p256_mul_base(k: BigU) -> (Vec<u8>, Vec<u8>) fails { ChefError } {
+    let p = p256_p()?
+    let acc = P256Pt { x: big_zero(), y: big_zero(), z: big_zero() }
+    let base = p256_g()?
+    let nbits = big_bit_len(k)
+    for i in 0..nbits {
+        if big_bit(k, i) { acc = p256_add(acc, base, p)? }
+        if i + 1 < nbits { base = p256_double(base, p)? }
+    }
+    let zinv = big_mod_inv(acc.z, p)?
+    let zinv2 = fp_mul(zinv, zinv, p)?
+    let zinv3 = fp_mul(zinv2, zinv, p)?
+    let x = fp_mul(acc.x, zinv2, p)?
+    let y = fp_mul(acc.y, zinv3, p)?
+    (big_to_be_fixed(x, 32)?, big_to_be_fixed(y, 32)?)
+}
+
+priv fn wrap_pem(label: str, der: [u8]) -> str {
+    let b64 = std.text.from_utf8_lossy(to_base64(der, Base64Options { wrap: 64 }))
+    "-----BEGIN $label-----\n$b64\n-----END $label-----\n"
+}
+
+priv fn spki_p256_pem(qx: [u8], qy: [u8]) -> str {
+    // SEQUENCE { SEQUENCE { OID ecPublicKey, OID prime256v1 }, BIT STRING { 0x04 || qx || qy } }
+    let der = std.bytes.Bytes.new()
+    let alg: [u8; 19] = [0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01, 0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07]
+    der.push_byte(0x30); der.push_byte(0x59)
+    der.push_byte(0x30); der.push_byte(0x13); der.push_bytes(alg)
+    der.push_byte(0x03); der.push_byte(0x42); der.push_byte(0x00); der.push_byte(0x04)
+    der.push_bytes(qx); der.push_bytes(qy)
+    wrap_pem("PUBLIC KEY", der)
+}
+
+priv fn spki_rsa_pem(n: BigU, e: BigU) -> str {
+    let inner = std.bytes.Bytes.new()
+    der_push_int(mut inner, big_to_be_bytes(n))
+    der_push_int(mut inner, big_to_be_bytes(e))
+    let pkcs1 = std.bytes.Bytes.new()
+    pkcs1.push_byte(0x30); der_push_len(mut pkcs1, inner.len()); pkcs1.push_bytes(inner)
+    let bs = std.bytes.Bytes.new()
+    bs.push_byte(0x03); der_push_len(mut bs, pkcs1.len() + 1); bs.push_byte(0); bs.push_bytes(pkcs1)
+    let alg: [u8; 15] = [0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00]
+    let seq = std.bytes.Bytes.new()
+    seq.push_byte(0x30); der_push_len(mut seq, alg.len() + bs.len())
+    seq.push_bytes(alg); seq.push_bytes(bs)
+    wrap_pem("PUBLIC KEY", seq)
+}
+
+/// Generates a NIST P-256 ECDSA key pair (SEC1 private + SPKI public PEM; note: unaudited!).
+pub fn run_ecdsa_keygen() -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let n = p256_n()?
+    let rnd = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { code } => fail chef_err("rng failed ($code)") }
+    let d = big_add(big_mod(big_from_be_bytes(rnd), big_sub(n, big_from_u64(1))?)?, big_from_u64(1))
+    let q = p256_mul_base(d)?
+    let d_bytes = big_to_be_fixed(d, 32)?
+    let sec1 = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x02); body.push_byte(0x01); body.push_byte(0x01)
+    body.push_byte(0x04); body.push_byte(0x20); body.push_bytes(d_bytes)
+    let oid_c: [u8; 10] = [0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07]
+    body.push_byte(0xa0); body.push_byte(0x0a); body.push_bytes(oid_c)
+    body.push_byte(0xa1); body.push_byte(0x44); body.push_byte(0x03); body.push_byte(0x42); body.push_byte(0x00); body.push_byte(0x04)
+    body.push_bytes(q.0); body.push_bytes(q.1)
+    sec1.push_byte(0x30); der_push_len(mut sec1, body.len()); sec1.push_bytes(body)
+    let priv_pem = wrap_pem("EC PRIVATE KEY", sec1)
+    let pub_pem = spki_p256_pem(q.0, q.1)
+    std.bytes.of_str("$priv_pem\n$pub_pem")
+}
+
+// --- 4. RSA Key Generation, Encrypt/Decrypt & Public Key from Private Key ---
+priv fn parse_der_ints_from_seq(der: [u8]) -> Vec<BigU> fails { ChefError } {
+    let pos: u64 = 0
+    if pos >= der.len() || der[pos] != 0x30 { fail chef_err("expected DER SEQUENCE") }
+    pos += 1
+    let seq_len = der_read_len(der, mut pos)?
+    let end = if pos + seq_len <= der.len() { pos + seq_len } else { der.len() }
+    let ints: Vec<BigU> = []
+    while pos < end {
+        let tag = der[pos]; pos += 1
+        let l = der_read_len(der, mut pos)?
+        if pos + l > end { fail chef_err("truncated DER element") }
+        let body = der[pos..(pos + l)]; pos += l
+        if tag == 0x02 {
+            let st: u64 = 0; while st + 1 < body.len() && body[st] == 0 { st += 1 }
+            ints.push(big_from_be_bytes(body[st..body.len()]))
+        } else if tag == 0x04 || tag == 0x03 {
+            let inner = if tag == 0x03 && body.len() > 0 { body[1..body.len()] } else { body }
+            if inner.len() > 0 && inner[0] == 0x30 {
+                if (try parse_der_ints_from_seq(inner)) is .Ok(sub) {
+                    if sub.len() >= 2 { return sub }
+                }
+            }
+        }
+    }
+    ints
+}
+
+priv fn parse_rsa_key_ne(key_bytes: [u8]) -> (BigU, BigU) fails { ChefError } {
+    let der = decode_pem_or_der(key_bytes)?
+    let ints = parse_der_ints_from_seq(der)?
+    if ints.len() >= 4 {
+        // PKCS#1 RSAPrivateKey: [ver, n, e, d, ...]
+        return (ints[1].clone(), ints[3].clone())
+    }
+    if ints.len() == 2 {
+        // SPKI / PKCS#1 RSAPublicKey: [n, e]
+        return (ints[0].clone(), ints[1].clone())
+    }
+    fail chef_err("could not extract RSA modulus/exponent from key")
+}
+
+/// Generates an RSA key pair (default 512 bits for CLI speed; max 1024 bits; note: unaudited!).
+pub fn run_rsa_keygen(bits: u64) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let b = if bits == 0 { 512 } else { bits }
+    if b < 128 || b > 1024 { fail usage_err("rsa-keygen --bits must be 128..=1024") }
+    let half = b / 2
+    let e = big_from_u64(65537)
+    let p = big_zero(); let q = big_zero(); let phi = big_zero()
+    let found = for _ in 0..20u64 {
+        p = big_random_prime(half)?
+        q = big_random_prime(half)?
+        if big_cmp(p, q) == 0 { continue }
+        let p1 = big_sub(p, big_from_u64(1))?
+        let q1 = big_sub(q, big_from_u64(1))?
+        phi = big_mul(p1, q1)
+        if big_is_one(big_gcd(e, phi)?) { break true }
+    } else { false }
+    if !found { fail chef_err("failed to generate RSA primes") }
+    if big_cmp(p, q) < 0 { let t = p; p = q; q = t }
+    let n = big_mul(p, q)
+    let d = big_mod_inv(e, phi)?
+    let dp = big_mod(d, big_sub(p, big_from_u64(1))?)?
+    let dq = big_mod(d, big_sub(q, big_from_u64(1))?)?
+    let qinv = big_mod_inv(q, p)?
+
+    let inner = std.bytes.Bytes.new()
+    der_push_int(mut inner, big_to_be_bytes(big_zero()))
+    der_push_int(mut inner, big_to_be_bytes(n))
+    der_push_int(mut inner, big_to_be_bytes(e))
+    der_push_int(mut inner, big_to_be_bytes(d))
+    der_push_int(mut inner, big_to_be_bytes(p))
+    der_push_int(mut inner, big_to_be_bytes(q))
+    der_push_int(mut inner, big_to_be_bytes(dp))
+    der_push_int(mut inner, big_to_be_bytes(dq))
+    der_push_int(mut inner, big_to_be_bytes(qinv))
+    let priv_der = std.bytes.Bytes.new()
+    priv_der.push_byte(0x30); der_push_len(mut priv_der, inner.len()); priv_der.push_bytes(inner)
+    std.bytes.of_str("${wrap_pem("RSA PRIVATE KEY", priv_der)}\n${spki_rsa_pem(n, e)}")
+}
+
+/// RSA encrypt/decrypt (raw textbook or PKCS#1 v1.5; note: unaudited pre-alpha!).
+pub fn run_rsa(input: [u8], key_bytes: [u8], decrypt: bool, raw_mode: bool) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let ne = parse_rsa_key_ne(key_bytes)?
+    let n = ne.0; let exp = ne.1
+    let klen = (big_bit_len(n) + 7) / 8
+    if raw_mode {
+        let m = big_from_be_bytes(input)
+        if big_cmp(m, n) >= 0 { fail chef_err("RSA message integer >= modulus") }
+        let out = big_mod_pow(m, exp, n)?
+        return big_to_be_fixed(out, klen)?
+    }
+    if !decrypt {
+        if input.len() + 11 > klen { fail chef_err("RSA PKCS#1 v1.5 message too long for key size") }
+        let pad_len = klen - 3 - input.len()
+        let em = std.bytes.Bytes.with_capacity(klen)
+        em.push_byte(0x00); em.push_byte(0x02)
+        while em.len() < 2 + pad_len {
+            let rb = try { std.sys.Random.bytes(1)? } catch { std.os.Errno { code } => fail chef_err("rng failed ($code)") }
+            if rb[0] != 0 { em.push_byte(rb[0]) }
+        }
+        em.push_byte(0x00); em.push_bytes(input)
+        let ct = big_mod_pow(big_from_be_bytes(em), exp, n)?
+        return big_to_be_fixed(ct, klen)?
+    }
+    let pt_i = big_mod_pow(big_from_be_bytes(input), exp, n)?
+    let em = big_to_be_fixed(pt_i, klen)?
+    if em.len() < 11 || em[0] != 0x00 || em[1] != 0x02 { fail chef_err("invalid PKCS#1 v1.5 decryption padding") }
+    let sep: i64 = -1
+    for i in 2..em.len() { if em[i] == 0 { sep = i.to_i64(); break } }
+    if sep < 10 { fail chef_err("invalid PKCS#1 v1.5 separator") }
+    let out = std.bytes.Bytes.with_capacity(em.len() - (sep.to_u64() + 1))
+    out.push_bytes(em[(sep.to_u64() + 1)..em.len()])
+    out.into_vec()
+}
+
+/// Derives SPKI PEM public key from RSA PKCS#1/PKCS#8, EC P-256 SEC1, or Ed25519 32-byte seed.
+pub fn run_pub_from_priv(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if input.len() == 32 {
+        let pk = std.crypto.ed25519_public_slice(input)
+        return std.bytes.of_str("${std.enc.hex_str_in(pk, .Lower)}\n")
+    }
+    let der = decode_pem_or_der(input)?
+    // Try RSA first (PKCS#1 or PKCS#8)
+    if (try parse_der_ints_from_seq(der)) is .Ok(ints) {
+        if ints.len() >= 4 {
+            return std.bytes.of_str(spki_rsa_pem(ints[1], ints[2]))
+        }
+    }
+    // Check SEC1 EC PRIVATE KEY: SEQUENCE { INT 1, OCTET STRING(32 bytes) ... }
+    if der.len() > 38 && der[0] == 0x30 {
+        let pos: u64 = 1
+        let _l = der_read_len(der, mut pos)?
+        if pos + 3 < der.len() && der[pos] == 0x02 && der[pos + 1] == 0x01 && der[pos + 2] == 0x01 {
+            pos += 3
+            if pos + 2 < der.len() && der[pos] == 0x04 && der[pos + 1] == 0x20 && pos + 34 <= der.len() {
+                let d = big_from_be_bytes(der[(pos + 2)..(pos + 34)])
+                let q = p256_mul_base(d)?
+                return std.bytes.of_str(spki_p256_pem(q.0, q.1))
+            }
+        }
+    }
+    fail chef_err("unsupported private key format (supported: RSA PKCS#1/PKCS#8, EC P-256 SEC1, raw 32-byte Ed25519 seed)")
+}

@@ -111,7 +111,7 @@ test "p1 hashes, net, pki, forensics, flow, and data formats" {
     assert std.text.from_utf8(run_xml_beautify(b"<a><b>hi</b></a>")?)?.contains("  <b>")
 
     // Flow control: Fork & Subsection
-    provide { std.sys.Random.Fixed } {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let forked = run_fork(b"hi\nbye", "hex", "\n")?
         assert std.text.from_utf8(forked)? == "6869\n627965"
         let sub = run_subsection(b"id=[ab] ok", "[a-z]{2}", "hex")?

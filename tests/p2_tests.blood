@@ -1,0 +1,233 @@
+namespace bloodchef
+
+test "p2 data format ops roundtrip" {
+    // Smart ASCII
+    assert std.text.from_utf8(run_smart_ascii(b"\xe2\x80\x9cHi\xe2\x80\x9d \xe2\x80\x94 it\xe2\x80\x99s \xe2\x80\xa6")?)? == "\"Hi\" -- it's ..."
+    // Unicode escape modes
+    let js_u = run_uni_escape(b"A\xc3\xa9", UniEscOptions { style: .Js })?
+    assert std.text.from_utf8(js_u)? == "A\\u00e9"
+    assert std.text.from_utf8(run_uni_escape(b"A%u00e9\\u{41}", UniEscOptions { decode: true })?)? == "A\u{e9}A"
+    assert std.text.from_utf8(run_uni_escape(b"\xc3\xa9", UniEscOptions { style: .HtmlDec })?)? == "&#233;"
+    // BCD
+    let bcd = run_bcd(b"1234", BcdOptions {})?
+    assert std.enc.hex_str_in(bcd, .Lower) == "1234"
+    assert std.text.from_utf8(run_bcd(bcd, BcdOptions { decode: true })?)? == "1234\n"
+    // Braille
+    let br = run_braille(b"hi 42", false)?
+    assert std.text.from_utf8(run_braille(br, true)?)? == "hi 42"
+    // Modhex
+    let mh = run_modhex(b"\x01\x23\x45\xab", false)?
+    assert std.text.from_utf8(mh)? == "cbdefgln"
+    assert std.enc.hex_str_in(run_modhex(mh, true)?, .Lower) == "012345ab"
+    // Rison
+    let ri = run_rison(b"{\"a\":1,\"b\":[true,null,\"hi\"]}", false)?
+    assert std.text.from_utf8(run_rison(ri, true)?)? == "{\"a\":1,\"b\":[true,null,\"hi\"]}\n"
+    // Text-Integer
+    let ti = run_txt2int(b"AB", false, false, false)?
+    assert std.text.from_utf8(ti)? == "16706\n"
+    assert std.text.from_utf8(run_txt2int(ti, true, false, false)?)? == "AB"
+    // AMF0 roundtrip
+    let amf = run_amf(b"{\"k\":\"v\",\"n\":42}", false, false)?
+    assert std.text.from_utf8(run_amf(amf, true, false)?)?.contains("\"v\"")
+}
+
+test "p2 lang, utils, and code tidy ops" {
+    assert std.text.from_utf8(run_leet(b"Hello", 1))? == "H3ll0"
+    let nato = run_nato(b"AB 1", false)?
+    assert std.text.from_utf8(nato)? == "Alfa Bravo / One\n"
+    assert std.text.from_utf8(run_nato(nato, true)?)? == "AB 1\n"
+    assert std.text.from_utf8(run_unaccent(b"caf\xc3\xa9 na\xc3\xafve")?)? == "cafe naive"
+    assert std.text.from_utf8(run_uni_fmt(b"A", "fullwidth")?)? == "\u{ff21}"
+    assert std.text.from_utf8(run_altcaps(b"hello"))? == "hElLo"
+    assert std.text.from_utf8(run_swapcase(b"aBc"))? == "AbC"
+    assert std.text.from_utf8(run_all_casings(b"ab", 10)?)?.lines().len() == 4
+    assert std.text.from_utf8(run_alpha_range(b"a-d0-2", "")?)? == "abcd012\n"
+    assert std.text.from_utf8(run_pad_lines(b"7", 4, '0', false)?)? == "0007\n"
+    assert std.text.from_utf8(run_filetree(b"src/a.txt\nsrc/b.txt\n")?)?.contains("+-- src/")
+    assert std.text.from_utf8(run_fuzzy(b"alpha\nbloodchef\ncharlie\n", "bch", 5)?)?.contains("bloodchef")
+    let cir = run_ci_regex(b"hi", false)?
+    assert std.text.from_utf8(cir)? == "[hH][iI]"
+    assert std.text.from_utf8(run_ci_regex(cir, true)?)? == "hi"
+    assert std.text.from_utf8(run_unit_convert(b"1", "data", "KiB", "B")?)?.starts_with("1024.")
+    assert std.text.from_utf8(run_unit_convert(b"1", "dist", "km", "m")?)?.starts_with("1000.")
+    assert std.text.from_utf8(run_coords(b"51.5, -0.1", "dms")?)?.contains("N")
+    assert std.text.from_utf8(run_case_conv(b"hello_world_test", "camel")?)? == "helloWorldTest\n"
+    assert std.text.from_utf8(run_case_conv(b"HelloWorld", "snake")?)? == "hello_world\n"
+    assert std.text.from_utf8(run_case_conv(b"HelloWorld", "kebab")?)? == "hello-world\n"
+    let bson = run_bson_encode(b"{\"a\":1,\"s\":\"hi\"}")?
+    assert std.text.from_utf8(run_bson_decode(bson)?)?.contains("\"hi\"")
+    let php = run_php_serialize(b"{\"a\":1}")?
+    assert std.text.from_utf8(php)? == "a:1:{s:1:\"a\";i:1;}\n"
+    assert std.text.from_utf8(run_css_fmt(b"a { color: red; }", true)?)? == "a{color:red;}\n"
+    assert std.text.from_utf8(run_js_minify(b"/* c */\nlet x = 1; // e")?)? == "let x=1;\n"
+    assert std.text.from_utf8(run_js_parse(b"function foo() { return 1; }")?)?.contains("function:foo")
+    assert std.text.from_utf8(run_sql_fmt(b"select a from t where b=1", true)?)? == "select a from t where b=1\n"
+    assert std.text.from_utf8(run_xml_minify(b"<a> <!-- c --> <b>1</b> </a>")?)? == "<a><b>1</b></a>\n"
+}
+
+test "p2 math, time, extractors, and flow control" {
+    assert std.text.from_utf8(run_arith(b"1 2 3 4", "sum")?)? == "10\n"
+    assert std.text.from_utf8(run_arith(b"1 2 3 4", "mean")?)? == "2.500000\n"
+    assert std.text.from_utf8(run_arith(b"1 2 10", "median")?)? == "2\n"
+    assert std.text.from_utf8(run_set_op(b"a\nb\n\nb\nc\n", "intersect", "")?)? == "b\n"
+    assert std.text.from_utf8(run_cartesian(b"a\nb\n\n1\n2\n", "", ":")?)? == "a:1\na:2\nb:1\nb:2\n"
+    assert std.text.from_utf8(run_powerset(b"a\nb\n", ",")?)?.lines().len() == 4
+    assert std.text.from_utf8(run_numtheory(b"240 46", "egcd", "", "")?)?.contains("gcd: 2")
+    assert std.text.from_utf8(run_numtheory(b"3 11", "modinv", "", "")?)? == "4\n"
+    assert std.text.from_utf8(run_numtheory(b"4 13 497", "modpow", "", "")?)? == "445\n"
+    // RFC 4226 HOTP counter 0 for "12345678901234567890" = 755224
+    assert std.text.from_utf8(run_hotp(b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 0, 6)?)? == "755224\n"
+    assert std.text.from_utf8(run_haversine(b"0 0 0 1", "km")?)?.starts_with("111.")
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert std.text.from_utf8(run_now("s")?)? == "0\n"
+        assert run_rand_int(1, 10, 3)?.len() > 0
+        // Flow control loop test: hex-encode "a" twice via jump!
+        let steps = parse_recipe("label top | hex | cjump top --regex ^[0-9]+$ --max 1")?
+        let out = bake_steps(steps, b"a")?
+        assert std.text.from_utf8(out)? == "3631"
+    }
+    assert std.text.from_utf8(run_parse_datetime_fmt(b"2026-03-04 05:06:07", "%Y-%m-%d %H:%M:%S")?)?.contains("2026-03-04T05:06:07Z")
+    assert std.text.from_utf8(run_unix_to_filetime(b"0")?)? == "116444736000000000\n"
+    assert std.text.from_utf8(run_css_selector(b"<div><a class='x' href='u'>link</a></div>", "div > a.x", "href")?)? == "u\n"
+    assert std.text.from_utf8(run_xpath(b"<root><item id='2'>hit</item></root>", "//item[@id='2']/text()")?)? == "hit\n"
+    assert std.text.from_utf8(run_jsonata(b"{\"nums\":[1,2,3,4]}", "$$sum(nums)")?)? == "10\n"
+    assert std.text.from_utf8(run_rake(b"Reverse engineering binary analysis and binary analysis tools.", 2)?)?.contains("binary analysis")
+    assert std.text.from_utf8(run_template(b"{\"name\":\"neo\"}", "hi {name}", ",")?)? == "hi neo\n"
+}
+
+test "p2 classic and modern symmetric ciphers" {
+    // Classic
+    let af = run_affine(b"HELLO", 5, 8, false)?
+    assert std.text.from_utf8(run_affine(af, 5, 8, true)?)? == "HELLO"
+    let bc = run_bacon(b"HELLO", false, false, 'A', 'B')
+    assert std.text.from_utf8(run_bacon(bc, true, false, 'A', 'B'))? == "HELLO\n"
+    let bf = run_bifid(b"FLEEATONCE", "BGWKZQPNDSIOAXEFCLUMTHYVR", 5, false)
+    assert std.text.from_utf8(run_bifid(bf, "BGWKZQPNDSIOAXEFCLUMTHYVR", 5, true))? == "FLEEATONCE\n"
+    let cb = run_caesar_box(b"ABCDEF", 2, false)?
+    assert std.text.from_utf8(run_caesar_box(cb, 2, true)?)? == "ABCDEF\n"
+    let cet = run_cetacean(b"hi", false)?
+    assert std.text.from_utf8(cet)? == "EEEEEEEEEeeEeEEEEEEEEEEEEeeEeEEe\n"
+    assert std.text.from_utf8(run_cetacean(cet, true)?)? == "hi\n"
+    let ls = run_ls47(b"hello_world", "secretkey", false)?
+    assert std.text.from_utf8(run_ls47(ls, "secretkey", true)?)? == "hello_world\n"
+    assert std.text.from_utf8(run_rot13_brute(b"Guvf vf n fnzcyr Ratyvfu fragrapr sbe ebg guvegrra.", 1))?.contains("This is a sample English sentence")
+    let r8 = run_rot8000(b"Hello!")?
+    assert std.text.from_utf8(run_rot8000(r8)?)? == "Hello!"
+    assert std.text.from_utf8(run_ror13_hash(b"kernel32.dll", false, true)?)?.starts_with("0x")
+    let sub = run_substitute(b"abc", "abc", "xyz", false)?
+    assert std.text.from_utf8(run_substitute(sub, "abc", "xyz", true)?)? == "abc"
+
+    // Modern symmetric ciphers roundtrip + official vectors
+    let k16: [u8; 16] = [0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,0x10]
+    let k32: [u8; 32] = [0; 32]
+    let iv8: [u8; 8] = [1,2,3,4,5,6,7,8]
+    let iv16: [u8; 16] = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+    let msg = b"bloodchef-cipher-test"
+
+    // Ascon-128 AEAD roundtrip
+    let asc = run_ascon(msg, k16, iv16, b"hdr", false)?
+    assert std.text.from_utf8(run_ascon(asc, k16, iv16, b"hdr", true)?)? == "bloodchef-cipher-test"
+    // CipherSaber2 roundtrip
+    provide { std.sys.Random.Fixed } {
+        let cs = run_ciphersaber2(msg, b"key", [], 20, false)?
+        assert std.text.from_utf8(run_ciphersaber2(cs, b"key", [], 20, true)?)? == "bloodchef-cipher-test"
+    }
+    // GOST Magma roundtrip
+    let gf_enc = run_gost(msg, k32, iv8, BlockCipherFlags { cbc: true })?
+    assert std.text.from_utf8(run_gost(gf_enc, k32, iv8, BlockCipherFlags { cbc: true, decrypt: true })?)? == "bloodchef-cipher-test"
+    // PRESENT-80 official zero vector: key=0^10, pt=0^8 -> 5579C1387B228445
+    let pk10: [u8; 10] = [0; 10]
+    let pz8: [u8; 8] = [0; 8]
+    assert std.enc.hex_str_in(run_present(pz8, pk10, [], BlockCipherFlags { no_pad: true })?, .Upper) == "5579C1387B228445"
+    // Rabbit RFC 4503 vector: key=0^16, first 16 keystream bytes = B15754F036A5D6ECF56B45261C4AF702
+    let rk16: [u8; 16] = [0; 16]
+    let rz16: [u8; 16] = [0; 16]
+    assert std.enc.hex_str_in(run_rabbit(rz16, rk16, [])?, .Upper) == "B15754F036A5D6ECF56B45261C4AF702"
+    // RC2 RFC 2268 vector: key=0^8, eff=63, pt=0^8 -> ebb773f993278eff
+    let rk8: [u8; 8] = [0; 8]
+    assert std.enc.hex_str_in(run_rc2(pz8, rk8, [], 63, BlockCipherFlags { no_pad: true })?, .Lower) == "ebb773f993278eff"
+    // RC6 roundtrip
+    let rc6c = run_rc6(msg, k16, iv16, BlockCipherFlags { cbc: true })?
+    assert std.text.from_utf8(run_rc6(rc6c, k16, iv16, BlockCipherFlags { cbc: true, decrypt: true })?)? == "bloodchef-cipher-test"
+    // SM4 GB/T 32907 official vector: key=pt=0123456789abcdeffedcba9876543210 -> 681edf34d206965e86b3e94f536e4246
+    assert std.enc.hex_str_in(run_sm4(k16, k16, [], BlockCipherFlags { no_pad: true })?, .Lower) == "681edf34d206965e86b3e94f536e4246"
+    // Twofish-128 official vector: key=0^16, pt=0^16 -> 9F589F5CF6122C32B6BFEC2F2AE8C35A
+    assert std.enc.hex_str_in(run_twofish(rz16, rk16, [], BlockCipherFlags { no_pad: true })?, .Upper) == "9F589F5CF6122C32B6BFEC2F2AE8C35A"
+}
+
+test "p2 hashes, kdf, pubkey, net, and compression vectors" {
+    // Official known-answer vectors for "abc" or ""
+    assert std.text.from_utf8(run_p2_hash(b"abc", "sha224")?)? == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7\n"
+    assert std.text.from_utf8(run_p2_hash(b"abc", "sha512-224")?)? == "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa\n"
+    assert std.text.from_utf8(run_p2_hash(b"abc", "sha512-256")?)? == "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23\n"
+    assert std.text.from_utf8(run_p2_hash(b"abc", "md2")?)? == "da853b0d3f88d99b30283a69e6ded6bb\n"
+    assert std.text.from_utf8(run_p2_hash(b"abc", "sm3")?)? == "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0\n"
+    assert std.text.from_utf8(run_p2_hash(b"", "whirlpool")?)?.starts_with("19fa61d75522a466")
+    assert std.text.from_utf8(run_p2_hash(b"PASSWORD", "lmhash")?)? == "e52cac67419a9a224a3b108f3fa6cb6d\n"
+    assert std.text.from_utf8(run_p2_hash(b"abc", "has160")?)? == "975e810488cf2a3d49838478124afce4b1c78804\n"
+    assert std.text.from_utf8(run_p2_hash(b"abc", "sha0")?)? == "0164b8a914cd2a5e74c4f7ff082c4d97f1edf880\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "crc16")?)? == "bb3d\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "ccitt")?)? == "29b1\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "xmodem")?)? == "31c3\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "modbus")?)? == "4b37\n"
+    assert std.text.from_utf8(run_fletcher(b"abcde", 16))? == "c8f0\n"
+    assert std.text.from_utf8(run_parity(b"\x03\x07", false))? == "0 1\n"
+    assert std.text.from_utf8(run_all_checksums(b"123456789"))?.contains("crc32:       cbf43926")
+    // RFC 4493 AES-CMAC empty message vector
+    let ck: [u8; 16] = [0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c]
+    assert std.text.from_utf8(run_cmac([], ck)?)? == "bb1d6929e95937287fa37d129b756746\n"
+    // Extended HMAC RFC 2202 MD5 vector: key="Jefe", data="what do ya want for nothing?"
+    assert std.text.from_utf8(run_hmac_ext(b"what do ya want for nothing?", b"Jefe", "md5")?)? == "750c783e6ab0b503eaa86e310a5db738\n"
+    // Bcrypt & Argon2 roundtrip
+    provide { std.sys.Random.Fixed } {
+        let bh = run_bcrypt(b"pw", 4, "0123456789abcdef")?
+        assert std.text.from_utf8(run_bcrypt_compare(bh, "pw")?)? == "match: true\n"
+    }
+    let ah = run_argon2(b"pw", b"somesalt", "argon2id", 64, 1, 1, 16)?
+    assert std.text.from_utf8(run_argon2_compare(ah, "pw")?)? == "match: true\n"
+    // Scrypt roundtrip (RFC 7914 empty vector: N=16, r=1, p=1)
+    assert std.text.from_utf8(run_scrypt([], [], 16, 1, 1, 64)?)?.starts_with("77d6576238657b20")
+    // ECDSA DER <-> raw roundtrip
+    let raw_sig: [u8; 64] = [0x11; 64]
+    let der_sig = run_ecdsa_sig_conv(raw_sig, true)?
+    assert std.enc.hex_str_in(run_ecdsa_sig_conv(der_sig, false)?, .Lower) == std.enc.hex_str_in(raw_sig, .Lower)
+    // LZString compress/decompress roundtrip
+    let lzc = run_lzstring_compress(b"hello hello hello cyberchef!", true)?
+    assert std.text.from_utf8(run_lzstring_decompress(lzc, true)?)? == "hello hello hello cyberchef!"
+    // LZMA-Alone header check
+    let lzm = run_lzma_compress(b"hello bloodchef")
+    assert lzm.len() > 13 && lzm[0] == 0x5d
+    // Ascon-Hash256 official empty vector
+    assert std.text.from_utf8(run_p2_hash(b"", "ascon-hash")?)? == "7346bc14f036e87ae03d0997913088f5f68411434b3cf8b54fa796a80d251f91\n"
+    // Streebog-256 official empty vector (RFC 6986)
+    assert std.text.from_utf8(run_p2_hash(b"", "streebog256")?)? == "3f539a213e97c802cc229d474c6aa32a825a360b2a933a949fd925208d9ce1bb\n"
+    // Deterministic primality check + P-256 keygen (real CSPRNG prime/RSA tested via CLI)
+    provide { std.sys.Random.Fixed } {
+        assert big_is_probable_prime(big_from_u64(104729), 7)?
+        assert !big_is_probable_prime(big_from_u64(104727), 7)?
+        let ekp = run_ecdsa_keygen()?
+        assert std.text.from_utf8(ekp)?.contains("BEGIN EC PRIVATE KEY")
+    }
+    // HASSH client/server + JA3S/JA4S
+    let kex: [u8; 57] = [
+        20, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0,0,0,3, 'k','e','x',
+        0,0,0,0,
+        0,0,0,3, 'a','e','s',
+        0,0,0,3, 'c','h','a',
+        0,0,0,2, 'h','1',
+        0,0,0,2, 'h','2',
+        0,0,0,
+    ]
+    let kex_full = std.bytes.Bytes.with_capacity(65)
+    kex_full.push_bytes(kex); kex_full.push_byte(0)
+    kex_full.push_u32_be(0); kex_full.push_u32_be(0)
+    assert std.text.from_utf8(run_hassh(kex_full, false)?)?.contains("kex;aes;h1;")
+    assert std.text.from_utf8(run_hassh(kex_full, true)?)?.contains("kex;cha;h2;")
+    let sh = std.bytes.Bytes.new()
+    sh.push_bytes([22, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3])
+    for _ in 0..32u64 { sh.push_byte(0) }
+    sh.push_byte(0); sh.push_u16_be(0x1301); sh.push_byte(0)
+    assert std.text.from_utf8(run_ja3s(sh)?)?.contains("771,4865,")
+    assert std.text.from_utf8(run_ja4s(sh)?)?.starts_with("t120000_1301_")
+}

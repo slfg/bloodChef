@@ -1,6 +1,6 @@
 namespace bloodchef
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.8.0"
 
 pub struct IoConfig {
     pub inline_input: Option<str> = .None
@@ -143,6 +143,8 @@ pub fn help_text() -> str {
                 bcrypt-parse, lznt1, xpress, lzstring
       Misc/DFIR: perms, objectid, color, dates, tfmt, exif, remove-exif, id3, uuid, debruijn,
                  totp, jsfmt, php, fork, subsection, merge, comment
+
+    ${p2_help_summary()}
 
     I/O:
       -i TEXT  Inline input (default: stdin)
@@ -2071,7 +2073,7 @@ pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "hash" => parse_hash_op(args)?,
         "regex" => parse_regex_op(args)?,
         "entropy" => parse_entropy_op(args)?,
-        _ => fail usage_err("unknown operation '$raw_name' (see: bloodchef -h)"),
+        _ => parse_p2_op(raw_name, args)?,
     }
 }
 

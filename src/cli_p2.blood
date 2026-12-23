@@ -1,0 +1,271 @@
+namespace bloodchef
+
+priv fn p2_has_flag(args: [str], flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+priv fn p2_get_val(args: [str], short: str, long: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if (!short.is_empty() && args[i] == short) || (!long.is_empty() && args[i] == long) {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn p2_first_pos(args: [str]) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-k" || a == "--key" || a == "--kf" || a == "--iv" || a == "--aad" || a == "-s" || a == "--salt" ||
+           a == "--style" || a == "--from" || a == "--to" || a == "--sep" || a == "--top" || a == "--len" ||
+           a == "--min" || a == "--max" || a == "--count" || a == "--bits" || a == "--cost" || a == "-p" ||
+           a == "--password" || a == "--attr" || a == "--fmt" || a == "--unit" || a == "--period" ||
+           a == "--digits" || a == "--counter" || a == "-a" || a == "-b" || a == "--plain" || a == "--cipher" ||
+           a == "--rounds" || a == "--eff-bits" || a == "--mod" || a == "--exp" || a == "--other" ||
+           a == "--regex" || a == "--group" || a == "--char" || a == "--alg" || a == "--variant" ||
+           a == "--mem" || a == "--iter" || a == "--par" || a == "--n" || a == "--r" || a == "--delim" ||
+           a == "--level" || a == "--chars" {
+            i += 2
+            continue
+        }
+        if a.starts_with("-") { i += 1; continue }
+        return a.clone()
+    }
+    ""
+}
+
+priv fn p2_u64(args: [str], short: str, long: str, default: u64) -> u64 fails { ChefError } {
+    match p2_get_val(args, short, long) {
+        .Some(v) => parse_u64_arg(v, long)?,
+        .None => default,
+    }
+}
+
+priv fn p2_i64(args: [str], short: str, long: str, default: i64) -> i64 fails { ChefError } {
+    match p2_get_val(args, short, long) {
+        .Some(v) => parse_i64_arg(v, long)?,
+        .None => default,
+    }
+}
+
+priv fn p2_kf(args: [str]) -> KeyFormat fails { ChefError } {
+    match p2_get_val(args, "", "--kf") {
+        .Some(v) => parse_key_format(v)?,
+        .None => .Hex,
+    }
+}
+
+pub fn p2_help_summary() -> str {
+    """
+    P2 Operations (v0.8.0):
+      Data:    amf [-d] [--amf3], avro2json, smart-ascii, u-escape [-d] [--style js|js-brace|css|html-hex|html-dec|pctu|python] [--all],
+               bcd [-d] [--unpacked] [--le] [--signed], braille [-d], modhex [-d], rison [-d], txt2int [-d] [--le] [--hex]
+      Lang:    leet [--level 1..3], nato [-d], unaccent, uni-fmt [--style bold|italic|bold-italic|mono|fullwidth|circled|sans-bold|fraktur|script|strike]
+      Utils:   altcaps, swapcase, all-casings [--max N], alpha-range [--sep S], pad-lines [--len N] [--char C] [--right],
+               filetree, fuzzy QUERY [--top N], ci-regex [-d], coords [--to dd|ddm|dms],
+               unit-data|unit-dist|unit-area|unit-mass|unit-speed --from U --to U
+      Tidy:    camel, kebab, snake, bson-enc, php-ser, css-fmt, css-min, js-min, js-ast, code-fmt, sql-fmt, sql-min, xml-min
+      Math:    sum, sub, mul, div, mod, mean, median, stddev, union, intersect, set-diff, symdiff,
+               cartesian [--other S], powerset, egcd, modinv [--mod M], modpow [--exp E] [--mod M],
+               hotp --counter N [--digits D], haversine [--unit km|mi|nmi|m], rand-int [--min A] [--max B] [--count N]
+      Time:    now [--unit rfc3339|s|ms|us|ns|filetime], parse-time --fmt FMT, to-filetime
+      Extract: css-sel SEL [--attr A], xpath EXPR, audio-meta, jsonata EXPR, rake [--top N], template TMPL [--delim D]
+      Flow:    label NAME, jump NAME [--max N], cjump NAME --regex PAT [--invert] [--max N], reg PAT [--group N], ret
+      Classic: affine [-d] -a A -b B, bacon [-d] [--26] [--chars AB], bifid [-d] [-k K] [--period N],
+               caesar-box [-d] [-n H], cetacean [-d], ls47 [-d] -k K, rot13-brute [--top N], rot8000,
+               ror13 [--utf16] [--upper], substitute --plain A --cipher B [-d], prng [--len N] [--fmt hex|raw|b64]
+      Ciphers: ascon [-d] -k K --iv N [--aad A], cs2 [-d] -k K [--iv H] [--rounds N],
+               gost|present|rc2|rc6|sm4|twofish [-d] -k K [--iv H] [--cbc] [--no-pad], rabbit -k K [--iv H]
+      KDF/PW:  bcrypt [--cost N] [--salt S], bcrypt-cmp -p PW, scrypt --salt S [--n N] [--r R] [--p P] [--len L],
+               argon2 --salt S [--variant id|i|d] [--mem K] [--iter T] [--par P] [--len L], argon2-cmp -p PW, rand-prime [--bits N] [--hex]
+      PubKey:  ecdsa-sig [--to der|raw], pgp-key, pub-from-priv, rsa-keygen [--bits N], rsa [-d] -k PEM [--raw], ecdsa-keygen
+      Net:     hassh, hassh-s, ja3s, ja4s
+      Comp:    lzma-enc, lzstring-enc [--b64]
+      Hashes:  crc [--alg NAME], fletcher8|16|32|64, checksums, parity [--odd], cmac -k K, ascon-hash, ascon-mac -k K,
+               hmac-ext --alg NAME -k K, sha224, sha512-224, sha512-256, md2, sha0, has160, sm3, streebog, gost-hash,
+               whirlpool, snefru128, snefru256, md6, lmhash, ctph, ctph-cmp
+    """
+}
+
+pub fn parse_p2_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
+    let name = to_lower_ascii(raw_name)
+    let dec = p2_has_flag(args, "-d") || p2_has_flag(args, "--decode") || p2_has_flag(args, "--decrypt")
+    let kf = p2_kf(args)?
+    let key = p2_get_val(args, "-k", "--key") ?? ""
+    let iv = p2_get_val(args, "", "--iv") ?? ""
+    let aad = p2_get_val(args, "", "--aad") ?? ""
+
+    match name {
+        // Data format (15)
+        "smart-ascii" => .SmartAscii,
+        "u-escape" | "uni-escape" => {
+            let st_s = to_lower_ascii(p2_get_val(args, "", "--style") ?? "js")
+            let style: UniEscStyle = match st_s {
+                "js-brace" | "brace" => .JsBrace, "css" => .Css, "html-hex" | "html" => .HtmlHex,
+                "html-dec" => .HtmlDec, "pctu" | "%u" => .PctU, "python" | "py" => .Python, _ => .Js,
+            }
+            .UniEscape(UniEscOptions { decode: dec, style, all: p2_has_flag(args, "--all") })
+        }
+        "bcd" => .Bcd(BcdOptions { decode: dec, unpacked: p2_has_flag(args, "--unpacked"), little_endian: p2_has_flag(args, "--le"), signed: p2_has_flag(args, "--signed") }),
+        "braille" => .Braille { decode: dec },
+        "modhex" => .Modhex { decode: dec },
+        "rison" => .Rison { decode: dec },
+        "txt2int" | "text-int" => .Txt2Int { decode: dec, little_endian: p2_has_flag(args, "--le"), hex_out: p2_has_flag(args, "--hex") },
+        "amf" => .Amf { decode: dec, amf3: p2_has_flag(args, "--amf3") },
+        "avro2json" | "avro" => .Avro2Json,
+
+        // Language (4)
+        "leet" => .Leet { level: p2_u64(args, "", "--level", 1)? },
+        "nato" => .Nato { decode: dec },
+        "unaccent" | "remove-diacritics" => .Unaccent,
+        "uni-fmt" => .UniFmt { style: p2_get_val(args, "", "--style") ?? "bold" },
+
+        // Utils (15)
+        "altcaps" => .AltCaps,
+        "swapcase" => .SwapCase,
+        "all-casings" => .AllCasings { max_out: p2_u64(args, "", "--max", 4096)? },
+        "alpha-range" => .AlphaRange { sep: p2_get_val(args, "", "--sep") ?? "" },
+        "pad-lines" => {
+            let ch_s = p2_get_val(args, "", "--char") ?? " "
+            let ch: u8 = if ch_s.len() > 0 { ch_s.byte(0) } else { ' ' }
+            .PadLines { width: p2_u64(args, "", "--len", 80)?, ch, right: p2_has_flag(args, "--right") }
+        }
+        "filetree" => .FileTree,
+        "fuzzy" => .Fuzzy { query: p2_first_pos(args), top: p2_u64(args, "", "--top", 20)? },
+        "ci-regex" => .CiRegex { decode: dec },
+        "unit-data" => .UnitConvert { kind: "data", from_u: p2_get_val(args, "", "--from") ?? "B", to_u: p2_get_val(args, "", "--to") ?? "KiB" },
+        "unit-dist" => .UnitConvert { kind: "dist", from_u: p2_get_val(args, "", "--from") ?? "m", to_u: p2_get_val(args, "", "--to") ?? "km" },
+        "unit-area" => .UnitConvert { kind: "area", from_u: p2_get_val(args, "", "--from") ?? "m2", to_u: p2_get_val(args, "", "--to") ?? "km2" },
+        "unit-mass" => .UnitConvert { kind: "mass", from_u: p2_get_val(args, "", "--from") ?? "kg", to_u: p2_get_val(args, "", "--to") ?? "lb" },
+        "unit-speed" => .UnitConvert { kind: "speed", from_u: p2_get_val(args, "", "--from") ?? "m/s", to_u: p2_get_val(args, "", "--to") ?? "km/h" },
+        "coords" => .Coords { to_fmt: p2_get_val(args, "", "--to") ?? "dd" },
+
+        // Code tidy (13)
+        "camel" => .CaseConv { mode: "camel" },
+        "kebab" => .CaseConv { mode: "kebab" },
+        "snake" => .CaseConv { mode: "snake" },
+        "bson-enc" => .BsonEncode,
+        "php-ser" => .PhpSerialize,
+        "css-fmt" => .CssFmt { minify: false },
+        "css-min" => .CssFmt { minify: true },
+        "js-min" => .JsMinify,
+        "js-ast" => .JsParse,
+        "code-fmt" => .CodeBeautify,
+        "sql-fmt" => .SqlFmt { minify: false },
+        "sql-min" => .SqlFmt { minify: true },
+        "xml-min" => .XmlMinify,
+
+        // Arithmetic / Logic / Other (20)
+        "sum" | "sub" | "mul" | "div" | "mod" | "mean" | "median" | "stddev" => .Arith { op: name },
+        "union" => .SetOp { op: "union", other: p2_get_val(args, "", "--other") ?? "" },
+        "intersect" => .SetOp { op: "intersect", other: p2_get_val(args, "", "--other") ?? "" },
+        "set-diff" => .SetOp { op: "diff", other: p2_get_val(args, "", "--other") ?? "" },
+        "symdiff" => .SetOp { op: "symdiff", other: p2_get_val(args, "", "--other") ?? "" },
+        "cartesian" => .Cartesian { other: p2_get_val(args, "", "--other") ?? "", sep: p2_get_val(args, "", "--sep") ?? "," },
+        "powerset" => .PowerSet { sep: p2_get_val(args, "", "--sep") ?? "," },
+        "egcd" | "modinv" | "modpow" => .NumTheory { op: name, mod_arg: p2_get_val(args, "", "--mod") ?? "", exp_arg: p2_get_val(args, "", "--exp") ?? "" },
+        "hotp" => .Hotp { counter: p2_u64(args, "", "--counter", 0)?, digits: p2_u64(args, "", "--digits", 6)? },
+        "haversine" => .Haversine { unit: p2_get_val(args, "", "--unit") ?? "km" },
+        "rand-int" => .RandInt { lo: p2_i64(args, "", "--min", 0)?, hi: p2_i64(args, "", "--max", 100)?, count: p2_u64(args, "", "--count", 1)? },
+
+        // Time (3) & Extractors (6)
+        "now" | "get-time" => .Now { unit: p2_get_val(args, "", "--unit") ?? "rfc3339" },
+        "parse-time" => .ParseTimeFmt { fmt: p2_get_val(args, "", "--fmt") ?? "%Y-%m-%d %H:%M:%S" },
+        "to-filetime" => .UnixToFiletime,
+        "css-sel" => .CssSelector { selector: p2_first_pos(args), attr: p2_get_val(args, "", "--attr") ?? "" },
+        "xpath" => .Xpath { expr: p2_first_pos(args) },
+        "audio-meta" => .AudioMeta,
+        "jsonata" => .Jsonata { expr: p2_first_pos(args) },
+        "rake" => .Rake { top: p2_u64(args, "", "--top", 10)? },
+        "template" => .Template { tmpl: p2_first_pos(args), delim: p2_get_val(args, "", "--delim") ?? "," },
+
+        // Flow control (5)
+        "label" => .FlowLabel { label: p2_first_pos(args) },
+        "jump" => .FlowJump { label: p2_first_pos(args), pat: "", invert: false, max_jumps: p2_u64(args, "", "--max", 100)? },
+        "cjump" => .FlowJump { label: p2_first_pos(args), pat: p2_get_val(args, "", "--regex") ?? "", invert: p2_has_flag(args, "--invert"), max_jumps: p2_u64(args, "", "--max", 100)? },
+        "reg" | "register" => .FlowReg { pat: p2_first_pos(args), group: p2_u64(args, "", "--group", 0)? },
+        "ret" | "return" => .FlowRet,
+
+        // Classic ciphers & PRNG (14)
+        "affine" => .Affine { a: p2_i64(args, "-a", "-a", 5)?, b: p2_i64(args, "-b", "-b", 8)?, decode: dec },
+        "bacon" => {
+            let cs = p2_get_val(args, "", "--chars") ?? "AB"
+            let c0: u8 = if cs.len() >= 1 { cs.byte(0) } else { 'A' }
+            let c1: u8 = if cs.len() >= 2 { cs.byte(1) } else { 'B' }
+            .Bacon { decode: dec, mode26: p2_has_flag(args, "--26"), ch0: c0, ch1: c1 }
+        }
+        "bifid" => .Bifid { key, period: p2_u64(args, "", "--period", 0)?, decode: dec },
+        "caesar-box" => .CaesarBox { height: p2_u64(args, "-n", "--n", 3)?, decode: dec },
+        "cetacean" => .Cetacean { decode: dec },
+        "ls47" => .Ls47 { key, decode: dec },
+        "rot13-brute" => .Rot13Brute { top: p2_u64(args, "", "--top", 26)? },
+        "rot8000" => .Rot8000,
+        "ror13" => .Ror13Hash { utf16: p2_has_flag(args, "--utf16"), upper: p2_has_flag(args, "--upper") },
+        "substitute" => .Substitute { plain_a: p2_get_val(args, "", "--plain") ?? "", cipher_a: p2_get_val(args, "", "--cipher") ?? "", decode: dec },
+        "prng" => .Prng { len: p2_u64(args, "", "--len", 32)?, fmt: p2_get_val(args, "", "--fmt") ?? "hex" },
+
+        // Modern/legacy symmetric ciphers (18)
+        "ascon" => .Ascon { key, kf, iv, aad, decrypt: dec },
+        "cs2" | "ciphersaber2" => .Cs2 { key, kf, iv, rounds: p2_u64(args, "", "--rounds", 20)?, decrypt: dec },
+        "gost" => .SymP2 { alg: "gost", key, kf, iv, cbc: p2_has_flag(args, "--cbc"), decrypt: dec, no_pad: p2_has_flag(args, "--no-pad"), eff_bits: 0 },
+        "present" => .SymP2 { alg: "present", key, kf, iv, cbc: p2_has_flag(args, "--cbc"), decrypt: dec, no_pad: p2_has_flag(args, "--no-pad"), eff_bits: 0 },
+        "rabbit" => .SymP2 { alg: "rabbit", key, kf, iv, cbc: false, decrypt: false, no_pad: false, eff_bits: 0 },
+        "rc2" => .SymP2 { alg: "rc2", key, kf, iv, cbc: p2_has_flag(args, "--cbc"), decrypt: dec, no_pad: p2_has_flag(args, "--no-pad"), eff_bits: p2_u64(args, "", "--eff-bits", 1024)? },
+        "rc6" => .SymP2 { alg: "rc6", key, kf, iv, cbc: p2_has_flag(args, "--cbc"), decrypt: dec, no_pad: p2_has_flag(args, "--no-pad"), eff_bits: 0 },
+        "sm4" => .SymP2 { alg: "sm4", key, kf, iv, cbc: p2_has_flag(args, "--cbc"), decrypt: dec, no_pad: p2_has_flag(args, "--no-pad"), eff_bits: 0 },
+        "twofish" => .SymP2 { alg: "twofish", key, kf, iv, cbc: p2_has_flag(args, "--cbc"), decrypt: dec, no_pad: p2_has_flag(args, "--no-pad"), eff_bits: 0 },
+
+        // KDF / PW / Prime (6)
+        "bcrypt" => .Bcrypt { cost: p2_u64(args, "", "--cost", 10)?, salt: p2_get_val(args, "-s", "--salt") ?? "" },
+        "bcrypt-cmp" => .BcryptCmp { password: p2_get_val(args, "-p", "--password") ?? "" },
+        "scrypt" => .Scrypt { salt: p2_get_val(args, "-s", "--salt") ?? "", n: p2_u64(args, "", "--n", 16)?, r: p2_u64(args, "", "--r", 1)?, p: p2_u64(args, "", "--p", 1)?, len: p2_u64(args, "", "--len", 64)? },
+        "argon2" => .Argon2 { salt: p2_get_val(args, "-s", "--salt") ?? "", variant: p2_get_val(args, "", "--variant") ?? "argon2id", mem: p2_u64(args, "", "--mem", 19456)?, iter: p2_u64(args, "", "--iter", 2)?, par: p2_u64(args, "", "--par", 1)?, len: p2_u64(args, "", "--len", 32)? },
+        "argon2-cmp" => .Argon2Cmp { password: p2_get_val(args, "-p", "--password") ?? "" },
+        "rand-prime" => .RandPrime { bits: p2_u64(args, "", "--bits", 64)?, hex_out: p2_has_flag(args, "--hex") },
+
+        // Public Key (7)
+        "ecdsa-sig" => {
+            let t = to_lower_ascii(p2_get_val(args, "", "--to") ?? "raw")
+            .EcdsaSig { to_der: t == "der" }
+        }
+        "pgp-key" => .PgpKey,
+        "pub-from-priv" => .PubFromPriv,
+        "rsa-keygen" => .RsaKeygen { bits: p2_u64(args, "", "--bits", 512)? },
+        "rsa" => .Rsa { key_path: key, decrypt: dec, raw_mode: p2_has_flag(args, "--raw") },
+        "ecdsa-keygen" => .EcdsaKeygen,
+
+        // Networking (4)
+        "hassh" => .Hassh { server: false },
+        "hassh-s" => .Hassh { server: true },
+        "ja3s" => .Ja3s,
+        "ja4s" => .Ja4s,
+
+        // Compression (2)
+        "lzma-enc" => .LzmaCompress,
+        "lzstring-enc" => .LzStringCompress { b64: p2_has_flag(args, "--b64") },
+
+        // Hashing & Checksums (24+)
+        "crc" => .Crc { alg: p2_get_val(args, "", "--alg") ?? "crc32" },
+        "fletcher8" => .Fletcher { bits: 8 },
+        "fletcher16" => .Fletcher { bits: 16 },
+        "fletcher32" => .Fletcher { bits: 32 },
+        "fletcher64" => .Fletcher { bits: 64 },
+        "checksums" => .AllChecksums,
+        "parity" => .Parity { odd: p2_has_flag(args, "--odd") },
+        "cmac" => .Cmac { key, kf },
+        "ascon-hash" => .P2Hash { algo: "ascon-hash" },
+        "ascon-mac" => .AsconMac { key, kf },
+        "hmac-ext" => .HmacExt { algo: p2_get_val(args, "", "--alg") ?? "md5", key, kf },
+        "sha224" | "sha512-224" | "sha512-256" | "md2" | "sha0" | "has160" | "sm3" |
+        "streebog" | "streebog256" | "streebog512" | "gost-hash" | "whirlpool" |
+        "snefru" | "snefru128" | "snefru256" | "md6" | "lmhash" => .P2Hash { algo: name },
+        "ctph" => .Ssdeep,
+        "ctph-cmp" => .SsdeepCmp { other: p2_get_val(args, "", "--other") ?? "" },
+
+        _ => fail usage_err("unknown operation '$raw_name' (see: bloodchef -h)"),
+    }
+}
