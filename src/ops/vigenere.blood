@@ -1,0 +1,185 @@
+namespace bloodchef
+
+pub struct VigenereOptions {
+    pub key: str = ""
+    pub decode: bool = false
+    pub brute: bool = false
+    pub max_key_len: u64 = 12
+    pub json: bool = false
+}
+
+priv fn vig_apply(input: [u8], key: [u8], decode: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let klen = key.len()
+    let ki: u64 = 0
+    for i in 0..input.len() {
+        let b = input[i]
+        let is_upper = b >= 'A' && b <= 'Z'
+        let is_lower = b >= 'a' && b <= 'z'
+        if is_upper || is_lower {
+            let base: u64 = if is_upper { 65 } else { 97 }
+            let shift = key[ki % klen].to_u64()
+            let p = b.to_u64() - base
+            let c = if decode { (p + 26 - (shift % 26)) % 26 } else { (p + shift) % 26 }
+            out.push_byte((base + c).to_u8())
+            ki += 1
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn extract_letters(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..input.len() {
+        let b = input[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push(b - 'A')
+        } else if b >= 'a' && b <= 'z' {
+            out.push(b - 'a')
+        }
+    }
+    out
+}
+
+priv fn col_ioc(letters: [u8], offset: u64, stride: u64) -> f64 {
+    let counts: [u64; 26] = [0; 26]
+    let n: u64 = 0
+    let i = offset
+    while i < letters.len() {
+        counts[letters[i].to_u64()] += 1
+        n += 1
+        i += stride
+    }
+    if n < 2 {
+        return 0.0
+    }
+    let num: u64 = 0
+    for c in 0..26u64 {
+        if counts[c] > 1 {
+            num += counts[c] * (counts[c] - 1)
+        }
+    }
+    num.to_f64() / (n * (n - 1)).to_f64()
+}
+
+priv fn english_freq(idx: u64) -> f64 {
+    match idx {
+        0 => 0.08167, 1 => 0.01492, 2 => 0.02782, 3 => 0.04253, 4 => 0.12702,
+        5 => 0.02228, 6 => 0.02015, 7 => 0.06094, 8 => 0.06966, 9 => 0.00153,
+        10 => 0.00772, 11 => 0.04025, 12 => 0.02406, 13 => 0.06749, 14 => 0.07507,
+        15 => 0.01929, 16 => 0.00095, 17 => 0.05987, 18 => 0.06327, 19 => 0.09056,
+        20 => 0.02758, 21 => 0.00978, 22 => 0.02360, 23 => 0.00150, 24 => 0.01974,
+        _ => 0.00074,
+    }
+}
+
+priv fn best_vig_shift(letters: [u8], offset: u64, stride: u64) -> u8 {
+    let counts: [u64; 26] = [0; 26]
+    let n: u64 = 0
+    let i = offset
+    while i < letters.len() {
+        counts[letters[i].to_u64()] += 1
+        n += 1
+        i += stride
+    }
+    if n == 0 {
+        return 0
+    }
+    let best_k: u64 = 0
+    let best_dot: f64 = -1.0
+    for k in 0..26u64 {
+        let dot: f64 = 0.0
+        for p in 0..26u64 {
+            dot += counts[(p + k) % 26].to_f64() * english_freq(p)
+        }
+        if dot > best_dot {
+            best_dot = dot
+            best_k = k
+        }
+    }
+    best_k.to_u8()
+}
+
+/// Vigenère cipher encode, decode, and IoC/chi-square key recovery.
+pub fn run_vigenere(input: [u8], opts: VigenereOptions) -> Vec<u8> fails { ChefError } {
+    if opts.brute {
+        let letters = extract_letters(input)
+        if letters.len() < 4 {
+            fail chef_err("need at least 4 ASCII letters to brute-force Vigenère")
+        }
+        let max_k = if opts.max_key_len < letters.len() / 2 { opts.max_key_len } else { letters.len() / 2 }
+        if max_k == 0 { max_k = 1 }
+        let best_len: u64 = 1
+        let best_score: f64 = 1.0e18
+        let best_shifts: Vec<u8> = []
+        for klen in 1..(max_k + 1) {
+            let trial_shifts: Vec<u8> = []
+            for c in 0..klen {
+                trial_shifts.push(best_vig_shift(letters, c, klen))
+            }
+            // Compute chi-square of the decrypted letter stream vs English.
+            let dec_counts: [u64; 26] = [0; 26]
+            for i in 0..letters.len() {
+                let sh = trial_shifts[i % klen].to_u64()
+                let p = (letters[i].to_u64() + 26 - sh) % 26
+                dec_counts[p] += 1
+            }
+            let nf = letters.len().to_f64()
+            // Combine English chi-square with column IoC closeness and mild length penalty.
+            let avg_ioc: f64 = 0.0
+            for c in 0..klen {
+                avg_ioc += col_ioc(letters, c, klen)
+            }
+            avg_ioc /= klen.to_f64()
+            let chi: f64 = 0.0
+            for p in 0..26u64 {
+                let raw_exp = english_freq(p) * nf
+                let exp = if raw_exp < 0.5 { 0.5 } else { raw_exp }
+                let diff = dec_counts[p].to_f64() - raw_exp
+                chi += (diff * diff) / exp
+            }
+            let score = chi + (avg_ioc - 0.0667).abs() * 600.0 + klen.to_f64() * 3.5
+            if score < best_score {
+                best_score = score
+                best_len = klen
+                best_shifts = trial_shifts
+            }
+        }
+        let key_shifts: Vec<u8> = best_shifts
+        let key_buf = std.bytes.Bytes.with_capacity(best_len)
+        for c in 0..best_len {
+            key_buf.push_byte('A' + key_shifts[c])
+        }
+        let key_str = key_buf.into_str_lossy()
+        let decoded = vig_apply(input, key_shifts, true)
+        let dec_str = std.text.from_utf8_lossy(decoded)
+        let out = std.bytes.Bytes.new()
+        if opts.json {
+            out.push_str("{\"key\":")
+            push_json_str(mut out, key_str)
+            out.push_str(",\"key_len\":$best_len,\"decoded\":")
+            push_json_str(mut out, dec_str)
+            out.push_str("}\n")
+        } else {
+            out.push_str("key=$key_str (len=$best_len)\n$dec_str")
+            if !dec_str.ends_with("\n") { out.push_byte('\n') }
+        }
+        return out.into_vec()
+    }
+
+    let key_shifts: Vec<u8> = []
+    for i in 0..opts.key.len() {
+        let b = opts.key.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            key_shifts.push(b - 'A')
+        } else if b >= 'a' && b <= 'z' {
+            key_shifts.push(b - 'a')
+        }
+    }
+    if key_shifts.len() == 0 {
+        fail usage_err("vigenere requires -k KEY with ASCII letters (or -B to brute force)")
+    }
+    vig_apply(input, key_shifts, opts.decode)
+}

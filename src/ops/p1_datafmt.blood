@@ -1,0 +1,314 @@
+namespace bloodchef
+
+/// Strips ANSI escape sequences (CSI, OSC, SGR, etc.) using pkg/ansi.
+pub fn run_strip_ansi(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pending: ansi.Pending = .None
+    ansi.strip_into(input, mut pending, .All, mut out)
+    out.into_vec()
+}
+
+/// Renders Markdown to HTML using pkg/md.
+pub fn run_md(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let src = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("md expects UTF-8 input") }
+    let s = md.HtmlStream.new(md.Options {})
+    let html = s.render(src)
+    let tail = s.finish()
+    std.bytes.of_str("$html$tail")
+}
+
+/// Pretty-prints XML using pkg/xml Scanner.
+pub fn run_xml_beautify(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let sc = xml.Scanner.new()
+    sc.push(input)
+    sc.finish()
+    let out = std.bytes.Bytes.with_capacity(input.len() + input.len() / 4)
+    let indent: u64 = 0
+    while true {
+        let step = try { sc.next()? } catch { _ => fail chef_err("invalid XML input") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let raw = buf[token.start..token.end]
+                match token.kind {
+                    .StartTag => {
+                        for _ in 0..indent { out.push_str("  ") }
+                        out.push_bytes(raw)
+                        out.push_byte('\n')
+                        indent += 1
+                    }
+                    .EndTag => {
+                        if indent > 0 { indent -= 1 }
+                        for _ in 0..indent { out.push_str("  ") }
+                        out.push_bytes(raw)
+                        out.push_byte('\n')
+                    }
+                    .EmptyTag | .Comment | .Cdata | .Pi | .Declaration => {
+                        for _ in 0..indent { out.push_str("  ") }
+                        out.push_bytes(raw)
+                        out.push_byte('\n')
+                    }
+                    .Text => {
+                        let t = std.text.from_utf8_lossy(raw).trim()
+                        if !t.is_empty() {
+                            for _ in 0..indent { out.push_str("  ") }
+                            out.push_str(t)
+                            out.push_byte('\n')
+                        }
+                    }
+                }
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+    out.into_vec()
+}
+
+/// Converts CSV (or TSV with `tsv = true`) to JSON array of objects using pkg/csv.
+pub fn run_csv_to_json(input: [u8], tsv: bool) -> Vec<u8> fails { ChefError } {
+    let opts = if tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let cur = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    let headers: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let row_idx: u64 = 0
+    while true {
+        let next = try { cur.next_record(input, opts, mut rec)? } catch { _ => fail chef_err("malformed CSV input") }
+        let .Some(_row) = next else { break }
+        if row_idx == 0 {
+            for i in 0..rec.len() {
+                headers.push(std.text.from_utf8_lossy(rec.field(i)))
+            }
+        } else {
+            if row_idx > 1 { out.push_byte(',') }
+            out.push_byte('{')
+            for i in 0..rec.len() {
+                if i > 0 { out.push_byte(',') }
+                let k = if i < headers.len() { headers[i] } else { "col$i" }
+                push_json_str(mut out, k)
+                out.push_byte(':')
+                push_json_str(mut out, std.text.from_utf8_lossy(rec.field(i)))
+            }
+            out.push_byte('}')
+        }
+        rec.clear()
+        row_idx += 1
+    }
+    out.push_str("]\n")
+    out.into_vec()
+}
+
+priv fn cbor_emit_json(mut d: cbor.Decoder, data: [u8], mut out: std.bytes.Bytes) fails { ChefError } {
+    let ev = try { d.next(data)? } catch { _ => fail chef_err("invalid CBOR stream") }
+    match ev {
+        .Unsigned { value } => out.push_u64(value),
+        .Negative { value } => {
+            if value <= 9223372036854775807 {
+                out.push_i64(-1 - value.to_i64())
+            } else {
+                out.push_str("\"-1-")
+                out.push_u64(value)
+                out.push_byte('"')
+            }
+        }
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Null | .Undefined => out.push_str("null"),
+        .Simple { value } => out.push_u64(value.to_u64()),
+        .Float16 { bits } => out.push_str("{\"f16\":${bits.to_u64()}}"),
+        .Float32 { value } => out.push_str(std.text.show(value.to_f64())),
+        .Float64 { value } => out.push_str(std.text.show(value)),
+        .Text { start, len } => push_json_str(mut out, std.text.from_utf8_lossy(data[start..(start + len)])),
+        .Bytes { start, len } => {
+            out.push_str("\"0x")
+            out.push_str(std.enc.hex_str_in(data[start..(start + len)], .Lower))
+            out.push_byte('"')
+        }
+        .Tag { tag } => {
+            out.push_str("{\"tag\":$tag,\"value\":")
+            cbor_emit_json(mut d, data, mut out)?
+            out.push_byte('}')
+        }
+        .Array { len } => {
+            out.push_byte('[')
+            match len {
+                .Some(n) => {
+                    for i in 0..n {
+                        if i > 0 { out.push_byte(',') }
+                        cbor_emit_json(mut d, data, mut out)?
+                    }
+                }
+                .None => {
+                    let first = true
+                    while true {
+                        let k = try { d.peek_kind(data)? } catch { _ => fail chef_err("invalid CBOR array") }
+                        if k is .Break { let _ = try { d.break_code(data)? } catch { _ => fail chef_err("bad CBOR break") }; break }
+                        if !first { out.push_byte(',') }
+                        first = false
+                        cbor_emit_json(mut d, data, mut out)?
+                    }
+                }
+            }
+            out.push_byte(']')
+        }
+        .Map { len } => {
+            out.push_byte('{')
+            match len {
+                .Some(n) => {
+                    for i in 0..n {
+                        if i > 0 { out.push_byte(',') }
+                        let kb = std.bytes.Bytes.new()
+                        cbor_emit_json(mut d, data, mut kb)?
+                        let ks = kb.into_str_lossy()
+                        if ks.starts_with("\"") { out.push_str(ks) } else { push_json_str(mut out, ks) }
+                        out.push_byte(':')
+                        cbor_emit_json(mut d, data, mut out)?
+                    }
+                }
+                .None => {
+                    let first = true
+                    while true {
+                        let k = try { d.peek_kind(data)? } catch { _ => fail chef_err("invalid CBOR map") }
+                        if k is .Break { let _ = try { d.break_code(data)? } catch { _ => fail chef_err("bad CBOR break") }; break }
+                        if !first { out.push_byte(',') }
+                        first = false
+                        let kb = std.bytes.Bytes.new()
+                        cbor_emit_json(mut d, data, mut kb)?
+                        let ks = kb.into_str_lossy()
+                        if ks.starts_with("\"") { out.push_str(ks) } else { push_json_str(mut out, ks) }
+                        out.push_byte(':')
+                        cbor_emit_json(mut d, data, mut out)?
+                    }
+                }
+            }
+            out.push_byte('}')
+        }
+        .BytesIndef | .TextIndef | .Break => fail chef_err("unexpected indefinite CBOR token"),
+    }
+}
+
+/// Decodes CBOR bytes to JSON using pkg/cbor.
+pub fn run_cbor_decode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let d = try { cbor.Decoder.standard(input)? } catch { _ => fail chef_err("invalid CBOR input") }
+    let out = std.bytes.Bytes.new()
+    cbor_emit_json(mut d, input, mut out)?
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+priv fn msgpack_emit_json(doc: msgpack.Doc, node: msgpack.Node, mut out: std.bytes.Bytes) {
+    match doc.kind(node) {
+        .Nil => out.push_str("null"),
+        .Bool => out.push_str(if doc.as_bool(node) ?? false { "true" } else { "false" }),
+        .Int => out.push_i64(doc.as_int64(node) ?? 0),
+        .Uint => out.push_u64(doc.as_uint64(node) ?? 0),
+        .F32 => out.push_str(std.text.show((doc.as_f32(node) ?? 0.0).to_f64())),
+        .F64 => out.push_str(std.text.show(doc.as_f64(node) ?? 0.0)),
+        .Str => push_json_str(mut out, doc.as_str(node) ?? ""),
+        .Bin => {
+            out.push_str("\"0x")
+            out.push_str(std.enc.hex_str_in(doc.as_bin(node) ?? [], .Lower))
+            out.push_byte('"')
+        }
+        .Array => {
+            out.push_byte('[')
+            let it = doc.array_iter(node)
+            let first = true
+            while it.next() is .Some(child) {
+                if !first { out.push_byte(',') }
+                first = false
+                msgpack_emit_json(doc, child, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Map => {
+            out.push_byte('{')
+            let it = doc.map_iter(node)
+            let first = true
+            while it.next() is .Some((k, v)) {
+                if !first { out.push_byte(',') }
+                first = false
+                let kb = std.bytes.Bytes.new()
+                msgpack_emit_json(doc, k, mut kb)
+                let ks = kb.into_str_lossy()
+                if ks.starts_with("\"") { out.push_str(ks) } else { push_json_str(mut out, ks) }
+                out.push_byte(':')
+                msgpack_emit_json(doc, v, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Ext | .Timestamp => out.push_str("\"<ext>\""),
+    }
+}
+
+/// Decodes MessagePack bytes to JSON using pkg/msgpack.
+pub fn run_msgpack_decode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let doc = try { msgpack.Doc.decode(input)? } catch { _ => fail chef_err("invalid MessagePack input") }
+    let out = std.bytes.Bytes.new()
+    msgpack_emit_json(doc, doc.root(), mut out)
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+priv fn yaml_emit_json(doc: yaml.Doc, id: yaml.NodeId, mut out: std.bytes.Bytes) {
+    match doc.kind(id) {
+        .Doc => {
+            if doc.first_child(id) is .Some(r) {
+                yaml_emit_json(doc, r, mut out)
+            } else {
+                out.push_str("null")
+            }
+        }
+        .Scalar => {
+            if doc.is_null(id) { out.push_str("null") }
+            else if doc.as_bool(id) is .Some(b) { out.push_str(if b { "true" } else { "false" }) }
+            else if doc.as_i64(id) is .Some(i) { out.push_i64(i) }
+            else if doc.as_u64(id) is .Some(u) { out.push_u64(u) }
+            else if doc.as_f64(id) is .Some(f) { out.push_str(std.text.show(f)) }
+            else { push_json_str(mut out, doc.as_str(id) ?? "") }
+        }
+        .Seq => {
+            out.push_byte('[')
+            let first = true
+            let cur = doc.first_child(id)
+            while cur is .Some(cid) {
+                if !first { out.push_byte(',') }
+                first = false
+                yaml_emit_json(doc, cid, mut out)
+                cur = doc.next_child(id, cid)
+            }
+            out.push_byte(']')
+        }
+        .Map => {
+            out.push_byte('{')
+            let first = true
+            let cur = doc.first_child(id)
+            while cur is .Some(kid) {
+                let .Some(vid) = doc.next_child(id, kid) else { break }
+                if !first { out.push_byte(',') }
+                first = false
+                let ks = doc.as_str(kid) ?? ""
+                push_json_str(mut out, ks)
+                out.push_byte(':')
+                yaml_emit_json(doc, vid, mut out)
+                cur = doc.next_child(id, vid)
+            }
+            out.push_byte('}')
+        }
+        .Alias => out.push_str("\"<alias>\""),
+    }
+}
+
+/// Converts YAML to JSON using pkg/yaml.
+pub fn run_yaml_to_json(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("yaml expects UTF-8 input") }
+    let doc = try { yaml.Doc.parse(text)? } catch { _ => fail chef_err("invalid YAML input") }
+    let out = std.bytes.Bytes.new()
+    if doc.doc_root(0) is .Some(root) {
+        yaml_emit_json(doc, root, mut out)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}

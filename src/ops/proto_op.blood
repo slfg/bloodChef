@@ -1,0 +1,258 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct ProtoOptions {
+    pub json: bool = false
+    pub hex_input: bool = false
+    pub max_depth: u64 = 12
+}
+
+@derive(Copy)
+pub struct VarintOptions {
+    pub decode: bool = false
+    pub zigzag: bool = false
+    pub raw: bool = false
+}
+
+priv fn looks_printable_utf8(bytes: [u8]) -> Option<str> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x09 || (b > 0x0d && b < 0x20) || b == 0x7f {
+            return .None
+        }
+    }
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn try_decode_nested_proto(bytes: [u8], depth: u64, max_depth: u64) -> bool {
+    if bytes.len() == 0 || depth >= max_depth {
+        return false
+    }
+    try {
+        let r = proto.Reader.new(bytes, proto.Options.standard())?
+        let count: u64 = 0
+        while r.next(bytes)? is .Some(f) {
+            if f.number() == 0 || f.number() > 536870911 {
+                return false
+            }
+            count += 1
+        }
+        count > 0 && r.is_empty()
+    } catch {
+        proto.Error { .. } => false,
+    }
+}
+
+priv fn dump_proto_msg(data: [u8], depth: u64, max_depth: u64, json: bool, mut out: std.bytes.Bytes) fails { ChefError } {
+    let r = try {
+        proto.Reader.new(data, proto.Options.standard())?
+    } catch {
+        proto.Error { .. } => fail chef_err("invalid protobuf message"),
+    }
+    if json { out.push_byte('[') }
+    let idx: u64 = 0
+    while true {
+        let next_f = try {
+            r.next(data)?
+        } catch {
+            proto.Error { .. } => fail chef_err("malformed protobuf wire data"),
+        }
+        let .Some(f) = next_f else { break }
+        let num = f.number()
+        let wire = f.wire()
+        if json && idx > 0 { out.push_byte(',') }
+        idx += 1
+
+        match wire {
+            .Varint => {
+                let uval = try { r.uint64(data, f)? } catch { proto.Error { .. } => fail chef_err("invalid protobuf varint") }
+                let zig: i64 = ((uval >> 1).to_i64()) ^ (-((uval & 1).to_i64()))
+                if json {
+                    out.push_str("{\"field\":$num,\"wire\":\"varint\",\"uint\":$uval,\"zigzag\":$zig}")
+                } else {
+                    for _ in 0..depth { out.push_str("  ") }
+                    out.push_str("$num (varint): $uval (zigzag: $zig)\n")
+                }
+            }
+            .Fixed64 => {
+                let uval = try { r.fixed64(data, f)? } catch { proto.Error { .. } => fail chef_err("invalid protobuf fixed64") }
+                let hex = std.enc.hex_str_in(f.payload(data), .Lower)
+                if json {
+                    out.push_str("{\"field\":$num,\"wire\":\"fixed64\",\"uint\":$uval,\"hex\":\"$hex\"}")
+                } else {
+                    for _ in 0..depth { out.push_str("  ") }
+                    out.push_str("$num (fixed64): $uval (0x$hex)\n")
+                }
+            }
+            .Fixed32 => {
+                let uval = try { r.fixed32(data, f)? } catch { proto.Error { .. } => fail chef_err("invalid protobuf fixed32") }
+                let hex = std.enc.hex_str_in(f.payload(data), .Lower)
+                if json {
+                    out.push_str("{\"field\":$num,\"wire\":\"fixed32\",\"uint\":$uval,\"hex\":\"$hex\"}")
+                } else {
+                    for _ in 0..depth { out.push_str("  ") }
+                    out.push_str("$num (fixed32): $uval (0x$hex)\n")
+                }
+            }
+            .LengthDelimited => {
+                let payload = f.payload(data)
+                if looks_printable_utf8(payload) is .Some(txt) {
+                    if json {
+                        out.push_str("{\"field\":$num,\"wire\":\"bytes\",\"string\":")
+                        push_json_str(mut out, txt)
+                        out.push_byte('}')
+                    } else {
+                        for _ in 0..depth { out.push_str("  ") }
+                        out.push_str("$num (string, ${payload.len()}B): \"$txt\"\n")
+                    }
+                } else if try_decode_nested_proto(payload, depth + 1, max_depth) {
+                    if json {
+                        out.push_str("{\"field\":$num,\"wire\":\"message\",\"fields\":")
+                        dump_proto_msg(payload, depth + 1, max_depth, true, mut out)?
+                        out.push_byte('}')
+                    } else {
+                        for _ in 0..depth { out.push_str("  ") }
+                        out.push_str("$num (message, ${payload.len()}B):\n")
+                        dump_proto_msg(payload, depth + 1, max_depth, false, mut out)?
+                    }
+                } else {
+                    let hex = std.enc.hex_str_in(payload, .Lower)
+                    if json {
+                        out.push_str("{\"field\":$num,\"wire\":\"bytes\",\"hex\":\"$hex\"}")
+                    } else {
+                        for _ in 0..depth { out.push_str("  ") }
+                        out.push_str("$num (bytes, ${payload.len()}B): $hex\n")
+                    }
+                }
+            }
+            .StartGroup | .EndGroup => {
+                if json {
+                    out.push_str("{\"field\":$num,\"wire\":\"group\"}")
+                } else {
+                    for _ in 0..depth { out.push_str("  ") }
+                    out.push_str("$num (group)\n")
+                }
+            }
+        }
+    }
+    if json { out.push_byte(']') }
+}
+
+/// Schemaless Protobuf wire-format decoder backed by pkg/proto.
+pub fn run_proto(input: [u8], opts: ProtoOptions) -> Vec<u8> fails { ChefError } {
+    let data = if opts.hex_input {
+        from_hex(input, HexDecodeOptions { delimiter: .Auto })?
+    } else {
+        let v: Vec<u8> = []
+        for i in 0..input.len() { v.push(input[i]) }
+        v
+    }
+    if data.len() == 0 {
+        fail chef_err("empty protobuf input")
+    }
+    let out = std.bytes.Bytes.new()
+    dump_proto_msg(data, 0, opts.max_depth, opts.json, mut out)?
+    if opts.json { out.push_byte('\n') }
+    out.into_vec()
+}
+
+priv fn push_uleb128(mut out: std.bytes.Bytes, v: u64) {
+    let val = v
+    while true {
+        let byte = (val & 0x7f).to_u8()
+        val >>= 7
+        if val != 0 {
+            out.push_byte(byte | 0x80)
+        } else {
+            out.push_byte(byte)
+            break
+        }
+    }
+}
+
+/// Unsigned LEB128/Protobuf varint and signed ZigZag varint encoder/decoder.
+pub fn run_varint(input: [u8], opts: VarintOptions) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let raw = try {
+            std.text.from_utf8_slice(input)?
+        } catch {
+            std.Malformed { .. } => fail chef_err("varint encode expects integer text"),
+        }
+        let text = raw.trim()
+        if text.is_empty() {
+            fail chef_err("empty varint input")
+        }
+        let enc = std.bytes.Bytes.new()
+        let toks = text.split(",")
+        for part in toks {
+            let sub = part.trim()
+            if sub.is_empty() { continue }
+            for tok in sub.split(" ") {
+                let t = tok.trim()
+                if t.is_empty() { continue }
+                if opts.zigzag {
+                    let s = parse_i64_arg(t, "signed varint")?
+                    let zz = ((s << 1) ^ (s >> 63)).to_u64()
+                    push_uleb128(mut enc, zz)
+                } else {
+                    let u = parse_u64_arg(t, "varint")?
+                    push_uleb128(mut enc, u)
+                }
+            }
+        }
+        if opts.raw {
+            return enc.into_vec()
+        }
+        let hex = std.enc.hex_str_in(enc, .Lower)
+        return std.bytes.of_str("$hex\n")
+    }
+
+    let bytes = if opts.raw {
+        let v: Vec<u8> = []
+        for i in 0..input.len() { v.push(input[i]) }
+        v
+    } else {
+        from_hex(input, HexDecodeOptions { delimiter: .Auto })?
+    }
+    if bytes.len() == 0 {
+        fail chef_err("empty varint input")
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let val: u64 = 0
+        let shift: u64 = 0
+        let done = false
+        while pos < bytes.len() {
+            let b = bytes[pos]
+            pos += 1
+            if shift >= 64 {
+                fail chef_err("varint overflow at byte ${pos - 1}")
+            }
+            val |= (b & 0x7f).to_u64() << shift
+            if (b & 0x80) == 0 {
+                done = true
+                break
+            }
+            shift += 7
+        }
+        if !done {
+            fail chef_err("truncated varint at end of input")
+        }
+        if opts.zigzag {
+            let s: i64 = ((val >> 1).to_i64()) ^ (-((val & 1).to_i64()))
+            out.push_i64(s)
+        } else {
+            out.push_u64(val)
+        }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}

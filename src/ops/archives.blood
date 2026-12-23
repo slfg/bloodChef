@@ -1,0 +1,178 @@
+namespace bloodchef
+
+pub struct ArchiveOptions {
+    pub create: bool = false
+    pub entry_name: str = "data.bin"
+    pub extract_path: Option<str> = .None
+    pub extract_index: Option<u64> = .None
+    pub store: bool = false
+    pub json: bool = false
+}
+
+struct ArchiveListing {
+    index: u64
+    path: str
+    kind: str
+    size: u64
+    compressed: u64
+}
+
+/// TAR archive creator, lister, and single-entry extractor backed by pkg/tar.
+pub fn run_tar(input: [u8], opts: ArchiveOptions) -> Vec<u8> fails { ChefError } {
+    if opts.create {
+        let out: Vec<u8> = []
+        let w = tar.Writer.new()
+        let hdr = tar.Header.file(opts.entry_name, input.len())
+        try {
+            w.write_entry(hdr, input, mut out)?
+            w.finish(mut out)?
+        } catch {
+            _ => fail chef_err("failed to build tar archive"),
+        }
+        return out
+    }
+
+    let r = tar.Reader.with_options(tar.Options.standard())
+    r.push(input)
+    r.finish()
+
+    let entries: Vec<ArchiveListing> = []
+    let cur_path = ""
+    let cur_buf = std.bytes.Bytes.new()
+    let capturing = false
+    let want_idx = opts.extract_index
+    let want_path = opts.extract_path
+
+    while true {
+        let step = try {
+            r.next()?
+        } catch {
+            _ => fail chef_err("invalid or corrupted tar archive"),
+        }
+        match step {
+            .Entry { header } => {
+                let kind_s = match header.kind {
+                    .Regular => "file",
+                    .Directory => "dir",
+                    .Symlink => "symlink",
+                    .Hardlink => "hardlink",
+                }
+                let idx = entries.len()
+                cur_path = header.path.clone()
+                entries.push(ArchiveListing { index: idx, path: header.path, kind: kind_s, size: header.size, compressed: header.size })
+                capturing = match want_idx {
+                    .Some(wi) => idx == wi,
+                    .None => match want_path {
+                        .Some(wp) => cur_path == wp,
+                        .None => false,
+                    },
+                }
+                cur_buf.clear()
+            }
+            .Data { at, len } => {
+                if capturing {
+                    let buf = r.buffer()
+                    cur_buf.push_bytes(buf[at..(at + len)])
+                }
+            }
+            .EntryEnd => {
+                if capturing {
+                    return cur_buf.into_vec()
+                }
+            }
+            .End | .NeedMore => break,
+        }
+    }
+
+    if want_idx is .Some(wi) {
+        fail chef_err("tar entry index $wi not found (${entries.len()} entries)")
+    }
+    if want_path is .Some(wp) {
+        fail chef_err("tar entry '$wp' not found")
+    }
+
+    let out = std.bytes.Bytes.new()
+    if opts.json {
+        out.push_byte('[')
+        for i in 0..entries.len() {
+            if i > 0 { out.push_byte(',') }
+            let e = entries[i]
+            out.push_str("{\"index\":${e.index},\"path\":")
+            push_json_str(mut out, e.path)
+            out.push_str(",\"kind\":\"${e.kind}\",\"size\":${e.size}}")
+        }
+        out.push_str("]\n")
+        return out.into_vec()
+    }
+    for e in entries {
+        out.push_str("${e.index}\t${e.kind}\t${e.size}\t${e.path}\n")
+    }
+    out.into_vec()
+}
+
+/// ZIP archive creator, lister, and single-entry extractor backed by pkg/zip.
+pub fn run_zip(input: [u8], opts: ArchiveOptions) -> Vec<u8> fails { ChefError } {
+    if opts.create {
+        let arch = zip.Archive.new()
+        let method: zip.Method = if opts.store { .Stored } else { .Deflated }
+        try {
+            arch.put(opts.entry_name, input, method)?
+        } catch {
+            _ => fail chef_err("failed to create zip archive"),
+        }
+        return arch.to_bytes()
+    }
+
+    let zopts = zip.Options.default()
+    let arch = try {
+        zip.Archive.from_bytes_with(input, zopts)?
+    } catch {
+        _ => fail chef_err("invalid or corrupted zip archive"),
+    }
+    let entries = arch.entries()
+
+    if opts.extract_index is .Some(wi) {
+        if wi >= entries.len() {
+            fail chef_err("zip entry index $wi out of range (${entries.len()} entries)")
+        }
+        return try {
+            arch.bytes_at(wi, zopts)?
+        } catch {
+            _ => fail chef_err("failed to extract zip entry #$wi"),
+        }
+    }
+    if opts.extract_path is .Some(wp) {
+        return try {
+            arch.bytes(wp, zopts)?
+        } catch {
+            _ => fail chef_err("zip entry '$wp' not found or failed to decompress"),
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if opts.json {
+        out.push_byte('[')
+        for i in 0..entries.len() {
+            if i > 0 { out.push_byte(',') }
+            let e = entries[i]
+            let method_s = match e.method { .Stored => "stored", .Deflated => "deflated" }
+            let crc_hex = std.enc.hex_str_in([
+                ((e.crc32 >> 24) & 0xff).to_u8(),
+                ((e.crc32 >> 16) & 0xff).to_u8(),
+                ((e.crc32 >> 8) & 0xff).to_u8(),
+                (e.crc32 & 0xff).to_u8(),
+            ], .Lower)
+            out.push_str("{\"index\":$i,\"path\":")
+            push_json_str(mut out, e.path)
+            out.push_str(",\"method\":\"$method_s\",\"size\":${e.uncompressed_size},\"compressed\":${e.raw_compressed.len()},\"crc32\":\"$crc_hex\"}")
+        }
+        out.push_str("]\n")
+        return out.into_vec()
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let method_s = match e.method { .Stored => "store", .Deflated => "deflate" }
+        out.push_str("$i\t$method_s\t${e.uncompressed_size}\t${e.raw_compressed.len()}\t${e.path}\n")
+    }
+    out.into_vec()
+}

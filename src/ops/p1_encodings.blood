@@ -1,0 +1,616 @@
+namespace bloodchef
+
+const B45_ALPHA: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+const B62_ALPHA: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const BECH32_ALPHA: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+@derive(Copy)
+pub struct B45Options { pub decode: bool = false }
+@derive(Copy)
+pub struct B62Options { pub decode: bool = false }
+@derive(Copy)
+pub struct B92Options { pub decode: bool = false }
+pub struct Bech32Options {
+    pub decode: bool = false
+    pub hrp: str = "bc"
+    pub bech32m: bool = false
+}
+@derive(Copy)
+pub struct CobsOptions { pub decode: bool = false }
+@derive(Copy)
+pub struct HexContentOptions { pub decode: bool = false, pub all: bool = false }
+@derive(Copy)
+pub struct FloatOptions { pub decode: bool = false, pub f64_mode: bool = false, pub little_endian: bool = false }
+pub struct TextEncOptions { pub decode: bool = false, pub encoding: str = "utf8", pub brute: bool = false }
+
+priv fn str_idx(s: str, b: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+/// RFC 9285 Base45 encode/decode (QR payloads, EU DCC).
+pub fn run_b45(input: [u8], opts: B45Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 3 / 2 + 2)
+        let i: u64 = 0
+        while i < input.len() {
+            if i + 1 < input.len() {
+                let x = input[i].to_u64() * 256 + input[i + 1].to_u64()
+                let e = x / (45 * 45)
+                let r = x % (45 * 45)
+                let d = r / 45
+                let c = r % 45
+                out.push_byte(B45_ALPHA.byte(c))
+                out.push_byte(B45_ALPHA.byte(d))
+                out.push_byte(B45_ALPHA.byte(e))
+                i += 2
+            } else {
+                let x = input[i].to_u64()
+                out.push_byte(B45_ALPHA.byte(x % 45))
+                out.push_byte(B45_ALPHA.byte(x / 45))
+                i += 1
+            }
+        }
+        return out.into_vec()
+    }
+    let clean = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if b == '\n' || b == '\r' || b == '\t' { continue }
+        clean.push_byte(b)
+    }
+    let view = clean.view_of()
+    if view.len() % 3 == 1 {
+        fail chef_err("invalid base45 length (${view.len()} mod 3 == 1)")
+    }
+    let out = std.bytes.Bytes.with_capacity(view.len() * 2 / 3 + 1)
+    let i: u64 = 0
+    while i < view.len() {
+        let .Some(c) = str_idx(B45_ALPHA, view[i]) else { fail chef_err("invalid base45 char at byte $i") }
+        let .Some(d) = str_idx(B45_ALPHA, view[i + 1]) else { fail chef_err("invalid base45 char at byte ${i + 1}") }
+        if i + 2 < view.len() {
+            let .Some(e) = str_idx(B45_ALPHA, view[i + 2]) else { fail chef_err("invalid base45 char at byte ${i + 2}") }
+            let x = c + d * 45 + e * 45 * 45
+            if x > 65535 { fail chef_err("base45 tuple overflows u16 at byte $i") }
+            out.push_byte((x >> 8).to_u8())
+            out.push_byte((x & 0xff).to_u8())
+            i += 3
+        } else {
+            let x = c + d * 45
+            if x > 255 { fail chef_err("base45 pair overflows u8 at byte $i") }
+            out.push_byte(x.to_u8())
+            i += 2
+        }
+    }
+    out.into_vec()
+}
+
+/// Base62 encode/decode (leading zero bytes preserved as '0').
+pub fn run_b62(input: [u8], opts: B62Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        if input.len() == 0 { return [] }
+        let zeros: u64 = 0
+        while zeros < input.len() && input[zeros] == 0 { zeros += 1 }
+        let digits = convert_digits(input[zeros..], 256, 62)
+        let out = std.bytes.Bytes.with_capacity(zeros + digits.len())
+        for _ in 0..zeros { out.push_byte('0') }
+        if zeros < input.len() {
+            for i in 0..digits.len() { out.push_byte(B62_ALPHA.byte(digits[i].to_u64())) }
+        }
+        return out.into_vec()
+    }
+    let clean = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        if !is_ascii_ws(input[i]) { clean.push_byte(input[i]) }
+    }
+    let view = clean.view_of()
+    if view.len() == 0 { return [] }
+    let zeros: u64 = 0
+    while zeros < view.len() && view[zeros] == '0' { zeros += 1 }
+    let d: Vec<u8> = []
+    for i in zeros..view.len() {
+        let .Some(v) = str_idx(B62_ALPHA, view[i]) else { fail chef_err("invalid base62 char at byte $i") }
+        d.push(v.to_u8())
+    }
+    let out = std.bytes.Bytes.with_capacity(zeros + d.len())
+    for _ in 0..zeros { out.push_byte(0) }
+    if d.len() > 0 { out.push_bytes(convert_digits(d, 62, 256)) }
+    out.into_vec()
+}
+
+priv fn b92_chr(val: u64) -> u8 {
+    if val == 0 { return '!' }
+    if val <= 61 { return ('#' + (val - 1).to_u8()) }
+    ('a' + (val - 62).to_u8())
+}
+
+priv fn b92_ord(b: u8) -> Option<u64> {
+    if b == '!' { return .Some(0) }
+    if b >= '#' && b <= '_' { return .Some((b - '#').to_u64() + 1) }
+    if b >= 'a' && b <= '}' { return .Some((b - 'a').to_u64() + 62) }
+    .None
+}
+
+/// Base92 encode/decode (canonical 13-bit pairing using printable ASCII excluding `"` and `\`).
+pub fn run_b92(input: [u8], opts: B92Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        if input.len() == 0 { return std.bytes.of_str("~") }
+        let out = std.bytes.Bytes.with_capacity(input.len() * 2)
+        let bit_buf: u64 = 0
+        let bit_len: u64 = 0
+        for i in 0..input.len() {
+            bit_buf = (bit_buf << 8) | input[i].to_u64()
+            bit_len += 8
+            while bit_len >= 13 {
+                bit_len -= 13
+                let v = (bit_buf >> bit_len) & 0x1fff
+                bit_buf &= (1u64 << bit_len) - 1
+                out.push_byte(b92_chr(v / 91))
+                out.push_byte(b92_chr(v % 91))
+            }
+        }
+        if bit_len > 0 {
+            if bit_len < 7 {
+                let v = bit_buf << (6 - bit_len)
+                out.push_byte(b92_chr(v))
+            } else {
+                let v = bit_buf << (13 - bit_len)
+                out.push_byte(b92_chr(v / 91))
+                out.push_byte(b92_chr(v % 91))
+            }
+        }
+        return out.into_vec()
+    }
+    let clean = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        if !is_ascii_ws(input[i]) { clean.push_byte(input[i]) }
+    }
+    let view = clean.view_of()
+    if view.len() == 0 || (view.len() == 1 && view[0] == '~') { return [] }
+    let out = std.bytes.Bytes.with_capacity(view.len())
+    let bit_buf: u64 = 0
+    let bit_len: u64 = 0
+    let i: u64 = 0
+    while i + 1 < view.len() {
+        let .Some(a) = b92_ord(view[i]) else { fail chef_err("invalid base92 char at byte $i") }
+        let .Some(b) = b92_ord(view[i + 1]) else { fail chef_err("invalid base92 char at byte ${i + 1}") }
+        let x = a * 91 + b
+        bit_buf = (bit_buf << 13) | x
+        bit_len += 13
+        while bit_len >= 8 {
+            bit_len -= 8
+            out.push_byte(((bit_buf >> bit_len) & 0xff).to_u8())
+            bit_buf &= (1u64 << bit_len) - 1
+        }
+        i += 2
+    }
+    if i < view.len() {
+        let .Some(a) = b92_ord(view[i]) else { fail chef_err("invalid base92 char at byte $i") }
+        bit_buf = (bit_buf << 6) | a
+        bit_len += 6
+        while bit_len >= 8 {
+            bit_len -= 8
+            out.push_byte(((bit_buf >> bit_len) & 0xff).to_u8())
+            bit_buf &= (1u64 << bit_len) - 1
+        }
+    }
+    out.into_vec()
+}
+
+priv fn bech32_polymod(values: [u8]) -> u32 {
+    let gen: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    let chk: u32 = 1
+    for i in 0..values.len() {
+        let top = chk >> 25
+        chk = ((chk & 0x1ffffff) << 5) ^ values[i].to_u32()
+        for b in 0..5u64 {
+            if ((top >> b.to_u32()) & 1) != 0 {
+                chk ^= gen[b]
+            }
+        }
+    }
+    chk
+}
+
+priv fn bech32_hrp_expand(hrp: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..hrp.len() { out.push(hrp.byte(i) >> 5) }
+    out.push(0)
+    for i in 0..hrp.len() { out.push(hrp.byte(i) & 31) }
+    out
+}
+
+priv fn convert_bits(data: [u8], from_b: u64, to_b: u64, pad: bool) -> Vec<u8> fails { ChefError } {
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let out: Vec<u8> = []
+    let maxv = (1u64 << to_b) - 1
+    for i in 0..data.len() {
+        let val = data[i].to_u64()
+        if (val >> from_b) != 0 { fail chef_err("bech32 value out of range") }
+        acc = (acc << from_b) | val
+        bits += from_b
+        while bits >= to_b {
+            bits -= to_b
+            out.push(((acc >> bits) & maxv).to_u8())
+            acc &= (1u64 << bits) - 1
+        }
+    }
+    if pad {
+        if bits > 0 { out.push(((acc << (to_b - bits)) & maxv).to_u8()) }
+    } else if bits >= from_b || ((acc << (to_b - bits)) & maxv) != 0 {
+        fail chef_err("invalid bech32 bit padding")
+    }
+    out
+}
+
+/// BIP-173 / BIP-350 Bech32 & Bech32m encode/decode.
+pub fn run_bech32(input: [u8], opts: Bech32Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let hrp = to_lower_ascii(opts.hrp)
+        if hrp.is_empty() { fail usage_err("bech32 requires non-empty --hrp") }
+        let d5 = convert_bits(input, 8, 5, true)?
+        let poly_in = bech32_hrp_expand(hrp)
+        for i in 0..d5.len() { poly_in.push(d5[i]) }
+        for _ in 0..6u64 { poly_in.push(0) }
+        let target: u32 = if opts.bech32m { 0x2bc830a3 } else { 1 }
+        let pm = bech32_polymod(poly_in) ^ target
+        let out = std.bytes.Bytes.new()
+        out.push_str("$hrp")
+        out.push_byte('1')
+        for i in 0..d5.len() { out.push_byte(BECH32_ALPHA.byte(d5[i].to_u64())) }
+        for i in 0..6u64 {
+            out.push_byte(BECH32_ALPHA.byte(((pm >> (5 * (5 - i)).to_u32()) & 31).to_u64()))
+        }
+        return out.into_vec()
+    }
+    let raw = try { std.text.from_utf8_slice(input)?.trim() } catch { std.Malformed { .. } => fail chef_err("bech32 expects UTF-8 string") }
+    let has_lower = false
+    let has_upper = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'a' && b <= 'z' { has_lower = true }
+        if b >= 'A' && b <= 'Z' { has_upper = true }
+    }
+    if has_lower && has_upper { fail chef_err("bech32 rejects mixed case") }
+    let s = to_lower_ascii(raw)
+    let sep: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '1' { sep = .Some(i) }
+    }
+    let .Some(pos) = sep else { fail chef_err("bech32 missing separator '1'") }
+    if pos == 0 || pos + 7 > s.len() { fail chef_err("invalid bech32 HRP or checksum length") }
+    let hrp = s[0..pos].clone()
+    let data5: Vec<u8> = []
+    for i in (pos + 1)..s.len() {
+        let .Some(v) = str_idx(BECH32_ALPHA, s.byte(i)) else { fail chef_err("invalid bech32 char at byte $i") }
+        data5.push(v.to_u8())
+    }
+    let check_in = bech32_hrp_expand(hrp)
+    for i in 0..data5.len() { check_in.push(data5[i]) }
+    let pm = bech32_polymod(check_in)
+    if pm != 1 && pm != 0x2bc830a3 {
+        fail chef_err("bech32 checksum mismatch")
+    }
+    let payload5 = data5[0..(data5.len() - 6)]
+    convert_bits(payload5, 5, 8, false)?
+}
+
+/// Consistent Overhead Byte Stuffing (COBS) encode/decode.
+pub fn run_cobs(input: [u8], opts: CobsOptions) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() + input.len() / 254 + 2)
+        let code_idx: u64 = 0
+        out.push_byte(0)
+        let code: u8 = 1
+        for i in 0..input.len() {
+            if input[i] == 0 {
+                let s = out.slice_mut(code_idx, code_idx + 1)
+                s[0] = code
+                code_idx = out.len()
+                out.push_byte(0)
+                code = 1
+            } else {
+                out.push_byte(input[i])
+                code += 1
+                if code == 0xff {
+                    let s = out.slice_mut(code_idx, code_idx + 1)
+                    s[0] = code
+                    code_idx = out.len()
+                    out.push_byte(0)
+                    code = 1
+                }
+            }
+        }
+        let s = out.slice_mut(code_idx, code_idx + 1)
+        s[0] = code
+        return out.into_vec()
+    }
+    if input.len() == 0 { return [] }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let code = input[i]
+        if code == 0 {
+            if i + 1 == input.len() { break }
+            fail chef_err("unexpected 0x00 inside COBS frame at byte $i")
+        }
+        let n = code.to_u64()
+        if i + n > input.len() { fail chef_err("truncated COBS block at byte $i") }
+        for j in 1..n {
+            out.push_byte(input[i + j])
+        }
+        i += n
+        if code < 0xff && i < input.len() && input[i] != 0 {
+            out.push_byte(0)
+        }
+    }
+    out.into_vec()
+}
+
+/// Snort/Suricata Hex Content (`|DE AD BE EF|`) encode/decode.
+pub fn run_hex_content(input: [u8], opts: HexContentOptions) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 3)
+        let in_hex = false
+        for i in 0..input.len() {
+            let b = input[i]
+            let printable = !opts.all && b >= 32 && b <= 126 && b != '|'
+            if printable {
+                if in_hex { out.push_byte('|'); in_hex = false }
+                out.push_byte(b)
+            } else {
+                if !in_hex { out.push_byte('|'); in_hex = true } else { out.push_byte(' ') }
+                out.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Upper))
+                out.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Upper))
+            }
+        }
+        if in_hex { out.push_byte('|') }
+        return out.into_vec()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        if input[i] == '|' {
+            let j = i + 1
+            while j < input.len() && input[j] != '|' { j += 1 }
+            if j >= input.len() { fail chef_err("unterminated '|' in hex content at byte $i") }
+            let raw = from_hex(input[(i + 1)..j], HexDecodeOptions { delimiter: .Auto })?
+            out.push_bytes(raw)
+            i = j + 1
+        } else {
+            out.push_byte(input[i])
+            i += 1
+        }
+    }
+    out.into_vec()
+}
+
+/// Decodes `cat -v` caret (`^M`, `^I`, `^?`) and meta (`M-x`, `M-^x`) notation.
+pub fn run_caret(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input[i]
+        if b == 'M' && i + 2 < input.len() && input[i + 1] == '-' {
+            if input[i + 2] == '^' && i + 3 < input.len() {
+                let c = input[i + 3]
+                let v: u8 = if c == '?' { 127 } else { c ^ 0x40 }
+                out.push_byte(v | 0x80)
+                i += 4
+                continue
+            }
+            out.push_byte(input[i + 2] | 0x80)
+            i += 3
+            continue
+        }
+        if b == '^' && i + 1 < input.len() {
+            let c = input[i + 1]
+            if c == '?' {
+                out.push_byte(127)
+                i += 2
+                continue
+            }
+            if c >= '@' && c <= '_' {
+                out.push_byte(c ^ 0x40)
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_vec()
+}
+
+/// IEEE 754 float32 / float64 bytes <-> decimal text.
+pub fn run_float(input: [u8], opts: FloatOptions) -> Vec<u8> fails { ChefError } {
+    if opts.decode {
+        let text = try { std.text.from_utf8_slice(input)?.trim() } catch { std.Malformed { .. } => fail chef_err("float expects UTF-8 numeric text") }
+        let out = std.bytes.Bytes.new()
+        let parts = text.split(",")
+        for part in parts {
+            for tok in part.split(" ") {
+                let t = tok.trim()
+                if t.is_empty() { continue }
+                let fv = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => fail chef_err("invalid float '$t'") }
+                if opts.f64_mode {
+                    let bits = fv.to_bits()
+                    if opts.little_endian { out.push_u64_le(bits) } else { out.push_u64_be(bits) }
+                } else {
+                    let bits = fv.to_f32().to_bits()
+                    if opts.little_endian { out.push_u32_le(bits) } else { out.push_u32_be(bits) }
+                }
+            }
+        }
+        return out.into_vec()
+    }
+    let width: u64 = if opts.f64_mode { 8 } else { 4 }
+    if input.len() % width != 0 {
+        fail chef_err("float input length must be a multiple of $width bytes")
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < input.len() {
+        if i > 0 { out.push_byte(' ') }
+        if opts.f64_mode {
+            let bits: u64 = 0
+            if opts.little_endian {
+                for j in 0..8u64 { bits |= input[i + j].to_u64() << (j * 8) }
+            } else {
+                for j in 0..8u64 { bits = (bits << 8) | input[i + j].to_u64() }
+            }
+            let fv = std.f64.from_bits(bits)
+            out.push_str(std.text.show(fv))
+        } else {
+            let bits: u32 = 0
+            if opts.little_endian {
+                for j in 0..4u64 { bits |= input[i + j].to_u32() << (j * 8).to_u32() }
+            } else {
+                for j in 0..4u64 { bits = (bits << 8) | input[i + j].to_u32() }
+            }
+            let fv = std.f32.from_bits(bits)
+            out.push_str(std.text.show(fv.to_f64()))
+        }
+        i += width
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+/// Shows all 3 Base64 bit-alignment shifts for misaligned/embedded Base64 payloads.
+pub fn run_b64_offsets(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let prefixes: [str; 3] = ["", "A", "AA"]
+    for i in 0..3u64 {
+        let b = std.bytes.Bytes.with_capacity(input.len() + 4)
+        b.push_str(prefixes[i])
+        b.push_bytes(input)
+        let enc = to_base64(b, Base64Options {})
+        let s = std.text.from_utf8_lossy(enc)
+        let trimmed = if i == 0 { s.clone() } else if s.len() > i { s[(i + 1)..s.len()].clone() } else { s }
+        out.push_str("offset $i: $trimmed\n")
+    }
+    out.into_vec()
+}
+
+priv fn decode_latin1(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len() * 2)
+    for i in 0..input.len() {
+        let _ok = push_utf8(mut out, input[i].to_u32())
+    }
+    out.into_vec()
+}
+
+priv fn decode_utf16(input: [u8], le: bool) -> Vec<u8> fails { ChefError } {
+    if input.len() % 2 != 0 { fail chef_err("UTF-16 input length must be even") }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let u: u32 = if le {
+            input[i].to_u32() | (input[i + 1].to_u32() << 8)
+        } else {
+            (input[i].to_u32() << 8) | input[i + 1].to_u32()
+        }
+        i += 2
+        if u >= 0xd800 && u <= 0xdbff && i + 2 <= input.len() {
+            let lo: u32 = if le {
+                input[i].to_u32() | (input[i + 1].to_u32() << 8)
+            } else {
+                (input[i].to_u32() << 8) | input[i + 1].to_u32()
+            }
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                let _ok = push_utf8(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        let _ok = push_utf8(mut out, u)
+    }
+    out.into_vec()
+}
+
+priv fn encode_utf16(text: str, le: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    for cp in text.chars() {
+        if cp <= 0xffff {
+            if le { out.push_u16_le(cp.to_u16()) } else { out.push_u16_be(cp.to_u16()) }
+        } else {
+            let v = cp - 0x10000
+            let hi = (0xd800 + (v >> 10)).to_u16()
+            let lo = (0xdc00 + (v & 0x3ff)).to_u16()
+            if le { out.push_u16_le(hi); out.push_u16_le(lo) } else { out.push_u16_be(hi); out.push_u16_be(lo) }
+        }
+    }
+    out.into_vec()
+}
+
+/// Text encoding/decoding (utf8, utf16le, utf16be, latin1) plus brute-force preview.
+pub fn run_textenc(input: [u8], opts: TextEncOptions) -> Vec<u8> fails { ChefError } {
+    if opts.brute {
+        let out = std.bytes.Bytes.new()
+        let utf8_s = std.text.from_utf8_lossy(input)
+        out.push_str("[utf8]    $utf8_s\n")
+        let lat = std.text.from_utf8_lossy(decode_latin1(input))
+        out.push_str("[latin1]  $lat\n")
+        if input.len() % 2 == 0 {
+            let u16l = std.text.from_utf8_lossy(decode_utf16(input, true)?)
+            let u16b = std.text.from_utf8_lossy(decode_utf16(input, false)?)
+            out.push_str("[utf16le] $u16l\n[utf16be] $u16b\n")
+        }
+        return out.into_vec()
+    }
+    let enc = to_lower_ascii(opts.encoding)
+    if opts.decode {
+        return match enc {
+            "utf8" | "utf-8" => std.bytes.of_str(std.text.from_utf8_lossy(input)),
+            "latin1" | "iso-8859-1" | "win1252" => decode_latin1(input),
+            "utf16le" | "utf-16le" => decode_utf16(input, true)?,
+            "utf16be" | "utf-16be" => decode_utf16(input, false)?,
+            _ => fail usage_err("unsupported encoding '$enc' (utf8, utf16le, utf16be, latin1)"),
+        }
+    }
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("encode expects valid UTF-8 input") }
+    match enc {
+        "utf8" | "utf-8" => std.bytes.of_str(text),
+        "latin1" | "iso-8859-1" => {
+            let out = std.bytes.Bytes.with_capacity(text.len())
+            for cp in text.chars() {
+                out.push_byte(if cp <= 255 { cp.to_u8() } else { '?' })
+            }
+            out.into_vec()
+        }
+        "utf16le" | "utf-16le" => encode_utf16(text, true),
+        "utf16be" | "utf-16be" => encode_utf16(text, false),
+        _ => fail usage_err("unsupported encoding '$enc' (utf8, utf16le, utf16be, latin1)"),
+    }
+}
+
+/// Normalises Unicode fullwidth forms, smart quotes/dashes, NBSP, and zero-width chars to clean ASCII/UTF-8.
+pub fn run_normuni(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("normuni expects valid UTF-8 input") }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for cp in text.chars() {
+        if cp == 0x200b || cp == 0x200c || cp == 0x200d || cp == 0xfeff {
+            continue
+        } else if cp == 0x00a0 || cp == 0x2002 || cp == 0x2003 || cp == 0x2009 || cp == 0x3000 {
+            out.push_byte(' ')
+        } else if cp >= 0xff01 && cp <= 0xff5e {
+            out.push_byte((cp - 0xfee0).to_u8())
+        } else if cp == 0x2018 || cp == 0x2019 {
+            out.push_byte('\'')
+        } else if cp == 0x201c || cp == 0x201d {
+            out.push_byte('"')
+        } else if cp == 0x2013 || cp == 0x2014 || cp == 0x2212 {
+            out.push_byte('-')
+        } else if cp == 0x2026 {
+            out.push_str("...")
+        } else {
+            let _ok = push_utf8(mut out, cp)
+        }
+    }
+    out.into_vec()
+}

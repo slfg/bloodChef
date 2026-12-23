@@ -1,7 +1,7 @@
 Package {
     name: "bloodchef"
-    version: "0.5.0"
+    version: "0.7.0"
     entry: "bloodchef.main"
-    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "binfmt", source: .Blood }, Dep { name: "trie", source: .Blood }]
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "binfmt", source: .Blood }, Dep { name: "trie", source: .Blood }, Dep { name: "tar", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "lz4", source: .Blood }, Dep { name: "xz", source: .Blood }, Dep { name: "proto", source: .Blood }, Dep { name: "cbor", source: .Blood }, Dep { name: "csv", source: .Blood }, Dep { name: "msgpack", source: .Blood }, Dep { name: "yaml", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "md", source: .Blood }, Dep { name: "ansi", source: .Blood }]
     toolchain: "0.0.20"
 }

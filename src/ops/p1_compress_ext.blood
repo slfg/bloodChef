@@ -1,0 +1,278 @@
+namespace bloodchef
+
+const P1_COMP_MAX: u64 = 67_108_864
+
+/// Windows LZNT1 decompressor (hiberfil, NTFS, malware droppers).
+pub fn run_lznt1_decompress(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos + 2 <= input.len() {
+        let hdr = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+        pos += 2
+        if hdr == 0 { break }
+        let chunk_len = (hdr & 0x0fff) + 1
+        let is_compressed = (hdr & 0x8000) != 0
+        if pos + chunk_len > input.len() {
+            fail chef_err("truncated LZNT1 chunk at byte ${pos - 2}")
+        }
+        let chunk_end = pos + chunk_len
+        if !is_compressed {
+            out.push_bytes(input[pos..chunk_end])
+            pos = chunk_end
+            continue
+        }
+        let chunk_start = out.len()
+        while pos < chunk_end {
+            let flags = input[pos].to_u64()
+            pos += 1
+            for bit in 0..8u64 {
+                if pos >= chunk_end { break }
+                if (flags & (1u64 << bit)) == 0 {
+                    out.push_byte(input[pos])
+                    pos += 1
+                } else {
+                    if pos + 2 > chunk_end { fail chef_err("truncated LZNT1 token") }
+                    let tok = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+                    pos += 2
+                    let rel = out.len() - chunk_start
+                    let displacement_bits: u64 = 4
+                    let v = rel
+                    if v > 0 { v -= 1 }
+                    while v >= 0x10 {
+                        v >>= 1
+                        displacement_bits += 1
+                    }
+                    if displacement_bits > 12 { displacement_bits = 12 }
+                    let len_bits = 16 - displacement_bits
+                    let len_mask = (1u64 << len_bits) - 1
+                    let length = (tok & len_mask) + 3
+                    let offset = (tok >> len_bits) + 1
+                    if offset > out.len() - chunk_start { fail chef_err("invalid LZNT1 back-reference offset $offset") }
+                    if out.len() + length > P1_COMP_MAX { fail chef_err("LZNT1 output exceeds 64 MiB cap") }
+                    let view_len = out.len()
+                    for _ in 0..length {
+                        let idx = out.len() - offset
+                        let b = out.view_of()[idx]
+                        out.push_byte(b)
+                    }
+                    let _ = view_len
+                }
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// Windows plain XPRESS (LZ77) decompressor.
+pub fn run_xpress_decompress(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let nib_idx: Option<u64> = .None
+    let flags: u32 = 0
+    let flag_bits: u64 = 0
+    while pos < input.len() {
+        if flag_bits == 0 {
+            if pos + 4 > input.len() { break }
+            flags = input[pos].to_u32() | (input[pos + 1].to_u32() << 8) | (input[pos + 2].to_u32() << 16) | (input[pos + 3].to_u32() << 24)
+            pos += 4
+            flag_bits = 32
+        }
+        flag_bits -= 1
+        let is_match = (flags & 0x80000000) != 0
+        flags <<= 1
+        if !is_match {
+            if pos >= input.len() { break }
+            out.push_byte(input[pos])
+            pos += 1
+        } else {
+            if pos + 2 > input.len() { break }
+            let tok = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+            pos += 2
+            let offset = (tok >> 3) + 1
+            let length = tok & 7
+            if length == 7 {
+                let nib: u64 = match nib_idx {
+                    .None => {
+                        if pos >= input.len() { fail chef_err("truncated XPRESS nibble") }
+                        nib_idx = .Some(pos)
+                        let v = input[pos].to_u64() & 0x0f
+                        pos += 1
+                        v
+                    }
+                    .Some(np) => {
+                        nib_idx = .None
+                        input[np].to_u64() >> 4
+                    }
+                }
+                length = nib + 7
+                if length == 22 {
+                    if pos >= input.len() { fail chef_err("truncated XPRESS length") }
+                    length = input[pos].to_u64() + 22
+                    pos += 1
+                    if length == 277 {
+                        if pos + 2 > input.len() { fail chef_err("truncated XPRESS ext length") }
+                        length = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+                        pos += 2
+                    }
+                }
+            }
+            length += 3
+            if offset > out.len() { fail chef_err("invalid XPRESS offset $offset") }
+            if out.len() + length > P1_COMP_MAX { fail chef_err("XPRESS output exceeds 64 MiB cap") }
+            for _ in 0..length {
+                let b = out.view_of()[out.len() - offset]
+                out.push_byte(b)
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// LZString decompressor (supports default Base64 mode via --b64, or raw 16-bit code units).
+pub fn run_lzstring_decompress(input: [u8], b64_mode: bool) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)?.trim() } catch { std.Malformed { .. } => fail chef_err("lzstring expects UTF-8") }
+    let key_str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+    let code_units: Vec<u32> = []
+    if b64_mode {
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            let found: u32 = 0
+            for j in 0..key_str.len() {
+                if key_str.byte(j) == b { found = j.to_u32(); break }
+            }
+            code_units.push(found)
+        }
+    } else {
+        let cpos: u64 = 0
+        while cpos < text.len() {
+            let dec = std.text.decode_char(text, cpos)
+            code_units.push(dec.c.to_u64().to_u32())
+            cpos += dec.len
+        }
+    }
+    if code_units.len() == 0 { return [] }
+    let reset_val: u32 = if b64_mode { 32 } else { 32768 }
+    let data_val = code_units[0]
+    let data_pos = reset_val
+    let data_idx: u64 = 1
+
+    let dict: Vec<str> = ["\u{0}", "\u{1}", "\u{2}"]
+    let dict_size: u64 = 4
+    let num_bits: u64 = 3
+    let enlarge_in: u64 = 4
+
+    // Inline bit-reader closure helper via manual state
+    let bits: u64 = 0
+    let maxpower: u64 = 4
+    let power: u64 = 1
+    while power != maxpower {
+        let resb = data_val & data_pos
+        data_pos >>= 1
+        if data_pos == 0 {
+            data_pos = reset_val
+            if data_idx < code_units.len() { data_val = code_units[data_idx]; data_idx += 1 } else { data_val = 0 }
+        }
+        bits |= (if resb > 0 { 1u64 } else { 0u64 }) * power
+        power <<= 1
+    }
+    let first_c: u32 = match bits {
+        0 => {
+            bits = 0; maxpower = 256; power = 1
+            while power != maxpower {
+                let resb = data_val & data_pos; data_pos >>= 1
+                if data_pos == 0 { data_pos = reset_val; data_val = if data_idx < code_units.len() { code_units[data_idx] } else { 0 }; data_idx += 1 }
+                bits |= (if resb > 0 { 1u64 } else { 0u64 }) * power; power <<= 1
+            }
+            bits.to_u32()
+        }
+        1 => {
+            bits = 0; maxpower = 65536; power = 1
+            while power != maxpower {
+                let resb = data_val & data_pos; data_pos >>= 1
+                if data_pos == 0 { data_pos = reset_val; data_val = if data_idx < code_units.len() { code_units[data_idx] } else { 0 }; data_idx += 1 }
+                bits |= (if resb > 0 { 1u64 } else { 0u64 }) * power; power <<= 1
+            }
+            bits.to_u32()
+        }
+        _ => return [],
+    }
+    let fb = std.bytes.Bytes.new()
+    let _ok = push_utf8(mut fb, first_c)
+    let w = fb.into_str_lossy()
+    dict.push(w.clone())
+    let result = std.bytes.Bytes.new()
+    result.push_str(w)
+
+    while true {
+        if data_idx > code_units.len() + 1 { return [] }
+        bits = 0; maxpower = 1u64 << num_bits; power = 1
+        while power != maxpower {
+            let resb = data_val & data_pos; data_pos >>= 1
+            if data_pos == 0 { data_pos = reset_val; data_val = if data_idx < code_units.len() { code_units[data_idx] } else { 0 }; data_idx += 1 }
+            bits |= (if resb > 0 { 1u64 } else { 0u64 }) * power; power <<= 1
+        }
+        let cc = bits
+        if cc == 0 {
+            bits = 0; maxpower = 256; power = 1
+            while power != maxpower {
+                let resb = data_val & data_pos; data_pos >>= 1
+                if data_pos == 0 { data_pos = reset_val; data_val = if data_idx < code_units.len() { code_units[data_idx] } else { 0 }; data_idx += 1 }
+                bits |= (if resb > 0 { 1u64 } else { 0u64 }) * power; power <<= 1
+            }
+            let cb = std.bytes.Bytes.new(); let _ok2 = push_utf8(mut cb, bits.to_u32())
+            dict.push(cb.into_str_lossy())
+            cc = dict_size
+            dict_size += 1
+            enlarge_in -= 1
+        } else if cc == 1 {
+            bits = 0; maxpower = 65536; power = 1
+            while power != maxpower {
+                let resb = data_val & data_pos; data_pos >>= 1
+                if data_pos == 0 { data_pos = reset_val; data_val = if data_idx < code_units.len() { code_units[data_idx] } else { 0 }; data_idx += 1 }
+                bits |= (if resb > 0 { 1u64 } else { 0u64 }) * power; power <<= 1
+            }
+            let cb = std.bytes.Bytes.new(); let _ok3 = push_utf8(mut cb, bits.to_u32())
+            dict.push(cb.into_str_lossy())
+            cc = dict_size
+            dict_size += 1
+            enlarge_in -= 1
+        } else if cc == 2 {
+            return result.into_vec()
+        }
+        if enlarge_in == 0 {
+            enlarge_in = 1u64 << num_bits
+            num_bits += 1
+        }
+        let entry = if cc < dict.len() {
+            dict[cc].clone()
+        } else if cc == dict_size {
+            let first_ch = w[0..w.floor_char_boundary(1)]
+            let tmp = if w.len() > 0 {
+                let d = std.text.decode_char(w, 0)
+                let b = std.bytes.Bytes.new()
+                b.push_str(w)
+                b.push_str(w[0..d.len])
+                b.into_str_lossy()
+            } else { w.clone() }
+            let _ = first_ch
+            tmp
+        } else {
+            return result.into_vec()
+        }
+        if result.len() + entry.len() > P1_COMP_MAX { fail chef_err("lzstring output exceeds 64 MiB cap") }
+        result.push_str(entry)
+        let d0 = std.text.decode_char(entry, 0)
+        let nb = std.bytes.Bytes.new()
+        nb.push_str(w)
+        nb.push_str(entry[0..d0.len])
+        dict.push(nb.into_str_lossy())
+        dict_size += 1
+        enlarge_in -= 1
+        w = entry
+        if enlarge_in == 0 {
+            enlarge_in = 1u64 << num_bits
+            num_bits += 1
+        }
+    }
+    result.into_vec()
+}

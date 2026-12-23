@@ -1,0 +1,132 @@
+namespace bloodchef
+
+test "base85 ascii85, z85, and rfc1924 roundtrips" {
+    let enc = run_base85(b"Man ", Base85Options {})?
+    assert std.text.from_utf8_slice(enc)? == "9jqo^"
+    let dec = run_base85(enc, Base85Options { decode: true })?
+    assert std.text.from_utf8(dec)? == "Man "
+
+    let zenc = run_base85([0, 0, 0, 0], Base85Options { wrap_markers: true })?
+    assert std.text.from_utf8_slice(zenc)? == "<~z~>"
+    let zdec = run_base85(zenc, Base85Options { decode: true })?
+    assert zdec.view_of().eq([0, 0, 0, 0])
+
+    let z85e = run_base85(b"HelloWorld!!", Base85Options { alphabet: .Z85 })?
+    let z85d = run_base85(z85e, Base85Options { decode: true, alphabet: .Z85 })?
+    assert std.text.from_utf8(z85d)? == "HelloWorld!!"
+
+    let r1924e = run_base85(b"BloodChef!", Base85Options { alphabet: .Rfc1924 })?
+    let r1924d = run_base85(r1924e, Base85Options { decode: true, alphabet: .Rfc1924 })?
+    assert std.text.from_utf8(r1924d)? == "BloodChef!"
+}
+
+test "base arbitrary radix conversion and bytes mode" {
+    let h = run_base(b"255", BaseOptions { from_radix: 10, to_radix: 16, upper: true })?
+    assert std.text.from_utf8(h)? == "FF"
+
+    let b36 = run_base(b"0xdeadbeef", BaseOptions { from_radix: 16, to_radix: 36 })?
+    let back = run_base(b36, BaseOptions { from_radix: 36, to_radix: 16 })?
+    assert std.text.from_utf8(back)? == "deadbeef"
+
+    let raw_enc = run_base([0, 1, 2], BaseOptions { to_radix: 16, bytes_mode: true })?
+    assert std.text.from_utf8_slice(raw_enc)? == "0102"
+    let raw_dec = run_base(raw_enc, BaseOptions { from_radix: 16, bytes_mode: true, decode: true })?
+    assert raw_dec.view_of().eq([0, 1, 2])
+}
+
+test "quoted printable, endian swap, tlv, and json ops" {
+    let qp = run_qp(b"caf\xc3\xa9 = ok", QpOptions {})
+    assert std.text.from_utf8_slice(qp)? == "caf=C3=A9 =3D ok"
+    let qpd = run_qp(qp, QpOptions { decode: true })
+    assert qpd.view_of().eq(b"caf\xc3\xa9 = ok")
+    let qph = run_qp(b"hello_world=21", QpOptions { decode: true, header: true })
+    assert std.text.from_utf8(qph)? == "hello world!"
+
+    let sw = run_endian([1, 2, 3, 4, 5, 6], EndianOptions { word_size: 4 })?
+    assert sw.view_of().eq([4, 3, 2, 1, 5, 6])
+
+    let tlv = run_tlv([0x01, 0x02, 'h', 'i', 0x02, 0x01, 0xff], TlvOptions {})?
+    let tlv_s = std.text.from_utf8(tlv)?
+    assert tlv_s.contains("tag=0x01 (1)  len=2  val=6869  \"hi\"")
+    assert tlv_s.contains("tag=0x02 (2)  len=1  val=ff")
+
+    let pretty = run_json(b"{\"a\":1,\"b\":[2,3]}", JsonOpOptions { indent: 2 })?
+    assert std.text.from_utf8_slice(pretty)?.contains("\n  \"a\": 1")
+    let mini = run_json(pretty, JsonOpOptions { minify: true })?
+    assert std.text.from_utf8(mini)? == "{\"a\":1,\"b\":[2,3]}\n"
+}
+
+test "chacha20, salsa20, pbkdf2, hkdf, and evp vectors" {
+    let k_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let ct = run_stream_crypto(b"BloodChef ChaCha20 test!", StreamCryptoOptions {
+        cipher: .ChaCha20,
+        key: k_hex.clone(),
+        nonce_hex: "000000000000004a00000000",
+        counter: 1,
+    })?
+    let pt = run_stream_crypto(ct, StreamCryptoOptions {
+        cipher: .ChaCha20,
+        key: k_hex.clone(),
+        nonce_hex: "000000000000004a00000000",
+        counter: 1,
+    })?
+    assert std.text.from_utf8(pt)? == "BloodChef ChaCha20 test!"
+
+    let sct = run_stream_crypto(b"Salsa20 test payload!", StreamCryptoOptions {
+        cipher: .Salsa20,
+        key: k_hex.clone(),
+        nonce_hex: "0001020304050607",
+    })?
+    let spt = run_stream_crypto(sct, StreamCryptoOptions {
+        cipher: .Salsa20,
+        key: k_hex,
+        nonce_hex: "0001020304050607",
+    })?
+    assert std.text.from_utf8(spt)? == "Salsa20 test payload!"
+
+    // RFC 6070 PBKDF2-HMAC-SHA1 Test Case 1
+    let pbk = run_kdf(b"password", KdfOptions {
+        mode: .Pbkdf2,
+        algo: .Sha1,
+        salt: "salt",
+        iterations: 1,
+        out_len: 20,
+    })?
+    assert std.text.from_utf8(pbk)? == "0c60c80f961f0e71f3a9b524af6012062fe037a6\n"
+
+    // RFC 5869 HKDF-SHA256 Test Case 1
+    let hk = run_kdf(
+        from_hex(b"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", HexDecodeOptions {})?,
+        KdfOptions {
+            mode: .Hkdf,
+            algo: .Sha256,
+            salt: "000102030405060708090a0b0c",
+            salt_format: .Hex,
+            info: "f0f1f2f3f4f5f6f7f8f9",
+            info_format: .Hex,
+            out_len: 42,
+        },
+    )?
+    assert std.text.from_utf8(hk)? == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865\n"
+
+    let evp = run_kdf(b"secret", KdfOptions { mode: .Evp, algo: .Md5, salt: "12345678", iterations: 1, out_len: 32, iv_len: 16, json: true })?
+    let evp_s = std.text.from_utf8(evp)?
+    assert evp_s.contains("\"key\":")
+    assert evp_s.contains("\"iv\":")
+}
+
+test "vigenere and cryptanalysis stats" {
+    let pt_msg = b"Attack at dawn! When the sun rises over the quiet harbor, the sailors will inspect the wooden ship and prepare the supplies for the long voyage across the ocean."
+    let enc = run_vigenere(pt_msg, VigenereOptions { key: "LEMON" })?
+    let dec = run_vigenere(enc, VigenereOptions { key: "LEMON", decode: true })?
+    assert std.text.from_utf8(dec)?.starts_with("Attack at dawn!")
+
+    let brute = run_vigenere(enc, VigenereOptions { brute: true, max_key_len: 8 })?
+    assert std.text.from_utf8(brute)?.contains("Attack at dawn!")
+
+    let st = run_stats(b"The quick brown fox jumps over the lazy dog and the rain stays mainly in the plain.", StatsOptions { mode: .All, top: 5 })
+    let st_s = std.text.from_utf8(st)?
+    assert st_s.contains("letter_ioc:")
+    assert st_s.contains("chi_square:")
+    assert st_s.contains("Top bigrams:")
+}

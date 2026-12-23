@@ -1,0 +1,52 @@
+namespace bloodchef
+
+const EXTRA_COMP_MAX_OUT: u64 = 67_108_864
+
+@derive(Copy)
+pub struct Lz4Options {
+    pub compress: bool = false
+    pub block: bool = false
+}
+
+@derive(Copy)
+pub struct XzOptions {
+    pub compress: bool = false
+}
+
+/// LZ4 frame and block decompression (and compression) backed by pkg/lz4.
+pub fn run_lz4(input: [u8], opts: Lz4Options) -> Vec<u8> fails { ChefError } {
+    if opts.compress {
+        if opts.block {
+            return try {
+                lz4.compress_block(input)?
+            } catch {
+                _ => fail chef_err("lz4 block compression failed"),
+            }
+        }
+        return lz4.compress_frame(input)
+    }
+    if opts.block {
+        return try {
+            lz4.decompress_block(input, EXTRA_COMP_MAX_OUT)?
+        } catch {
+            _ => fail chef_err("lz4 block decompression failed (corrupt or exceeds 64 MiB cap)"),
+        }
+    }
+    try {
+        lz4.decompress_frame(input, EXTRA_COMP_MAX_OUT)?
+    } catch {
+        _ => fail chef_err("lz4 frame decompression failed (corrupt, bad magic, or exceeds 64 MiB cap)"),
+    }
+}
+
+/// XZ / LZMA2 decompression (and compression) backed by pkg/xz.
+pub fn run_xz(input: [u8], opts: XzOptions) -> Vec<u8> fails { ChefError } {
+    if opts.compress {
+        return xz.compress(input)
+    }
+    try {
+        xz.decompress(input, EXTRA_COMP_MAX_OUT)?
+    } catch {
+        _ => fail chef_err("xz/lzma2 decompression failed (corrupt, bad magic, or exceeds 64 MiB cap)"),
+    }
+}

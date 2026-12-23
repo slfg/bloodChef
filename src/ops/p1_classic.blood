@@ -1,0 +1,261 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct MorseOptions { pub decode: bool = false }
+@derive(Copy)
+pub struct Rot47Options { pub brute: bool = false, pub top: u64 = 5 }
+@derive(Copy)
+pub struct A1z26Options { pub decode: bool = false }
+@derive(Copy)
+pub struct RailFenceOptions { pub decode: bool = false, pub rails: u64 = 3 }
+@derive(Copy)
+pub struct Ctx1Options { pub decode: bool = false }
+
+priv fn morse_encode_ch(b: u8) -> str {
+    let c = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+    match c {
+        'A' => ".-", 'B' => "-...", 'C' => "-.-.", 'D' => "-..", 'E' => ".",
+        'F' => "..-.", 'G' => "--.", 'H' => "....", 'I' => "..", 'J' => ".---",
+        'K' => "-.-", 'L' => ".-..", 'M' => "--", 'N' => "-.", 'O' => "---",
+        'P' => ".--.", 'Q' => "--.-", 'R' => ".-.", 'S' => "...", 'T' => "-",
+        'U' => "..-", 'V' => "...-", 'W' => ".--", 'X' => "-..-", 'Y' => "-.--",
+        'Z' => "--..",
+        '0' => "-----", '1' => ".----", '2' => "..---", '3' => "...--", '4' => "....-",
+        '5' => ".....", '6' => "-....", '7' => "--...", '8' => "---..", '9' => "----.",
+        '.' => ".-.-.-", ',' => "--..--", '?' => "..--..", '\'' => ".----.",
+        '!' => "-.-.--", '/' => "-..-.", '(' => "-.--.", ')' => "-.--.-",
+        '&' => ".-...", ':' => "---...", ';' => "-.-.-.", '=' => "-...-",
+        '+' => ".-.-.", '-' => "-....-", '_' => "..--.-", '"' => ".-..-.",
+        '$' => "...-..-", '@' => ".--.-.", ' ' => "/",
+        _ => "",
+    }
+}
+
+priv fn morse_decode_sym(sym: str) -> str {
+    match sym {
+        ".-" => "A", "-..." => "B", "-.-." => "C", "-.." => "D", "." => "E",
+        "..-." => "F", "--." => "G", "...." => "H", ".." => "I", ".---" => "J",
+        "-.-" => "K", ".-.." => "L", "--" => "M", "-." => "N", "---" => "O",
+        ".--." => "P", "--.-" => "Q", ".-." => "R", "..." => "S", "-" => "T",
+        "..-" => "U", "...-" => "V", ".--" => "W", "-..-" => "X", "-.--" => "Y",
+        "--.." => "Z",
+        "-----" => "0", ".----" => "1", "..---" => "2", "...--" => "3", "....-" => "4",
+        "....." => "5", "-...." => "6", "--..." => "7", "---.." => "8", "----." => "9",
+        ".-.-.-" => ".", "--..--" => ",", "..--.." => "?", ".----." => "'",
+        "-.-.--" => "!", "-..-." => "/", "-.--." => "(", "-.--.-" => ")",
+        ".-..." => "&", "---..." => ":", "-.-.-." => ";", "-...-" => "=",
+        ".-.-." => "+", "-....-" => "-", "..--.-" => "_", ".-..-." => "\"",
+        "...-..-" => "$", ".--.-." => "@", "/" => " ",
+        _ => "?",
+    }
+}
+
+/// International Morse Code encode/decode.
+pub fn run_morse(input: [u8], opts: MorseOptions) -> Vec<u8> {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 4)
+        for i in 0..input.len() {
+            let code = morse_encode_ch(input[i])
+            if !code.is_empty() {
+                if out.len() > 0 { out.push_byte(' ') }
+                out.push_str(code)
+            }
+        }
+        return out.into_vec()
+    }
+    let text = std.text.from_utf8_lossy(input)
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        for tok in line.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() { out.push_str(morse_decode_sym(t)) }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn rot47_apply(input: [u8], shift: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if b >= 33 && b <= 126 {
+            out.push_byte((33 + ((b.to_u64() - 33 + shift) % 94)).to_u8())
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_vec()
+}
+
+struct Rot47Cand { shift: u64, score: f64, text: str }
+
+/// ROT47 (printable ASCII 33..=126) and English-scored brute force.
+pub fn run_rot47(input: [u8], opts: Rot47Options) -> Vec<u8> {
+    if !opts.brute {
+        return rot47_apply(input, 47)
+    }
+    let cands: Vec<Rot47Cand> = []
+    for s in 0..94u64 {
+        let dec = rot47_apply(input, s)
+        let sc = score_english(dec)
+        cands.push(Rot47Cand { shift: s, score: sc, text: std.text.from_utf8_lossy(dec) })
+    }
+    cands.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.shift.cmp(b.shift) }
+    }
+    let shown = if opts.top == 0 || opts.top > cands.len() { cands.len() } else { opts.top }
+    let out = std.bytes.Bytes.new()
+    for i in 0..shown {
+        out.push_str("shift=${cands[i].shift}\tscore=${format_fixed(cands[i].score, 1)}\t${cands[i].text}\n")
+    }
+    out.into_vec()
+}
+
+/// Atbash monoalphabetic mirror cipher (A<->Z, a<->z).
+pub fn run_atbash(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte('Z' - (b - 'A'))
+        } else if b >= 'a' && b <= 'z' {
+            out.push_byte('z' - (b - 'a'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_vec()
+}
+
+/// A1Z26 cipher encode/decode (A=1..Z=26).
+pub fn run_a1z26(input: [u8], opts: A1z26Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let out = std.bytes.Bytes.new()
+        let first = true
+        for i in 0..input.len() {
+            let b = input[i]
+            if b >= 'A' && b <= 'Z' {
+                if !first { out.push_byte('-') }
+                out.push_u64((b - 'A').to_u64() + 1)
+                first = false
+            } else if b >= 'a' && b <= 'z' {
+                if !first { out.push_byte('-') }
+                out.push_u64((b - 'a').to_u64() + 1)
+                first = false
+            } else if b == ' ' || b == '\n' {
+                out.push_byte(b)
+                first = true
+            }
+        }
+        return out.into_vec()
+    }
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("a1z26 expects UTF-8") }
+    let out = std.bytes.Bytes.new()
+    let num: u64 = 0
+    let in_num = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            num = num * 10 + (b - '0').to_u64()
+            in_num = true
+        } else {
+            if in_num {
+                if num >= 1 && num <= 26 { out.push_byte(('A' + (num - 1).to_u8())) } else { fail chef_err("a1z26 value $num out of 1..=26") }
+                num = 0
+                in_num = false
+            }
+            if b == ' ' || b == '\n' { out.push_byte(b) }
+        }
+    }
+    if in_num {
+        if num >= 1 && num <= 26 { out.push_byte('A' + (num - 1).to_u8()) } else { fail chef_err("a1z26 value $num out of 1..=26") }
+    }
+    out.into_vec()
+}
+
+/// Rail Fence transposition cipher encode/decode.
+pub fn run_railfence(input: [u8], opts: RailFenceOptions) -> Vec<u8> fails { ChefError } {
+    if opts.rails < 2 { fail usage_err("railfence requires --rails >= 2") }
+    let n = input.len()
+    if n == 0 { return [] }
+    let cycle = (opts.rails - 1) * 2
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(n)
+        for r in 0..opts.rails {
+            let i = r
+            while i < n {
+                out.push_byte(input[i])
+                let step = if r == 0 || r == opts.rails - 1 {
+                    cycle
+                } else {
+                    let mid = (opts.rails - 1 - r) * 2
+                    let next = i + mid
+                    if next < n { out.push_byte(input[next]) }
+                    cycle
+                }
+                i += step
+            }
+        }
+        return out.into_vec()
+    }
+    let counts: Vec<u64> = Vec.with_capacity(opts.rails)
+    for _ in 0..opts.rails { counts.push(0) }
+    for i in 0..n {
+        let pos = i % cycle
+        let r = if pos < opts.rails { pos } else { cycle - pos }
+        counts[r] += 1
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(opts.rails)
+    let acc: u64 = 0
+    for r in 0..opts.rails { offsets.push(acc); acc += counts[r] }
+    let curs: Vec<u64> = Vec.with_capacity(opts.rails)
+    for r in 0..opts.rails { curs.push(0) }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let pos = i % cycle
+        let r = if pos < opts.rails { pos } else { cycle - pos }
+        out.push_byte(input[offsets[r] + curs[r]])
+        curs[r] += 1
+    }
+    out.into_vec()
+}
+
+/// Citrix CTX1 password encoding/decoding (legacy pentest/DFIR analysis only).
+pub fn run_ctx1(input: [u8], opts: Ctx1Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 4)
+        let last: u8 = 0
+        for i in 0..input.len() {
+            let b = input[i]
+            let prev = last
+            let v1 = b ^ 0xa5 ^ prev
+            let hi = (v1 >> 4) + 'A'
+            let lo = (v1 & 0x0f) + 'A'
+            out.push_byte(hi)
+            out.push_byte(lo)
+            last = v1
+        }
+        return out.into_vec()
+    }
+    let clean = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        if !is_ascii_ws(input[i]) { clean.push_byte(input[i]) }
+    }
+    let view = clean.view_of()
+    if view.len() % 2 != 0 { fail chef_err("CTX1 input length must be even") }
+    let out = std.bytes.Bytes.with_capacity(view.len() / 2)
+    let prev: u8 = 0
+    let i: u64 = 0
+    while i < view.len() {
+        let a = view[i]
+        let b = view[i + 1]
+        if a < 'A' || a > 'P' || b < 'A' || b > 'P' {
+            fail chef_err("invalid CTX1 character at byte $i")
+        }
+        let v = ((a - 'A') << 4) | (b - 'A')
+        out.push_byte(v ^ 0xa5 ^ prev)
+        prev = v
+        i += 2
+    }
+    out.into_vec()
+}

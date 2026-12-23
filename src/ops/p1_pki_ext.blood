@@ -1,0 +1,161 @@
+namespace bloodchef
+
+/// Encodes dotted OID (e.g. "1.2.840.113549.1.1.11") to DER content hex, or decodes hex to dotted OID.
+pub fn run_oid(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    if decode {
+        let raw = from_hex(input, HexDecodeOptions { delimiter: .Auto })?
+        let oid = asn1_decode_oid(raw)
+        let name = oid_friendly_name(oid)
+        if !name.is_empty() {
+            return std.bytes.of_str("$oid ($name)\n")
+        }
+        return std.bytes.of_str("$oid\n")
+    }
+    let text = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("oid expects UTF-8 dotted notation") }).trim()
+    let parts = text.split(".")
+    if parts.len() < 2 { fail chef_err("OID must have at least 2 arcs (e.g. 1.2.840...)") }
+    let a0 = parse_u64_arg(parts[0], "OID arc")?
+    let a1 = parse_u64_arg(parts[1], "OID arc")?
+    if a0 > 2 || (a0 < 2 && a1 >= 40) { fail chef_err("invalid leading OID arcs $a0.$a1") }
+    let out = std.bytes.Bytes.new()
+    push_oid_arc(mut out, a0 * 40 + a1)
+    for i in 2..parts.len() {
+        let v = parse_u64_arg(parts[i], "OID arc")?
+        push_oid_arc(mut out, v)
+    }
+    std.bytes.of_str("${std.enc.hex_str_in(out, .Lower)}\n")
+}
+
+priv fn push_oid_arc(mut out: std.bytes.Bytes, v: u64) {
+    let val = v
+    let tmp: [u8; 10] = [0; 10]
+    let n: u64 = 1
+    tmp[0] = (val & 0x7f).to_u8()
+    val >>= 7
+    while val > 0 {
+        tmp[n] = ((val & 0x7f) | 0x80).to_u8()
+        n += 1
+        val >>= 7
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push_byte(tmp[i])
+    }
+}
+
+/// Parses every PEM block in a certificate bundle (`Parse X.509 certificate bundles`).
+pub fn run_x509_bundle(input: [u8], json: bool) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("x509 bundle expects UTF-8 PEM") }
+    let blocks: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_b = false
+    for line in text.lines() {
+        let t = line.trim()
+        if !in_b && t.starts_with("-----BEGIN ") {
+            cur.clear()
+            cur.push_str("$t\n")
+            in_b = true
+        } else if in_b {
+            cur.push_str("$t\n")
+            if t.starts_with("-----END ") {
+                blocks.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+                in_b = false
+            }
+        }
+    }
+    if blocks.len() == 0 {
+        return run_x509(input, X509Options { json })?
+    }
+    let out = std.bytes.Bytes.new()
+    if json { out.push_byte('[') }
+    for i in 0..blocks.len() {
+        let res = run_x509(blocks[i], X509Options { json })?
+        if json {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(std.text.from_utf8_lossy(res).trim())
+        } else {
+            out.push_str("=== Certificate ${i + 1} / ${blocks.len()} ===\n")
+            out.push_bytes(res)
+            if i + 1 < blocks.len() { out.push_byte('\n') }
+        }
+    }
+    if json { out.push_str("]\n") }
+    out.into_vec()
+}
+
+/// Extracts the SubjectPublicKeyInfo (SPKI) PEM from an X.509 certificate.
+pub fn run_pubkey_from_cert(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let der = load_der_auto(input, false)?
+    let cert = asn1_read_elem(der, 0)?
+    let tbs = asn1_read_elem(der, cert.content_start)?
+    let pos = tbs.content_start
+    let first = asn1_read_elem(der, pos)?
+    if first.tag_class == 2 && first.tag_num == 0 { pos = first.end }
+    let serial = asn1_read_elem(der, pos)?; pos = serial.end
+    let alg = asn1_read_elem(der, pos)?; pos = alg.end
+    let issuer = asn1_read_elem(der, pos)?; pos = issuer.end
+    let validity = asn1_read_elem(der, pos)?; pos = validity.end
+    let subject = asn1_read_elem(der, pos)?; pos = subject.end
+    let spki = asn1_read_elem(der, pos)?
+    let spki_hex = std.enc.hex_str_in(der[spki.start..spki.end], .Lower)
+    run_pem(spki_hex, PemOptions { decode: true, label: "PUBLIC KEY" })?
+}
+
+/// Parses OpenSSH public key line (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp*`) and prints SHA-256 fingerprint.
+pub fn run_ssh_key(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("ssh-key expects UTF-8") }).trim()
+    let parts = raw.split(" ")
+    if parts.len() < 2 { fail chef_err("invalid OpenSSH public key line") }
+    let ktype = parts[0]
+    let blob = from_base64(parts[1], Base64Options {})?
+    let comment = if parts.len() >= 3 { parts[2] } else { "" }
+    let fp_raw = std.crypto.sha256(blob)
+    let fp_b64 = std.text.from_utf8_lossy(to_base64(fp_raw, Base64Options { alphabet: .StandardNoPad }))
+    let out = std.bytes.Bytes.new()
+    out.push_str("type:        $ktype\nblob_bytes:  ${blob.len()}\nfingerprint: SHA256:$fp_b64\n")
+    if !comment.is_empty() { out.push_str("comment:     $comment\n") }
+    out.into_vec()
+}
+
+/// Parses a PKCS#10 Certificate Signing Request (CSR) from PEM/DER/hex.
+pub fn run_csr(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let der = load_der_auto(input, false)?
+    let outer = asn1_read_elem(der, 0)?
+    let cri = asn1_read_elem(der, outer.content_start)?
+    let sig_alg_el = asn1_read_elem(der, cri.end)?
+    let sig_alg_oid = asn1_read_elem(der, sig_alg_el.content_start)?
+    let sig_oid = asn1_decode_oid(der[sig_alg_oid.content_start..sig_alg_oid.end])
+    let pos = cri.content_start
+    let ver_el = asn1_read_elem(der, pos)?; pos = ver_el.end
+    let subj_el = asn1_read_elem(der, pos)?; pos = subj_el.end
+    let spki_el = asn1_read_elem(der, pos)?
+    let spki_alg_seq = asn1_read_elem(der, spki_el.content_start)?
+    let spki_oid_el = asn1_read_elem(der, spki_alg_seq.content_start)?
+    let spki_oid = asn1_decode_oid(der[spki_oid_el.content_start..spki_oid_el.end])
+    let subj_text = run_asn1(der[subj_el.start..subj_el.end], Asn1Options {})?
+    let out = std.bytes.Bytes.new()
+    out.push_str("Sig Alg:    $sig_oid (${oid_friendly_name(sig_oid)})\n")
+    out.push_str("Public Key: $spki_oid (${oid_friendly_name(spki_oid)})\n")
+    out.push_str("Subject ASN.1:\n${std.text.from_utf8_lossy(subj_text)}")
+    out.into_vec()
+}
+
+/// Extracts common dates from text (`Extract dates`) and computes delta between two timestamps.
+pub fn run_dates(input: [u8], other: str) -> Vec<u8> fails { ChefError } {
+    if !other.is_empty() {
+        let a_s = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("dates expects UTF-8") }).trim()
+        let t1 = std.time.parse_rfc3339(a_s) ?? (std.time.Timestamp { ns: parse_i64_arg(a_s, "epoch seconds")? * 1_000_000_000 })
+        let t2 = std.time.parse_rfc3339(other.trim()) ?? (std.time.Timestamp { ns: parse_i64_arg(other.trim(), "epoch seconds")? * 1_000_000_000 })
+        let diff_ns = if t2.ns >= t1.ns { t2.ns - t1.ns } else { t1.ns - t2.ns }
+        let secs = diff_ns / 1_000_000_000
+        let days = secs / 86400
+        let hrs = (secs % 86400) / 3600
+        let mins = (secs % 3600) / 60
+        let rem_s = secs % 60
+        return std.bytes.of_str("delta_seconds: $secs\nhuman:         ${days}d ${hrs}h ${mins}m ${rem_s}s\n")
+    }
+    let pat = "\\b(?:\\d{4}-\\d{2}-\\d{2}(?:[T ]\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:?\\d{2})?)?|\\d{2}/\\d{2}/\\d{4})\\b"
+    run_regex(input, RegexOptions { pattern: pat, unicode: false, output: .Matches, delimiter: "\n" })?
+}

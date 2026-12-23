@@ -1,0 +1,178 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum StreamCipher {
+    ChaCha20
+    Salsa20
+}
+
+pub struct StreamCryptoOptions {
+    pub cipher: StreamCipher = .ChaCha20
+    pub decrypt: bool = false
+    pub aead: bool = false
+    pub key: str = ""
+    pub key_format: KeyFormat = .Hex
+    pub nonce_hex: str = ""
+    pub counter: u64 = 0
+    pub aad: str = ""
+}
+
+priv fn u32_add_wrap(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xffffffff).to_u32()
+}
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32 - n))
+}
+
+priv fn read_u32_le(b: [u8], pos: u64) -> u32 {
+    b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
+}
+
+priv fn write_u32_le(mut out: [u8], pos: u64, v: u32) {
+    out[pos] = (v & 0xff).to_u8()
+    out[pos + 1] = ((v >> 8) & 0xff).to_u8()
+    out[pos + 2] = ((v >> 16) & 0xff).to_u8()
+    out[pos + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn salsa_qr(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] = x[b] ^ rotl32(u32_add_wrap(x[a], x[d]), 7)
+    x[c] = x[c] ^ rotl32(u32_add_wrap(x[b], x[a]), 9)
+    x[d] = x[d] ^ rotl32(u32_add_wrap(x[c], x[b]), 13)
+    x[a] = x[a] ^ rotl32(u32_add_wrap(x[d], x[c]), 18)
+}
+
+priv fn salsa20_block(key: [u8; 32], nonce: [u8; 8], counter: u64, mut out: [u8; 64]) {
+    let init: [u32; 16] = [
+        0x61707865,
+        read_u32_le(key, 0),
+        read_u32_le(key, 4),
+        read_u32_le(key, 8),
+        read_u32_le(key, 12),
+        0x3320646e,
+        read_u32_le(nonce, 0),
+        read_u32_le(nonce, 4),
+        (counter & 0xffffffff).to_u32(),
+        ((counter >> 32) & 0xffffffff).to_u32(),
+        0x79622d32,
+        read_u32_le(key, 16),
+        read_u32_le(key, 20),
+        read_u32_le(key, 24),
+        read_u32_le(key, 28),
+        0x6b206574,
+    ]
+    let x = init
+    for _ in 0..10u64 {
+        // Column rounds
+        salsa_qr(mut x, 0, 4, 8, 12)
+        salsa_qr(mut x, 5, 9, 13, 1)
+        salsa_qr(mut x, 10, 14, 2, 6)
+        salsa_qr(mut x, 15, 3, 7, 11)
+        // Row rounds
+        salsa_qr(mut x, 0, 1, 2, 3)
+        salsa_qr(mut x, 5, 6, 7, 4)
+        salsa_qr(mut x, 10, 11, 8, 9)
+        salsa_qr(mut x, 15, 12, 13, 14)
+    }
+    for i in 0..16u64 {
+        write_u32_le(mut out, i * 4, u32_add_wrap(x[i], init[i]))
+    }
+}
+
+priv fn to_key32(raw: [u8], name: str) -> [u8; 32] fails { ChefError } {
+    if raw.len() != 32 {
+        fail usage_err("$name requires a 32-byte key (got ${raw.len()} bytes)")
+    }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = raw[i] }
+    key
+}
+
+priv fn parse_nonce_exact(hex_str: str, want: u64, name: str) -> Vec<u8> fails { ChefError } {
+    if hex_str.is_empty() {
+        let z: Vec<u8> = []
+        for _ in 0..want { z.push(0) }
+        return z
+    }
+    let n = from_hex(hex_str, HexDecodeOptions { delimiter: .Auto })?
+    if n.len() != want {
+        fail usage_err("$name nonce must be $want bytes (${want * 2} hex chars), got ${n.len()}")
+    }
+    n
+}
+
+/// ChaCha20 (RFC 8439), ChaCha20-Poly1305 AEAD, and Salsa20 stream ciphers.
+/// Note: Blood's pre-alpha std.crypto is unaudited — for analysis/CTFs only.
+pub fn run_stream_crypto(input: [u8], opts: StreamCryptoOptions) -> Vec<u8> fails { ChefError } {
+    let key_raw = decode_key_any(opts.key, opts.key_format, "chacha")?
+    let name = match opts.cipher { .ChaCha20 => "chacha20", .Salsa20 => "salsa20" }
+    let key = to_key32(key_raw, name)?
+
+    match opts.cipher {
+        .ChaCha20 => {
+            let n_vec = parse_nonce_exact(opts.nonce_hex, 12, "chacha20")?
+            let nonce: [u8; 12] = [0; 12]
+            for i in 0..12u64 { nonce[i] = n_vec[i] }
+
+            if opts.aead {
+                let aad_bytes: [u8] = opts.aad
+                let out = std.bytes.Bytes.new()
+                if opts.decrypt {
+                    try {
+                        std.crypto.chacha20_poly1305_open(key, nonce, aad_bytes, input, mut out)?
+                    } catch {
+                        _ => fail chef_err("chacha20-poly1305 decryption failed (wrong key, nonce, AAD, or corrupted tag)"),
+                    }
+                } else {
+                    try {
+                        std.crypto.chacha20_poly1305_seal(key, nonce, aad_bytes, input, mut out)?
+                    } catch {
+                        _ => fail chef_err("chacha20-poly1305 encryption failed"),
+                    }
+                }
+                return out.into_vec()
+            }
+
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            let block: [u8; 64] = [0; 64]
+            let ctr = opts.counter.to_u32()
+            let i: u64 = 0
+            while i < input.len() {
+                std.crypto.chacha20_block(key, ctr, nonce, mut block)
+                let rem = input.len() - i
+                let take = if rem < 64 { rem } else { 64 }
+                for j in 0..take {
+                    out.push_byte(input[i + j] ^ block[j])
+                }
+                i += take
+                ctr = u32_add_wrap(ctr, 1)
+            }
+            out.into_vec()
+        }
+        .Salsa20 => {
+            if opts.aead {
+                fail usage_err("--aead is only supported with chacha20")
+            }
+            let n_vec = parse_nonce_exact(opts.nonce_hex, 8, "salsa20")?
+            let nonce: [u8; 8] = [0; 8]
+            for i in 0..8u64 { nonce[i] = n_vec[i] }
+
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            let block: [u8; 64] = [0; 64]
+            let ctr = opts.counter
+            let i: u64 = 0
+            while i < input.len() {
+                salsa20_block(key, nonce, ctr, mut block)
+                let rem = input.len() - i
+                let take = if rem < 64 { rem } else { 64 }
+                for j in 0..take {
+                    out.push_byte(input[i + j] ^ block[j])
+                }
+                i += take
+                ctr += 1
+            }
+            out.into_vec()
+        }
+    }
+}

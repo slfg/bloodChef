@@ -1,0 +1,207 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct AutoOptions {
+    pub depth: u64 = 3
+    pub top: u64 = 5
+    pub raw_best: bool = false
+    pub json: bool = false
+}
+
+struct AutoCand {
+    recipe: str
+    score: f64
+    entropy: f64
+    file_type: str
+    data: Vec<u8>
+}
+
+priv fn auto_printable_ratio(data: [u8]) -> f64 {
+    if data.len() == 0 {
+        return 0.0
+    }
+    let good: u64 = 0
+    for i in 0..data.len() {
+        let b = data[i]
+        if (b >= 32 && b <= 126) || b == '\n' || b == '\r' || b == '\t' {
+            good += 1
+        }
+    }
+    good.to_f64() / data.len().to_f64()
+}
+
+priv fn auto_detect_magic(data: [u8]) -> str {
+    if data.len() < 4 { return "" }
+    if match_at_auto(data, [0x7f, 0x45, 0x4c, 0x46]) { return "ELF" }
+    if match_at_auto(data, [0xcf, 0xfa, 0xed, 0xfe]) { return "Mach-O 64" }
+    if match_at_auto(data, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { return "PNG" }
+    if match_at_auto(data, [0xff, 0xd8, 0xff]) { return "JPEG" }
+    if match_at_auto(data, b"%PDF-") { return "PDF" }
+    if match_at_auto(data, [0x50, 0x4b, 0x03, 0x04]) { return "ZIP" }
+    if match_at_auto(data, [0x1f, 0x8b, 0x08]) { return "gzip" }
+    if match_at_auto(data, b"BZh") { return "bzip2" }
+    if match_at_auto(data, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) { return "XZ" }
+    if match_at_auto(data, [0x04, 0x22, 0x4d, 0x18]) { return "LZ4" }
+    if match_at_auto(data, b"SQLite format 3\x00") { return "SQLite" }
+    if match_at_auto(data, [0x00, 0x61, 0x73, 0x6d]) { return "WASM" }
+    if match_at_auto(data, [0x4d, 0x5a]) { return "PE/MZ" }
+    ""
+}
+
+priv fn match_at_auto(data: [u8], sig: [u8]) -> bool {
+    if data.len() < sig.len() { return false }
+    for i in 0..sig.len() {
+        if data[i] != sig[i] { return false }
+    }
+    true
+}
+
+priv fn auto_score(data: [u8], base_ent: f64, file_type: str) -> f64 {
+    if data.len() == 0 {
+        return -1000.0
+    }
+    if !file_type.is_empty() {
+        return 500.0 + data.len().to_f64() * 0.01
+    }
+    let ratio = auto_printable_ratio(data)
+    let eng = score_english(data) / data.len().to_f64()
+    let ent = compute_entropy(data).entropy
+    let bonus: f64 = if ratio > 0.95 { 120.0 } else if ratio > 0.8 { 50.0 } else { -40.0 }
+    let ent_bonus = (base_ent - ent) * 8.0
+    bonus + eng * 18.0 + ent_bonus
+}
+
+priv fn try_auto_step(name: str, data: [u8]) -> Option<Vec<u8>> {
+    try {
+        let res = match name {
+            "hex -d" => from_hex(data, HexDecodeOptions { delimiter: .Auto })?,
+            "b64 -d" => from_base64(data, Base64Options { alphabet: .Standard, strict: false })?,
+            "b64 -d --url" => from_base64(data, Base64Options { alphabet: .UrlNoPad, strict: false })?,
+            "b32 -d" => run_base32(data, Base32Options { decode: true })?,
+            "b58 -d" => run_base58(data, Base58Options { decode: true, strict: true })?,
+            "b85 -d" => run_base85(data, Base85Options { decode: true })?,
+            "bin -d" => run_binary(data, BinaryOptions { decode: true, radix: .Binary, delimiter: .Auto })?,
+            "url -d" => run_url(data, UrlOptions { decode: true })?,
+            "html -d" => run_html(data, HtmlOptions { decode: true }),
+            "qp -d" => run_qp(data, QpOptions { decode: true }),
+            "unescape" => run_escape(data, EscapeOptions { decode: true })?,
+            "zlib -d" => run_zlib(data, ZlibOptions { decompress: true, format: .Zlib })?,
+            "zlib -d -m gzip" => run_zlib(data, ZlibOptions { decompress: true, format: .Gzip })?,
+            "lz4 -d" => run_lz4(data, Lz4Options { compress: false })?,
+            "xz -d" => run_xz(data, XzOptions { compress: false })?,
+            "bzip2 -d" => run_bzip2_decompress(data)?,
+            "rot -n 13" => run_rot(data, RotOptions { mode: .Alpha, shift: 13 }),
+            _ => return .None,
+        }
+        if res.len() == 0 || res.view_of().eq(data) {
+            return .None
+        }
+        .Some(res)
+    } catch {
+        ChefError { .. } => .None,
+    }
+}
+
+priv fn auto_preview(data: [u8]) -> str {
+    let lim = if data.len() > 100 { 100 } else { data.len() }
+    let out = std.bytes.Bytes.with_capacity(lim + 4)
+    for i in 0..lim {
+        let b = data[i]
+        if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b >= 32 && b <= 126 { out.push_byte(b) }
+        else { out.push_byte('.') }
+    }
+    if data.len() > lim { out.push_str("...") }
+    out.into_str_lossy()
+}
+
+/// CyberChef-style heuristic Magic auto-decoder (depth-limited search over BloodChef decoders).
+pub fn run_auto(input: [u8], opts: AutoOptions) -> Vec<u8> fails { ChefError } {
+    if input.len() == 0 {
+        fail chef_err("empty input for magic auto-detect")
+    }
+    let steps_list: [str; 17] = [
+        "hex -d", "b64 -d", "b64 -d --url", "b32 -d", "b58 -d", "b85 -d",
+        "bin -d", "url -d", "html -d", "qp -d", "unescape",
+        "zlib -d", "zlib -d -m gzip", "lz4 -d", "xz -d", "bzip2 -d",
+        "rot -n 13",
+    ]
+    let base_ent = compute_entropy(input).entropy
+    let results: Vec<AutoCand> = []
+    let seen_data: Set<str> = Set.new()
+    seen_data.insert(std.enc.hex_str_in(std.crypto.sha256(input), .Lower))
+
+    // BFS queue: (recipe_so_far, depth, bytes)
+    let q_recipe: Vec<str> = [""]
+    let q_depth: Vec<u64> = [0]
+    let q_bytes: Vec<Vec<u8>> = []
+    let root_copy: Vec<u8> = []
+    for i in 0..input.len() { root_copy.push(input[i]) }
+    q_bytes.push(root_copy)
+
+    let qi: u64 = 0
+    let max_nodes: u64 = 64
+    while qi < q_recipe.len() && results.len() < 80 {
+        let cur_r = q_recipe[qi].clone()
+        let cur_d = q_depth[qi]
+        let cur_b = q_bytes[qi].clone()
+        qi += 1
+        if cur_d >= opts.depth {
+            continue
+        }
+        for s_idx in 0..17u64 {
+            let sname = steps_list[s_idx]
+            let .Some(next_b) = try_auto_step(sname, cur_b) else { continue }
+            let digest = std.enc.hex_str_in(std.crypto.sha256(next_b), .Lower)
+            if !seen_data.insert(digest) {
+                continue
+            }
+            let full_r = if cur_r.is_empty() { sname.clone() } else { "$cur_r | $sname" }
+            let ftype = auto_detect_magic(next_b)
+            let is_file = !ftype.is_empty()
+            let ent = compute_entropy(next_b).entropy
+            let sc = auto_score(next_b, base_ent, ftype)
+            results.push(AutoCand { recipe: full_r.clone(), score: sc, entropy: ent, file_type: ftype, data: next_b.clone() })
+            if cur_d + 1 < opts.depth && q_recipe.len() < max_nodes && !is_file {
+                q_recipe.push(full_r)
+                q_depth.push(cur_d + 1)
+                q_bytes.push(next_b)
+            }
+        }
+    }
+
+    if results.len() == 0 {
+        return std.bytes.of_str("No promising decodings found.\n")
+    }
+    results.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.recipe.cmp(b.recipe) }
+    }
+    if opts.raw_best {
+        return results[0].data.clone()
+    }
+
+    let shown = if opts.top == 0 || opts.top > results.len() { results.len() } else { opts.top }
+    let out = std.bytes.Bytes.new()
+    if opts.json {
+        out.push_byte('[')
+        for i in 0..shown {
+            if i > 0 { out.push_byte(',') }
+            let r = results[i]
+            out.push_str("{\"recipe\":")
+            push_json_str(mut out, r.recipe)
+            out.push_str(",\"score\":${format_fixed(r.score, 2)},\"entropy\":${format_fixed(r.entropy, 3)},\"file_type\":\"${r.file_type}\",\"bytes\":${r.data.len()},\"preview\":")
+            push_json_str(mut out, auto_preview(r.data))
+            out.push_byte('}')
+        }
+        out.push_str("]\n")
+        return out.into_vec()
+    }
+    for i in 0..shown {
+        let r = results[i]
+        let ft = if !r.file_type.is_empty() { " [${r.file_type}]" } else { "" }
+        out.push_str("(${format_fixed(r.score, 1)}) ${r.recipe}$ft  ${r.data.len()}B  H=${format_fixed(r.entropy, 2)}  ${auto_preview(r.data)}\n")
+    }
+    out.into_vec()
+}

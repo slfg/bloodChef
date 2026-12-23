@@ -1,0 +1,349 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum BytesOpMode {
+    Take
+    Drop
+    TakeNth
+    DropNth
+    StripNulls
+    Reverse
+    ReverseLines
+}
+
+@derive(Copy)
+pub struct BytesOpOptions {
+    pub mode: BytesOpMode = .Take
+    pub start: u64 = 0
+    pub count: u64 = 0
+    pub step: u64 = 2
+}
+
+/// Byte slicing, nth-byte de-interleaving, null removal, and reversal.
+pub fn run_bytes_op(input: [u8], opts: BytesOpOptions) -> Vec<u8> fails { ChefError } {
+    match opts.mode {
+        .Take => {
+            if opts.start >= input.len() { return [] }
+            let end = if opts.count == 0 || opts.start + opts.count > input.len() { input.len() } else { opts.start + opts.count }
+            let out = std.bytes.Bytes.with_capacity(end - opts.start)
+            out.push_bytes(input[opts.start..end])
+            out.into_vec()
+        }
+        .Drop => {
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            if opts.start > 0 {
+                let pre = if opts.start > input.len() { input.len() } else { opts.start }
+                out.push_bytes(input[0..pre])
+            }
+            let skip_end = if opts.count == 0 { input.len() } else if opts.start + opts.count > input.len() { input.len() } else { opts.start + opts.count }
+            if skip_end < input.len() {
+                out.push_bytes(input[skip_end..input.len()])
+            }
+            out.into_vec()
+        }
+        .TakeNth => {
+            if opts.step == 0 { fail usage_err("step must be >= 1") }
+            let out = std.bytes.Bytes.new()
+            let i = opts.start
+            while i < input.len() {
+                out.push_byte(input[i])
+                i += opts.step
+            }
+            out.into_vec()
+        }
+        .DropNth => {
+            if opts.step == 0 { fail usage_err("step must be >= 1") }
+            let out = std.bytes.Bytes.new()
+            for i in 0..input.len() {
+                if i < opts.start || ((i - opts.start) % opts.step != 0) {
+                    out.push_byte(input[i])
+                }
+            }
+            out.into_vec()
+        }
+        .StripNulls => {
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            for i in 0..input.len() {
+                if input[i] != 0 { out.push_byte(input[i]) }
+            }
+            out.into_vec()
+        }
+        .Reverse => {
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            let i = input.len()
+            while i > 0 {
+                i -= 1
+                out.push_byte(input[i])
+            }
+            out.into_vec()
+        }
+        .ReverseLines => {
+            let text = std.text.from_utf8_lossy(input)
+            let lines = text.lines()
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            let i = lines.len()
+            while i > 0 {
+                i -= 1
+                out.push_str(lines[i])
+                out.push_byte('\n')
+            }
+            out.into_vec()
+        }
+    }
+}
+
+pub struct ReplaceOptions {
+    pub find: str = ""
+    pub replace: str = ""
+    pub is_regex: bool = false
+    pub count_only: bool = false
+}
+
+/// Find / Replace (literal or regex) and Count occurrences.
+pub fn run_replace(input: [u8], opts: ReplaceOptions) -> Vec<u8> fails { ChefError } {
+    if opts.find.is_empty() { fail usage_err("replace requires a non-empty pattern") }
+    if opts.is_regex {
+        let m = try {
+            regex.Matcher.compile(opts.find, regex.CompileOptions {
+                unicode: false,
+                budget: .Runtime,
+            })?
+        } catch {
+            regex.Refused { .. } => fail chef_err("invalid regex '${opts.find}'"),
+        }
+        let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+        m.find_all_bytes_into(input, mut spans)
+        let n = std.buf.len(spans)
+        if opts.count_only { return std.bytes.of_str("$n\n") }
+        let out = std.bytes.Bytes.with_capacity(input.len())
+        let pos: u64 = 0
+        for i in 0..n {
+            let sp = std.buf.get(spans, i)
+            if sp.lo > pos { out.push_bytes(input[pos..sp.lo]) }
+            out.push_str(opts.replace)
+            pos = sp.hi
+        }
+        if pos < input.len() { out.push_bytes(input[pos..input.len()]) }
+        return out.into_vec()
+    }
+    let needle: [u8] = opts.find
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let hit = false
+        if i + needle.len() <= input.len() {
+            hit = true
+            for j in 0..needle.len() {
+                if input[i + j] != needle[j] { hit = false; break }
+            }
+        }
+        if hit {
+            count += 1
+            if !opts.count_only { out.push_str(opts.replace) }
+            i += needle.len()
+        } else {
+            if !opts.count_only { out.push_byte(input[i]) }
+            i += 1
+        }
+    }
+    if opts.count_only { return std.bytes.of_str("$count\n") }
+    out.into_vec()
+}
+
+@derive(Copy, Eq)
+pub enum DistMode {
+    Hamming
+    Levenshtein
+    Offsets
+}
+
+pub struct DistOptions {
+    pub mode: DistMode = .Hamming
+    pub other: str = ""
+}
+
+priv fn popcount8(v: u8) -> u64 {
+    let x = v
+    let c: u64 = 0
+    while x != 0 { c += (x & 1).to_u64(); x >>= 1 }
+    c
+}
+
+/// Bitwise Hamming distance, Levenshtein edit distance, and byte-offset diff checker.
+pub fn run_dist(input: [u8], opts: DistOptions) -> Vec<u8> fails { ChefError } {
+    let a: [u8] = input
+    let b_vec: Vec<u8> = if !opts.other.is_empty() {
+        std.bytes.of_str(opts.other)
+    } else {
+        // Fallback: split input on first newline
+        let split_at: Option<u64> = .None
+        for i in 0..input.len() {
+            if input[i] == '\n' { split_at = .Some(i); break }
+        }
+        let .Some(nl) = split_at else {
+            fail usage_err("provide --other TEXT or two newline-separated inputs")
+        }
+        let v1: Vec<u8> = []
+        let end1 = if nl > 0 && input[nl - 1] == '\r' { nl - 1 } else { nl }
+        for i in 0..end1 { v1.push(input[i]) }
+        let v2: Vec<u8> = []
+        let end2 = input.len()
+        while end2 > nl + 1 && (input[end2 - 1] == '\n' || input[end2 - 1] == '\r') { end2 -= 1 }
+        for i in (nl + 1)..end2 { v2.push(input[i]) }
+        return run_dist_pair(v1, v2, opts.mode)
+    }
+    run_dist_pair(a, b_vec, opts.mode)
+}
+
+priv fn run_dist_pair(a: [u8], b: [u8], mode: DistMode) -> Vec<u8> {
+    match mode {
+        .Hamming => {
+            let min_l = if a.len() < b.len() { a.len() } else { b.len() }
+            let bits: u64 = 0
+            for i in 0..min_l { bits += popcount8(a[i] ^ b[i]) }
+            let diff_len = if a.len() > b.len() { a.len() - b.len() } else { b.len() - a.len() }
+            bits += diff_len * 8
+            std.bytes.of_str("$bits\n")
+        }
+        .Levenshtein => {
+            let m = a.len()
+            let n = b.len()
+            let prev: Vec<u64> = Vec.with_capacity(n + 1)
+            for j in 0..(n + 1) { prev.push(j) }
+            for i in 1..(m + 1) {
+                let curr: Vec<u64> = Vec.with_capacity(n + 1)
+                curr.push(i)
+                for j in 1..(n + 1) {
+                    let cost: u64 = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+                    let del = prev[j] + 1
+                    let ins = curr[j - 1] + 1
+                    let sub = prev[j - 1] + cost
+                    let best = if del < ins { del } else { ins }
+                    if sub < best { best = sub }
+                    curr.push(best)
+                }
+                prev = curr
+            }
+            std.bytes.of_str("${prev[n]}\n")
+        }
+        .Offsets => {
+            let min_l = if a.len() < b.len() { a.len() } else { b.len() }
+            let out = std.bytes.Bytes.new()
+            let diffs: u64 = 0
+            for i in 0..min_l {
+                if a[i] != b[i] {
+                    out.push_str("$i: 0x${std.enc.hex_str_in([a[i]], .Lower)} != 0x${std.enc.hex_str_in([b[i]], .Lower)}\n")
+                    diffs += 1
+                    if diffs >= 256 { break }
+                }
+            }
+            if diffs == 0 && a.len() == b.len() {
+                return std.bytes.of_str("Identical (${a.len()} bytes)\n")
+            }
+            if a.len() != b.len() {
+                out.push_str("length mismatch: ${a.len()} vs ${b.len()}\n")
+            }
+            out.into_vec()
+        }
+    }
+}
+
+/// Converts UNIX file permissions between octal (0755) and symbolic (rwxr-xr-x).
+pub fn run_perms(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("perms expects UTF-8") }).trim()
+    if raw.is_empty() { fail chef_err("empty permission input") }
+    let first = raw.byte(0)
+    if first >= '0' && first <= '7' {
+        let s = if raw.len() == 4 && raw.byte(0) == '0' { raw[1..4] } else { raw }
+        if s.len() < 3 || s.len() > 4 { fail chef_err("invalid octal mode '$raw'") }
+        let mode: u64 = 0
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b < '0' || b > '7' { fail chef_err("invalid octal digit in '$raw'") }
+            mode = (mode << 3) | (b - '0').to_u64()
+        }
+        let sym = std.bytes.Bytes.with_capacity(9)
+        let bits: [u64; 9] = [0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001]
+        let chars: [u8; 9] = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x']
+        for i in 0..9u64 {
+            sym.push_byte(if (mode & bits[i]) != 0 { chars[i] } else { '-' })
+        }
+        return std.bytes.of_str("${sym.into_str_lossy()}\n")
+    }
+    let sym_s = if raw.len() == 10 { raw[1..10] } else { raw }
+    if sym_s.len() != 9 { fail chef_err("invalid symbolic mode '$raw'") }
+    let val: u64 = 0
+    for i in 0..9u64 {
+        val <<= 1
+        if sym_s.byte(i) != '-' { val |= 1 }
+    }
+    let d0 = (val >> 6) & 7
+    let d1 = (val >> 3) & 7
+    let d2 = val & 7
+    std.bytes.of_str("0$d0$d1$d2\n")
+}
+
+/// Parses a 24-hex MongoDB ObjectID into its embedded timestamp and components.
+pub fn run_objectid(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = from_hex(input, HexDecodeOptions { delimiter: .Auto })?
+    if raw.len() != 12 {
+        fail chef_err("ObjectID must be 12 bytes (24 hex chars), got ${raw.len()}")
+    }
+    let ts: u64 = (raw[0].to_u64() << 24) | (raw[1].to_u64() << 16) | (raw[2].to_u64() << 8) | raw[3].to_u64()
+    let formatted = std.time.format_rfc3339(std.time.Timestamp { ns: ts.to_i64() * 1_000_000_000 })
+    let rand_h = std.enc.hex_str_in(raw[4..9], .Lower)
+    let ctr: u64 = (raw[9].to_u64() << 16) | (raw[10].to_u64() << 8) | raw[11].to_u64()
+    std.bytes.of_str("timestamp: $ts ($formatted)\nrandom:    $rand_h\ncounter:   $ctr\n")
+}
+
+/// Converts CSS hex (#rrggbb / #rgb) or rgb(r,g,b) color codes to hex, RGB, and HSL.
+pub fn run_color(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = to_lower_ascii((try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("color expects UTF-8") }).trim())
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    if raw.starts_with("#") {
+        let h = raw[1..raw.len()]
+        if h.len() == 3 {
+            let .Some(r0) = std.enc.hex_nibble(h.byte(0)) else { fail chef_err("invalid hex color") }
+            let .Some(g0) = std.enc.hex_nibble(h.byte(1)) else { fail chef_err("invalid hex color") }
+            let .Some(b0) = std.enc.hex_nibble(h.byte(2)) else { fail chef_err("invalid hex color") }
+            r = (r0 << 4) | r0
+            g = (g0 << 4) | g0
+            b = (b0 << 4) | b0
+        } else if h.len() == 6 {
+            let bytes = from_hex(h, HexDecodeOptions { delimiter: .None })?
+            r = bytes[0]; g = bytes[1]; b = bytes[2]
+        } else {
+            fail chef_err("invalid hex color '$raw'")
+        }
+    } else if raw.starts_with("rgb(") && raw.ends_with(")") {
+        let body = raw[4..(raw.len() - 1)].clone()
+        let parts = body.split(",")
+        if parts.len() != 3 { fail chef_err("expected rgb(r,g,b)") }
+        r = parse_u64_arg(parts[0].trim(), "R")?.to_u8()
+        g = parse_u64_arg(parts[1].trim(), "G")?.to_u8()
+        b = parse_u64_arg(parts[2].trim(), "B")?.to_u8()
+    } else {
+        fail chef_err("expected #rrggbb, #rgb, or rgb(r,g,b)")
+    }
+    let hex = std.enc.hex_str_in([r, g, b], .Lower)
+    let rf = r.to_f64() / 255.0
+    let gf = g.to_f64() / 255.0
+    let bf = b.to_f64() / 255.0
+    let max_c = if rf >= gf && rf >= bf { rf } else if gf >= bf { gf } else { bf }
+    let min_c = if rf <= gf && rf <= bf { rf } else if gf <= bf { gf } else { bf }
+    let l = (max_c + min_c) / 2.0
+    let d = max_c - min_c
+    let h: f64 = 0.0
+    let s: f64 = 0.0
+    if d > 0.0 {
+        s = if l > 0.5 { d / (2.0 - max_c - min_c) } else { d / (max_c + min_c) }
+        if max_c == rf { h = (gf - bf) / d + (if gf < bf { 6.0 } else { 0.0 }) }
+        else if max_c == gf { h = (bf - rf) / d + 2.0 }
+        else { h = (rf - gf) / d + 4.0 }
+        h *= 60.0
+    }
+    std.bytes.of_str("hex: #$hex\nrgb: rgb(${r.to_u64()}, ${g.to_u64()}, ${b.to_u64()})\nhsl: hsl(${format_fixed(h, 1)}, ${format_fixed(s * 100.0, 1)}%, ${format_fixed(l * 100.0, 1)}%)\n")
+}

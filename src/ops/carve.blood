@@ -1,0 +1,246 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct CarveOptions {
+    pub extract: Option<u64> = .None
+    pub json: bool = false
+}
+
+struct CarveHit {
+    index: u64
+    offset: u64
+    kind: str
+    ext: str
+    size_hint: u64
+}
+
+priv fn match_at(data: [u8], pos: u64, sig: [u8]) -> bool {
+    if pos + sig.len() > data.len() {
+        return false
+    }
+    for i in 0..sig.len() {
+        if data[pos + i] != sig[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_subslice_from(data: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || start + needle.len() > data.len() {
+        return .None
+    }
+    let limit = data.len() - needle.len() + 1
+    for i in start..limit {
+        if match_at(data, i, needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_u32_le_carve(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() | (data[pos + 1].to_u64() << 8) | (data[pos + 2].to_u64() << 16) | (data[pos + 3].to_u64() << 24)
+}
+
+priv fn read_u16_le_carve(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() | (data[pos + 1].to_u64() << 8)
+}
+
+priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
+    let rem = data.len() - pos
+    if rem < 4 {
+        return .None
+    }
+    let b0 = data[pos]
+    match b0 {
+        0x89 => {
+            if match_at(data, pos, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+                let sz: u64 = match find_subslice_from(data, pos + 8, [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]) {
+                    .Some(end_pos) => (end_pos + 8) - pos,
+                    .None => 0,
+                }
+                return .Some(("PNG image", "png", sz))
+            }
+        }
+        0xff => {
+            if match_at(data, pos, [0xff, 0xd8, 0xff]) && rem >= 4 && (data[pos + 3] == 0xe0 || data[pos + 3] == 0xe1 || data[pos + 3] == 0xdb || data[pos + 3] == 0xee) {
+                let sz: u64 = match find_subslice_from(data, pos + 4, [0xff, 0xd9]) {
+                    .Some(e) => (e + 2) - pos,
+                    .None => 0,
+                }
+                return .Some(("JPEG image", "jpg", sz))
+            }
+        }
+        0x47 => {
+            if match_at(data, pos, b"GIF87a") || match_at(data, pos, b"GIF89a") {
+                return .Some(("GIF image", "gif", 0))
+            }
+        }
+        0x25 => {
+            if match_at(data, pos, b"%PDF-") {
+                let sz: u64 = match find_subslice_from(data, pos + 5, b"%%EOF") {
+                    .Some(e) => (e + 5) - pos,
+                    .None => 0,
+                }
+                return .Some(("PDF document", "pdf", sz))
+            }
+        }
+        0x50 => {
+            if match_at(data, pos, [0x50, 0x4b, 0x03, 0x04]) && rem >= 30 {
+                // Estimate full ZIP size via EOCD if present
+                let sz: u64 = match find_subslice_from(data, pos + 30, [0x50, 0x4b, 0x05, 0x06]) {
+                    .Some(eocd) if eocd + 22 <= data.len() => {
+                        let clen = read_u16_le_carve(data, eocd + 20)
+                        if eocd + 22 + clen <= data.len() { (eocd + 22 + clen) - pos } else { 0 }
+                    }
+                    _ => 0,
+                }
+                return .Some(("ZIP archive", "zip", sz))
+            }
+        }
+        0x1f => {
+            if match_at(data, pos, [0x1f, 0x8b, 0x08]) {
+                return .Some(("gzip compressed data", "gz", 0))
+            }
+        }
+        0x42 => {
+            if match_at(data, pos, b"BZh") && rem >= 4 && data[pos + 3] >= '1' && data[pos + 3] <= '9' {
+                return .Some(("bzip2 compressed data", "bz2", 0))
+            }
+        }
+        0xfd => {
+            if match_at(data, pos, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+                return .Some(("XZ compressed data", "xz", 0))
+            }
+        }
+        0x04 => {
+            if match_at(data, pos, [0x04, 0x22, 0x4d, 0x18]) {
+                return .Some(("LZ4 frame", "lz4", 0))
+            }
+        }
+        0x7f => {
+            if match_at(data, pos, [0x7f, 0x45, 0x4c, 0x46]) && rem >= 5 && (data[pos + 4] == 1 || data[pos + 4] == 2) {
+                return .Some(("ELF binary", "elf", 0))
+            }
+        }
+        0x4d => {
+            if match_at(data, pos, [0x4d, 0x5a]) && rem >= 64 {
+                let pe_off = read_u32_le_carve(data, pos + 0x3c)
+                if pe_off >= 0x40 && pe_off < 0x1000 && pos + pe_off + 4 <= data.len() && match_at(data, pos + pe_off, b"PE\x00\x00") {
+                    return .Some(("PE/MZ executable", "exe", 0))
+                }
+            }
+        }
+        0xcf => {
+            if match_at(data, pos, [0xcf, 0xfa, 0xed, 0xfe]) {
+                return .Some(("Mach-O 64-bit (LE)", "macho", 0))
+            }
+        }
+        0xfe => {
+            if match_at(data, pos, [0xfe, 0xed, 0xfa, 0xcf]) {
+                return .Some(("Mach-O 64-bit (BE)", "macho", 0))
+            }
+        }
+        0x53 => {
+            if match_at(data, pos, b"SQLite format 3\x00") {
+                return .Some(("SQLite 3 database", "sqlite", 0))
+            }
+        }
+        0x00 => {
+            if match_at(data, pos, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) {
+                return .Some(("WebAssembly module", "wasm", 0))
+            }
+        }
+        0x52 => {
+            if match_at(data, pos, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07]) {
+                return .Some(("RAR archive", "rar", 0))
+            }
+            if match_at(data, pos, b"RIFF") && rem >= 12 {
+                let rsz = read_u32_le_carve(data, pos + 4) + 8
+                let end_ok = if pos + rsz <= data.len() { rsz } else { 0 }
+                if match_at(data, pos + 8, b"WAVE") {
+                    return .Some(("WAV audio", "wav", end_ok))
+                }
+                if match_at(data, pos + 8, b"WEBP") {
+                    return .Some(("WebP image", "webp", end_ok))
+                }
+            }
+        }
+        0x37 => {
+            if match_at(data, pos, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+                return .Some(("7-Zip archive", "7z", 0))
+            }
+        }
+        0x75 => {
+            // POSIX tar "ustar" magic lives at offset 257 inside the header block.
+            if pos >= 257 && match_at(data, pos, b"ustar") && rem >= 6 && (data[pos + 5] == 0 || data[pos + 5] == ' ') {
+                return .Some(("TAR archive (adjusted header)", "tar", 0))
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Scans input for embedded file signatures and optionally extracts the N-th carved slice.
+pub fn run_carve(input: [u8], opts: CarveOptions) -> Vec<u8> fails { ChefError } {
+    let hits: Vec<CarveHit> = []
+    let pos: u64 = 0
+    while pos < input.len() {
+        if detect_embedded_at(input, pos) is .Some((kind, ext, sz)) {
+            let eff_off = if ext == "tar" && pos >= 257 { pos - 257 } else { pos }
+            hits.push(CarveHit { index: hits.len(), offset: eff_off, kind, ext, size_hint: sz })
+            pos += if sz > 0 { 4 } else { 4 }
+        } else {
+            pos += 1
+        }
+    }
+
+    if opts.extract is .Some(idx) {
+        if idx >= hits.len() {
+            fail chef_err("embedded file index $idx out of range (found ${hits.len()})")
+        }
+        let h = hits[idx]
+        let end: u64 = if h.size_hint > 0 && h.offset + h.size_hint <= input.len() {
+            h.offset + h.size_hint
+        } else if idx + 1 < hits.len() && hits[idx + 1].offset > h.offset {
+            hits[idx + 1].offset
+        } else {
+            input.len()
+        }
+        let out = std.bytes.Bytes.with_capacity(end - h.offset)
+        out.push_bytes(input[h.offset..end])
+        return out.into_vec()
+    }
+
+    let out = std.bytes.Bytes.new()
+    if opts.json {
+        out.push_byte('[')
+        for i in 0..hits.len() {
+            if i > 0 { out.push_byte(',') }
+            let h = hits[i]
+            out.push_str("{\"index\":${h.index},\"offset\":${h.offset},\"ext\":\"${h.ext}\",\"size_hint\":${h.size_hint},\"type\":")
+            push_json_str(mut out, h.kind)
+            out.push_byte('}')
+        }
+        out.push_str("]\n")
+        return out.into_vec()
+    }
+
+    if hits.len() == 0 {
+        return std.bytes.of_str("No embedded file signatures found.\n")
+    }
+    out.push_str("IDX  OFFSET      EXT     SIZE_HINT   TYPE\n")
+    for h in hits {
+        let hex_off = std.enc.hex_str_in([
+            ((h.offset >> 24) & 0xff).to_u8(),
+            ((h.offset >> 16) & 0xff).to_u8(),
+            ((h.offset >> 8) & 0xff).to_u8(),
+            (h.offset & 0xff).to_u8(),
+        ], .Lower)
+        let sz_s = if h.size_hint > 0 { "${h.size_hint}B" } else { "-" }
+        out.push_str("${h.index}    0x$hex_off  ${h.ext}     $sz_s        ${h.kind}\n")
+    }
+    out.into_vec()
+}

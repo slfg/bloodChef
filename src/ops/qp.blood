@@ -1,0 +1,84 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct QpOptions {
+    pub decode: bool = false
+    pub header: bool = false
+}
+
+priv fn push_qp_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('=')
+    out.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Upper))
+    out.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Upper))
+}
+
+/// RFC 2045 Quoted-Printable encoding and decoding (optional RFC 2047 Q-encoding via --header).
+pub fn run_qp(input: [u8], opts: QpOptions) -> Vec<u8> {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() + input.len() / 4 + 8)
+        let col: u64 = 0
+        for i in 0..input.len() {
+            let b = input[i]
+            if !opts.header && (b == '\n' || b == '\r') {
+                out.push_byte(b)
+                col = 0
+                continue
+            }
+            if opts.header && b == ' ' {
+                out.push_byte('_')
+                col += 1
+                continue
+            }
+            let trailing_ws = (b == ' ' || b == '\t') && (i + 1 == input.len() || input[i + 1] == '\r' || input[i + 1] == '\n')
+            let safe = if opts.header {
+                (b >= 33 && b <= 126) && b != '=' && b != '?' && b != '_'
+            } else {
+                ((b >= 33 && b <= 126) && b != '=') || ((b == ' ' || b == '\t') && !trailing_ws)
+            }
+            let need: u64 = if safe { 1 } else { 3 }
+            if !opts.header && col + need > 75 {
+                out.push_str("=\r\n")
+                col = 0
+            }
+            if safe {
+                out.push_byte(b)
+            } else {
+                push_qp_byte(mut out, b)
+            }
+            col += need
+        }
+        return out.into_vec()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input[i]
+        if opts.header && b == '_' {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        if b == '=' && i + 1 < input.len() {
+            let n1 = input[i + 1]
+            if n1 == '\n' {
+                i += 2
+                continue
+            }
+            if n1 == '\r' {
+                i += if i + 2 < input.len() && input[i + 2] == '\n' { 3 } else { 2 }
+                continue
+            }
+            if i + 2 < input.len() {
+                if std.enc.hex_nibble(n1) is .Some(hi) && std.enc.hex_nibble(input[i + 2]) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_vec()
+}

@@ -1,0 +1,327 @@
+namespace bloodchef
+
+/// Strips HTTP headers (returns body after CRLFCRLF or LFLF).
+pub fn run_strip_http(input: [u8]) -> Vec<u8> fails { ChefError } {
+    for i in 0..input.len() {
+        if i + 4 <= input.len() && input[i] == '\r' && input[i + 1] == '\n' && input[i + 2] == '\r' && input[i + 3] == '\n' {
+            let out = std.bytes.Bytes.with_capacity(input.len() - (i + 4))
+            out.push_bytes(input[(i + 4)..input.len()])
+            return out.into_vec()
+        }
+        if i + 2 <= input.len() && input[i] == '\n' && input[i + 1] == '\n' {
+            let out = std.bytes.Bytes.with_capacity(input.len() - (i + 2))
+            out.push_bytes(input[(i + 2)..input.len()])
+            return out.into_vec()
+        }
+    }
+    fail chef_err("no HTTP header/body separator found")
+}
+
+/// Decodes HTTP/1.1 Transfer-Encoding: chunked response body.
+pub fn run_dechunk(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < input.len() {
+        let nl: Option<u64> = .None
+        for i in pos..input.len() {
+            if input[i] == '\n' { nl = .Some(i); break }
+        }
+        let .Some(end_nl) = nl else { fail chef_err("truncated HTTP chunk size line") }
+        let line_end = if end_nl > pos && input[end_nl - 1] == '\r' { end_nl - 1 } else { end_nl }
+        let line = std.text.from_utf8_lossy(input[pos..line_end])
+        let semi = line.split(";")[0].trim()
+        let sz: u64 = 0
+        if semi.is_empty() { fail chef_err("empty HTTP chunk size") }
+        for i in 0..semi.len() {
+            let .Some(n) = std.enc.hex_nibble(semi.byte(i)) else { fail chef_err("invalid chunk size hex '$semi'") }
+            sz = (sz << 4) | n.to_u64()
+        }
+        pos = end_nl + 1
+        if sz == 0 { break }
+        if pos + sz > input.len() { fail chef_err("truncated HTTP chunk body (need $sz bytes)") }
+        out.push_bytes(input[pos..(pos + sz)])
+        pos += sz
+        if pos + 2 <= input.len() && input[pos] == '\r' && input[pos + 1] == '\n' { pos += 2 }
+        else if pos < input.len() && input[pos] == '\n' { pos += 1 }
+    }
+    out.into_vec()
+}
+
+priv fn u16_be(b: [u8], pos: u64) -> u64 { (b[pos].to_u64() << 8) | b[pos + 1].to_u64() }
+priv fn u32_be(b: [u8], pos: u64) -> u64 {
+    (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+}
+
+priv fn fmt_mac(b: [u8], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..6u64 {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(std.enc.hex_str_in([b[i]], .Lower))
+    }
+    out.into_str_lossy()
+}
+
+priv fn fmt_ip4(b: [u8], pos: u64) -> str {
+    "${b[pos].to_u64()}.${b[pos + 1].to_u64()}.${b[pos + 2].to_u64()}.${b[pos + 3].to_u64()}"
+}
+
+@derive(Copy, Eq)
+pub enum PktMode {
+    Eth
+    Ipv4
+    StripIpv4
+    Tcp
+    StripTcp
+    Udp
+    StripUdp
+    Tls
+    Ja3
+}
+
+/// Packet header parser & stripper (Ethernet, IPv4, TCP, UDP, TLS record, JA3 fingerprint).
+pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
+    match mode {
+        .Eth => {
+            if input.len() < 14 { fail chef_err("Ethernet frame too short (< 14 bytes)") }
+            let dst = fmt_mac(input[0..6], ":")
+            let src = fmt_mac(input[6..12], ":")
+            let etype = u16_be(input, 12)
+            let ename = match etype { 0x0800 => "IPv4", 0x0806 => "ARP", 0x86dd => "IPv6", 0x8100 => "VLAN", _ => "unknown" }
+            std.bytes.of_str("dst:     $dst\nsrc:     $src\ntype:    0x${std.enc.hex_str_in(input[12..14], .Lower)} ($ename)\npayload: ${input.len() - 14} bytes\n")
+        }
+        .Ipv4 => {
+            if input.len() < 20 { fail chef_err("IPv4 header too short (< 20 bytes)") }
+            let ver = (input[0] >> 4).to_u64()
+            let ihl = (input[0] & 0x0f).to_u64() * 4
+            let tot = u16_be(input, 2)
+            let ttl = input[8].to_u64()
+            let proto_n = input[9].to_u64()
+            let pname = match proto_n { 1 => "ICMP", 6 => "TCP", 17 => "UDP", _ => "other" }
+            let src = fmt_ip4(input, 12)
+            let dst = fmt_ip4(input, 16)
+            std.bytes.of_str("version: $ver\nhdr_len: $ihl bytes\ntotal:   $tot bytes\nttl:     $ttl\nproto:   $proto_n ($pname)\nsrc:     $src\ndst:     $dst\n")
+        }
+        .StripIpv4 => {
+            if input.len() < 20 { fail chef_err("IPv4 header too short") }
+            let ihl = (input[0] & 0x0f).to_u64() * 4
+            if ihl < 20 || ihl > input.len() { fail chef_err("invalid IPv4 header length $ihl") }
+            let out = std.bytes.Bytes.with_capacity(input.len() - ihl)
+            out.push_bytes(input[ihl..input.len()])
+            out.into_vec()
+        }
+        .Tcp => {
+            if input.len() < 20 { fail chef_err("TCP header too short (< 20 bytes)") }
+            let sport = u16_be(input, 0)
+            let dport = u16_be(input, 2)
+            let seq = u32_be(input, 4)
+            let ack = u32_be(input, 8)
+            let off = ((input[12] >> 4) & 0x0f).to_u64() * 4
+            let flags = input[13]
+            let fl: Vec<str> = []
+            if (flags & 0x02) != 0 { fl.push("SYN") }
+            if (flags & 0x10) != 0 { fl.push("ACK") }
+            if (flags & 0x01) != 0 { fl.push("FIN") }
+            if (flags & 0x04) != 0 { fl.push("RST") }
+            if (flags & 0x08) != 0 { fl.push("PSH") }
+            if (flags & 0x20) != 0 { fl.push("URG") }
+            let win = u16_be(input, 14)
+            std.bytes.of_str("src_port: $sport\ndst_port: $dport\nseq:      $seq\nack:      $ack\nhdr_len:  $off bytes\nflags:    ${std.text.join(fl, ",")}\nwindow:   $win\n")
+        }
+        .StripTcp => {
+            if input.len() < 20 { fail chef_err("TCP header too short") }
+            let off = ((input[12] >> 4) & 0x0f).to_u64() * 4
+            if off < 20 || off > input.len() { fail chef_err("invalid TCP data offset $off") }
+            let out = std.bytes.Bytes.with_capacity(input.len() - off)
+            out.push_bytes(input[off..input.len()])
+            out.into_vec()
+        }
+        .Udp => {
+            if input.len() < 8 { fail chef_err("UDP header too short (< 8 bytes)") }
+            let sport = u16_be(input, 0)
+            let dport = u16_be(input, 2)
+            let len = u16_be(input, 4)
+            let ck = std.enc.hex_str_in(input[6..8], .Lower)
+            std.bytes.of_str("src_port: $sport\ndst_port: $dport\nlength:   $len\nchecksum: 0x$ck\n")
+        }
+        .StripUdp => {
+            if input.len() < 8 { fail chef_err("UDP header too short") }
+            let out = std.bytes.Bytes.with_capacity(input.len() - 8)
+            out.push_bytes(input[8..input.len()])
+            out.into_vec()
+        }
+        .Tls | .Ja3 => {
+            if input.len() < 5 { fail chef_err("TLS record too short (< 5 bytes)") }
+            let ctype = input[0].to_u64()
+            let cname = match ctype { 20 => "ChangeCipherSpec", 21 => "Alert", 22 => "Handshake", 23 => "ApplicationData", _ => "unknown" }
+            let maj = input[1].to_u64()
+            let min = input[2].to_u64()
+            let rlen = u16_be(input, 3)
+            if mode is .Tls {
+                return std.bytes.of_str("content_type: $ctype ($cname)\nversion:      $maj.$min\nlength:       $rlen\navailable:    ${input.len() - 5}\n")
+            }
+            // JA3 from TLS ClientHello
+            if ctype != 22 || input.len() < 43 || input[5] != 1 {
+                fail chef_err("JA3 requires a TLS Handshake ClientHello record")
+            }
+            let pos: u64 = 9
+            let ch_ver = u16_be(input, pos); pos += 2
+            pos += 32 // random
+            let sid_len = input[pos].to_u64(); pos += 1 + sid_len
+            if pos + 2 > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+            let cs_len = u16_be(input, pos); pos += 2
+            if pos + cs_len > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+            let cs_list: Vec<str> = []
+            let ci: u64 = 0
+            while ci + 1 < cs_len {
+                let c = u16_be(input, pos + ci)
+                if (c & 0x0f0f) != 0x0a0a { cs_list.push(std.text.show(c)) } // skip GREASE
+                ci += 2
+            }
+            pos += cs_len
+            if pos >= input.len() { fail chef_err("truncated ClientHello compression") }
+            let comp_len = input[pos].to_u64(); pos += 1 + comp_len
+            let exts: Vec<str> = []
+            let groups: Vec<str> = []
+            let pfmts: Vec<str> = []
+            if pos + 2 <= input.len() {
+                let ext_total = u16_be(input, pos); pos += 2
+                let ext_end = if pos + ext_total <= input.len() { pos + ext_total } else { input.len() }
+                while pos + 4 <= ext_end {
+                    let et = u16_be(input, pos)
+                    let el = u16_be(input, pos + 2)
+                    pos += 4
+                    if (et & 0x0f0f) != 0x0a0a {
+                        exts.push(std.text.show(et))
+                        if et == 10 && el >= 2 && pos + el <= ext_end {
+                            let gl = u16_be(input, pos)
+                            let gi: u64 = 2
+                            while gi + 1 < 2 + gl && gi + 1 < el {
+                                let g = u16_be(input, pos + gi)
+                                if (g & 0x0f0f) != 0x0a0a { groups.push(std.text.show(g)) }
+                                gi += 2
+                            }
+                        } else if et == 11 && el >= 1 && pos + el <= ext_end {
+                            let pl = input[pos].to_u64()
+                            for pi in 0..pl {
+                                if 1 + pi < el { pfmts.push(std.text.show(input[pos + 1 + pi].to_u64())) }
+                            }
+                        }
+                    }
+                    pos += el
+                }
+            }
+            let ja3_str = "$ch_ver,${std.text.join(cs_list, "-")},${std.text.join(exts, "-")},${std.text.join(groups, "-")},${std.text.join(pfmts, "-")}"
+            let ja3_md5 = std.enc.hex_str_in(std.crypto.md5(ja3_str), .Lower)
+            std.bytes.of_str("ja3:      $ja3_md5\nja3_text: $ja3_str\n")
+        }
+    }
+}
+
+/// Normalizes MAC addresses into colon, dash, dot (Cisco), or bare hex formats.
+pub fn run_mac_fmt(input: [u8], sep_mode: str) -> Vec<u8> fails { ChefError } {
+    let hex_only = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b = input[i]
+        if std.enc.hex_nibble(b) is .Some(_) {
+            hex_only.push_byte(if b >= 'A' && b <= 'F' { b + 32 } else { b })
+        }
+    }
+    let raw = from_hex(hex_only, HexDecodeOptions { delimiter: .None })?
+    if raw.len() != 6 { fail chef_err("MAC address must contain 12 hex digits, got ${raw.len() * 2}") }
+    let s = std.enc.hex_str_in(raw, .Lower)
+    let res = match to_lower_ascii(sep_mode) {
+        "colon" | ":" | "" => "${s[0..2]}:${s[2..4]}:${s[4..6]}:${s[6..8]}:${s[8..10]}:${s[10..12]}",
+        "dash" | "-" => "${s[0..2]}-${s[2..4]}-${s[4..6]}-${s[6..8]}-${s[8..10]}-${s[10..12]}",
+        "dot" | "." | "cisco" => "${s[0..4]}.${s[4..8]}.${s[8..12]}",
+        "none" | "raw" => s,
+        _ => fail usage_err("unknown MAC format '$sep_mode' (colon, dash, dot, none)"),
+    }
+    std.bytes.of_str("$res\n")
+}
+
+/// NetBIOS first-level name encoding/decoding (RFC 1001).
+pub fn run_netbios(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    if !decode {
+        let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("netbios expects UTF-8 name") }).trim()
+        let out = std.bytes.Bytes.with_capacity(32)
+        for i in 0..16u64 {
+            let b: u8 = if i < raw.len() {
+                let c = raw.byte(i)
+                if c >= 'a' && c <= 'z' { c - 32 } else { c }
+            } else if i == 15 {
+                0x00
+            } else {
+                0x20
+            }
+            out.push_byte('A' + (b >> 4))
+            out.push_byte('A' + (b & 0x0f))
+        }
+        return out.into_vec()
+    }
+    let clean = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        if !is_ascii_ws(input[i]) { clean.push_byte(input[i]) }
+    }
+    let v = clean.view_of()
+    if v.len() % 2 != 0 { fail chef_err("NetBIOS encoded name must have even length") }
+    let out = std.bytes.Bytes.with_capacity(v.len() / 2)
+    let i: u64 = 0
+    while i < v.len() {
+        let a = v[i]; let b = v[i + 1]
+        if a < 'A' || a > 'P' || b < 'A' || b > 'P' {
+            fail chef_err("invalid NetBIOS character at byte $i")
+        }
+        let ch = ((a - 'A') << 4) | (b - 'A')
+        if ch >= 32 && ch <= 126 { out.push_byte(ch) }
+        i += 2
+    }
+    std.bytes.of_str("${std.text.from_utf8_lossy(out).trim()}\n")
+}
+
+/// Simple User-Agent summary parser.
+pub fn run_ua(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let ua = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("ua expects UTF-8") }).trim()
+    let os = if ua.contains("Windows NT 10.0") { "Windows 10/11" }
+        else if ua.contains("Windows NT 6.3") { "Windows 8.1" }
+        else if ua.contains("Mac OS X") { "macOS" }
+        else if ua.contains("Android") { "Android" }
+        else if ua.contains("iPhone") || ua.contains("iPad") { "iOS" }
+        else if ua.contains("Linux") { "Linux" }
+        else { "unknown" }
+    let browser = if ua.contains("Edg/") { "Edge" }
+        else if ua.contains("OPR/") { "Opera" }
+        else if ua.contains("Chrome/") { "Chrome" }
+        else if ua.contains("Firefox/") { "Firefox" }
+        else if ua.contains("Safari/") { "Safari" }
+        else if ua.contains("curl/") { "curl" }
+        else { "other" }
+    let mobile = if ua.contains("Mobile") || ua.contains("Android") || ua.contains("iPhone") { "true" } else { "false" }
+    std.bytes.of_str("browser: $browser\nos:      $os\nmobile:  $mobile\nraw:     $ua\n")
+}
+
+/// Groups IPv4 addresses by CIDR prefix length (default /24).
+pub fn run_ip_group(input: [u8], prefix: u64) -> Vec<u8> fails { ChefError } {
+    if prefix > 32 { fail usage_err("IPv4 prefix must be 0..=32") }
+    let mask: u32 = if prefix == 0 { 0 } else { (0xffffffffu64 << (32 - prefix) & 0xffffffff).to_u32() }
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("ipgroup expects UTF-8") }
+    let buckets: Map<str, Vec<str>> = Map.new()
+    for line in text.lines() {
+        let s = line.trim()
+        if s.is_empty() { continue }
+        let ip = try { std.sys.Ipv4Addr.parse(s)? } catch { std.Malformed { .. } => continue }
+        let addr_u: u32 = ip.addr
+        let net = addr_u & mask
+        let key = "${(net >> 24).to_u64()}.${((net >> 16) & 0xff).to_u64()}.${((net >> 8) & 0xff).to_u64()}.${(net & 0xff).to_u64()}/$prefix"
+        let list = buckets.lookup(key.clone()) ?? []
+        list.push(s.clone())
+        buckets.insert(key, list)
+    }
+    let out = std.bytes.Bytes.new()
+    let keys = buckets.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let list = buckets.lookup(k) ?? []
+        out.push_str("$k (${list.len()}): ${std.text.join(list, ", ")}\n")
+    }
+    out.into_vec()
+}

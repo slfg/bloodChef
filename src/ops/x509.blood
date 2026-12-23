@@ -1,0 +1,235 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct X509Options {
+    pub json: bool = false
+}
+
+priv fn parse_dn(der: [u8], seq: Asn1Elem) -> str fails { ChefError } {
+    let parts: Vec<str> = []
+    let pos = seq.content_start
+    while pos < seq.end {
+        let rdn = asn1_read_elem(der, pos)?
+        let rpos = rdn.content_start
+        while rpos < rdn.end {
+            let atv = asn1_read_elem(der, rpos)?
+            if atv.constructed {
+                let oid_el = asn1_read_elem(der, atv.content_start)?
+                let val_el = asn1_read_elem(der, oid_el.end)?
+                let oid = asn1_decode_oid(der[oid_el.content_start..oid_el.end])
+                let label = oid_friendly_name(oid)
+                let key = if label.is_empty() { oid } else { label }
+                let val = std.text.from_utf8_lossy(der[val_el.content_start..val_el.end])
+                parts.push("$key=$val")
+            }
+            rpos = atv.end
+        }
+        pos = rdn.end
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn parse_alg_id(der: [u8], seq: Asn1Elem) -> str fails { ChefError } {
+    let oid_el = asn1_read_elem(der, seq.content_start)?
+    let oid = asn1_decode_oid(der[oid_el.content_start..oid_el.end])
+    let name = oid_friendly_name(oid)
+    if name.is_empty() { oid } else { "$name ($oid)" }
+}
+
+priv fn format_x509_time(der: [u8], el: Asn1Elem) -> str {
+    let raw = std.text.from_utf8_lossy(der[el.content_start..el.end])
+    if el.tag_num == 23 && raw.len() >= 13 {
+        let yy = try {
+            std.num.parse_u64(raw[0..2])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return raw,
+        }
+        let year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        return "$year-${raw[2..4]}-${raw[4..6]}T${raw[6..8]}:${raw[8..10]}:${raw[10..12]}Z"
+    }
+    if el.tag_num == 24 && raw.len() >= 15 {
+        return "${raw[0..4]}-${raw[4..6]}-${raw[6..8]}T${raw[8..10]}:${raw[10..12]}:${raw[12..14]}Z"
+    }
+    raw
+}
+
+priv fn format_serial_hex(bytes: [u8]) -> str {
+    let start: u64 = 0
+    if bytes.len() > 1 && bytes[0] == 0 { start = 1 }
+    std.enc.hex_str_in(bytes[start..bytes.len()], .Lower)
+}
+
+priv fn parse_san_ext(ext_val_bytes: [u8]) -> Vec<str> {
+    let sans: Vec<str> = []
+    let seq = try {
+        asn1_read_elem(ext_val_bytes, 0)?
+    } catch {
+        ChefError { .. } => return sans,
+    }
+    let pos = seq.content_start
+    while pos < seq.end {
+        let gn = try {
+            asn1_read_elem(ext_val_bytes, pos)?
+        } catch {
+            ChefError { .. } => return sans,
+        }
+        let body = ext_val_bytes[gn.content_start..gn.end]
+        if gn.tag_class == 2 && gn.tag_num == 2 {
+            sans.push("DNS:${std.text.from_utf8_lossy(body)}")
+        } else if gn.tag_class == 2 && gn.tag_num == 7 && body.len() == 4 {
+            sans.push("IP:${body[0].to_u64()}.${body[1].to_u64()}.${body[2].to_u64()}.${body[3].to_u64()}")
+        } else if gn.tag_class == 2 && gn.tag_num == 1 {
+            sans.push("EMAIL:${std.text.from_utf8_lossy(body)}")
+        } else if gn.tag_class == 2 && gn.tag_num == 6 {
+            sans.push("URI:${std.text.from_utf8_lossy(body)}")
+        }
+        pos = gn.end
+    }
+    sans
+}
+
+priv fn parse_basic_constraints(ext_val_bytes: [u8]) -> Option<bool> {
+    try {
+        let seq = asn1_read_elem(ext_val_bytes, 0)?
+        if seq.content_len == 0 {
+            return .Some(false)
+        }
+        let first = asn1_read_elem(ext_val_bytes, seq.content_start)?
+        if first.tag_class == 0 && first.tag_num == 1 && first.content_len == 1 {
+            return .Some(ext_val_bytes[first.content_start] != 0)
+        }
+        .Some(false)
+    } catch {
+        ChefError { .. } => .None,
+    }
+}
+
+/// Parses an X.509 certificate from PEM, DER, or hex input.
+pub fn run_x509(input: [u8], opts: X509Options) -> Vec<u8> fails { ChefError } {
+    let der = load_der_auto(input, false)?
+    let cert = asn1_read_elem(der, 0)?
+    if !cert.constructed || cert.tag_num != 16 {
+        fail chef_err("invalid X.509 certificate: outer element is not a SEQUENCE")
+    }
+    let tbs = asn1_read_elem(der, cert.content_start)?
+    let sig_alg_el = asn1_read_elem(der, tbs.end)?
+    let sig_alg = parse_alg_id(der, sig_alg_el)?
+
+    let pos = tbs.content_start
+    let version: u64 = 1
+    let first = asn1_read_elem(der, pos)?
+    if first.tag_class == 2 && first.tag_num == 0 {
+        let ver_el = asn1_read_elem(der, first.content_start)?
+        if ver_el.content_len == 1 {
+            version = der[ver_el.content_start].to_u64() + 1
+        }
+        pos = first.end
+    }
+
+    let serial_el = asn1_read_elem(der, pos)?
+    let serial = format_serial_hex(der[serial_el.content_start..serial_el.end])
+    pos = serial_el.end
+
+    let _tbs_alg = asn1_read_elem(der, pos)?
+    pos = _tbs_alg.end
+
+    let issuer_el = asn1_read_elem(der, pos)?
+    let issuer = parse_dn(der, issuer_el)?
+    pos = issuer_el.end
+
+    let validity_el = asn1_read_elem(der, pos)?
+    let nb_el = asn1_read_elem(der, validity_el.content_start)?
+    let na_el = asn1_read_elem(der, nb_el.end)?
+    let not_before = format_x509_time(der, nb_el)
+    let not_after = format_x509_time(der, na_el)
+    pos = validity_el.end
+
+    let subject_el = asn1_read_elem(der, pos)?
+    let subject = parse_dn(der, subject_el)?
+    pos = subject_el.end
+
+    let spki_el = asn1_read_elem(der, pos)?
+    let spki_alg_el = asn1_read_elem(der, spki_el.content_start)?
+    let pub_alg = parse_alg_id(der, spki_alg_el)?
+    let spki_bits_el = asn1_read_elem(der, spki_alg_el.end)?
+    let pub_key_bytes = if spki_bits_el.content_len > 1 { spki_bits_el.content_len - 1 } else { 0 }
+    pos = spki_el.end
+
+    let sans: Vec<str> = []
+    let is_ca: Option<bool> = .None
+    while pos < tbs.end {
+        let opt_el = asn1_read_elem(der, pos)?
+        if opt_el.tag_class == 2 && opt_el.tag_num == 3 {
+            let exts_seq = asn1_read_elem(der, opt_el.content_start)?
+            let epos = exts_seq.content_start
+            while epos < exts_seq.end {
+                let ext = asn1_read_elem(der, epos)?
+                let eoid_el = asn1_read_elem(der, ext.content_start)?
+                let eoid = asn1_decode_oid(der[eoid_el.content_start..eoid_el.end])
+                let next_el = asn1_read_elem(der, eoid_el.end)?
+                // Skip optional critical BOOLEAN
+                let val_el = if next_el.tag_class == 0 && next_el.tag_num == 1 {
+                    asn1_read_elem(der, next_el.end)?
+                } else {
+                    next_el
+                }
+                let ext_val = der[val_el.content_start..val_el.end]
+                if eoid == "2.5.29.17" {
+                    let parsed_sans = parse_san_ext(ext_val)
+                    for s in parsed_sans { sans.push(s.clone()) }
+                } else if eoid == "2.5.29.19" {
+                    is_ca = parse_basic_constraints(ext_val)
+                }
+                epos = ext.end
+            }
+        }
+        pos = opt_el.end
+    }
+
+    let fp_sha1 = std.enc.hex_str_in(std.crypto.sha1(der), .Lower)
+    let fp_sha256 = std.enc.hex_str_in(std.crypto.sha256(der), .Lower)
+
+    let out = std.bytes.Bytes.new()
+    if opts.json {
+        out.push_str("{\"version\":$version,\"serial\":\"$serial\",\"signature_algorithm\":")
+        push_json_str(mut out, sig_alg)
+        out.push_str(",\"issuer\":")
+        push_json_str(mut out, issuer)
+        out.push_str(",\"subject\":")
+        push_json_str(mut out, subject)
+        out.push_str(",\"not_before\":\"$not_before\",\"not_after\":\"$not_after\"")
+        out.push_str(",\"public_key_algorithm\":")
+        push_json_str(mut out, pub_alg)
+        out.push_str(",\"public_key_bytes\":$pub_key_bytes")
+        if is_ca is .Some(ca) {
+            let ca_s = if ca { "true" } else { "false" }
+            out.push_str(",\"is_ca\":$ca_s")
+        }
+        out.push_str(",\"san\":[")
+        for i in 0..sans.len() {
+            if i > 0 { out.push_byte(',') }
+            push_json_str(mut out, sans[i])
+        }
+        out.push_str("],\"sha1\":\"$fp_sha1\",\"sha256\":\"$fp_sha256\"}\n")
+        return out.into_vec()
+    }
+
+    out.push_str("Version:    v$version\n")
+    out.push_str("Serial:     $serial\n")
+    out.push_str("Sig Alg:    $sig_alg\n")
+    out.push_str("Issuer:     $issuer\n")
+    out.push_str("Subject:    $subject\n")
+    out.push_str("Not Before: $not_before\n")
+    out.push_str("Not After:  $not_after\n")
+    out.push_str("Public Key: $pub_alg ($pub_key_bytes bytes)\n")
+    if is_ca is .Some(ca) {
+        let ca_s = if ca { "true" } else { "false" }
+        out.push_str("CA:         $ca_s\n")
+    }
+    if sans.len() > 0 {
+        out.push_str("SAN:        ${std.text.join(sans, ", ")}\n")
+    }
+    out.push_str("SHA-1:      $fp_sha1\n")
+    out.push_str("SHA-256:    $fp_sha256\n")
+    out.into_vec()
+}

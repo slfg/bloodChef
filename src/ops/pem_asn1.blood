@@ -1,0 +1,329 @@
+namespace bloodchef
+
+pub struct PemOptions {
+    pub decode: bool = false
+    pub hex_out: bool = false
+    pub label: str = "CERTIFICATE"
+}
+
+@derive(Copy)
+pub struct Asn1Options {
+    pub hex_input: bool = false
+    pub max_depth: u64 = 16
+}
+
+@derive(Copy)
+pub struct Asn1Elem {
+    pub start: u64
+    pub tag_class: u8
+    pub constructed: bool
+    pub tag_num: u64
+    pub raw_tag: u8
+    pub content_start: u64
+    pub content_len: u64
+    pub end: u64
+}
+
+pub fn pem_decode_first(input: [u8]) -> (str, Vec<u8>) fails { ChefError } {
+    let text = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { .. } => fail chef_err("PEM input must be valid UTF-8"),
+    }
+    let lines = text.lines()
+    let in_block = false
+    let label = ""
+    let b64_buf = std.bytes.Bytes.new()
+    for line in lines {
+        let trimmed = line.trim()
+        if !in_block {
+            if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("-----") && trimmed.len() > 16 {
+                label = trimmed[11..(trimmed.len() - 5)].clone()
+                in_block = true
+            }
+        } else if trimmed.starts_with("-----END ") && trimmed.ends_with("-----") {
+            let der = from_base64(b64_buf, Base64Options {})?
+            return (label, der)
+        } else if !trimmed.is_empty() {
+            b64_buf.push_str(trimmed)
+        }
+    }
+    fail chef_err("no valid PEM block found")
+}
+
+/// Converts PEM to raw DER bytes (or hex with --hex), or wraps raw bytes/hex into PEM (-d).
+pub fn run_pem(input: [u8], opts: PemOptions) -> Vec<u8> fails { ChefError } {
+    if opts.decode {
+        // Wrap DER bytes (or hex text if input looks like hex) into PEM block.
+        let der = try {
+            let text = std.text.from_utf8_slice(input)?.trim()
+            if text.is_empty() {
+                []
+            } else {
+                from_hex(text, HexDecodeOptions { delimiter: .Auto })?
+            }
+        } catch {
+            std.Malformed { .. } | ChefError { .. } => {
+                let v: Vec<u8> = []
+                for i in 0..input.len() { v.push(input[i]) }
+                v
+            }
+        }
+        let b64 = to_base64(der, Base64Options { alphabet: .Standard, wrap: 64 })
+        let b64_s = std.text.from_utf8_lossy(b64)
+        let label = opts.label
+        let out = std.bytes.Bytes.new()
+        out.push_str("-----BEGIN $label-----\n$b64_s")
+        if !b64_s.ends_with("\n") && !b64_s.is_empty() {
+            out.push_byte('\n')
+        }
+        out.push_str("-----END $label-----\n")
+        return out.into_vec()
+    }
+    let (_label, der) = pem_decode_first(input)?
+    if opts.hex_out {
+        let h = std.enc.hex_str_in(der, .Lower)
+        return std.bytes.of_str("$h\n")
+    }
+    der
+}
+
+pub fn asn1_read_elem(data: [u8], pos: u64) -> Asn1Elem fails { ChefError } {
+    if pos >= data.len() {
+        fail chef_err("unexpected end of ASN.1 data at offset $pos")
+    }
+    let first = data[pos]
+    let tag_class = (first >> 6) & 3
+    let constructed = (first & 0x20) != 0
+    let low = first & 0x1f
+    let i = pos + 1
+    let tag_num: u64 = low.to_u64()
+    if low == 0x1f {
+        tag_num = 0
+        let found = false
+        while i < data.len() {
+            let b = data[i]
+            i += 1
+            tag_num = (tag_num << 7) | (b & 0x7f).to_u64()
+            if (b & 0x80) == 0 {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail chef_err("truncated high-tag-number ASN.1 tag at offset $pos")
+        }
+    }
+    if i >= data.len() {
+        fail chef_err("truncated ASN.1 length at offset $pos")
+    }
+    let lb = data[i]
+    i += 1
+    let len: u64 = 0
+    if (lb & 0x80) == 0 {
+        len = lb.to_u64()
+    } else {
+        let count = (lb & 0x7f).to_u64()
+        if count == 0 || count > 8 {
+            fail chef_err("unsupported ASN.1 length encoding (0x${u8_hex_lo(lb)}) at offset $pos")
+        }
+        if i + count > data.len() {
+            fail chef_err("truncated ASN.1 long length at offset $pos")
+        }
+        for _ in 0..count {
+            len = (len << 8) | data[i].to_u64()
+            i += 1
+        }
+    }
+    if i + len > data.len() {
+        fail chef_err("ASN.1 element at offset $pos overflows input (len=$len, avail=${data.len() - i})")
+    }
+    Asn1Elem {
+        start: pos,
+        tag_class,
+        constructed,
+        tag_num,
+        raw_tag: first,
+        content_start: i,
+        content_len: len,
+        end: i + len,
+    }
+}
+
+priv fn u8_hex_lo(b: u8) -> str {
+    let s = std.bytes.Bytes.with_capacity(2)
+    s.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Lower))
+    s.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Lower))
+    s.into_str_lossy()
+}
+
+pub fn asn1_decode_oid(bytes: [u8]) -> str {
+    if bytes.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let first = bytes[0].to_u64()
+    let a = if first < 40 { 0u64 } else if first < 80 { 1u64 } else { 2u64 }
+    let b = if first < 40 { first } else if first < 80 { first - 40 } else { first - 80 }
+    out.push_u64(a)
+    out.push_byte('.')
+    out.push_u64(b)
+    let val: u64 = 0
+    for i in 1..bytes.len() {
+        let byte = bytes[i]
+        val = (val << 7) | (byte & 0x7f).to_u64()
+        if (byte & 0x80) == 0 {
+            out.push_byte('.')
+            out.push_u64(val)
+            val = 0
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn oid_friendly_name(oid: str) -> str {
+    match oid {
+        "1.2.840.113549.1.1.1" => "rsaEncryption",
+        "1.2.840.113549.1.1.5" => "sha1WithRSAEncryption",
+        "1.2.840.113549.1.1.11" => "sha256WithRSAEncryption",
+        "1.2.840.113549.1.1.12" => "sha384WithRSAEncryption",
+        "1.2.840.113549.1.1.13" => "sha512WithRSAEncryption",
+        "1.2.840.113549.1.1.10" => "RSASSA-PSS",
+        "1.2.840.10045.2.1" => "id-ecPublicKey",
+        "1.2.840.10045.3.1.7" => "prime256v1 (P-256)",
+        "1.3.132.0.34" => "secp384r1 (P-384)",
+        "1.3.132.0.35" => "secp521r1 (P-521)",
+        "1.2.840.10045.4.3.2" => "ecdsa-with-SHA256",
+        "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384",
+        "1.2.840.10045.4.3.4" => "ecdsa-with-SHA512",
+        "1.3.101.110" => "X25519",
+        "1.3.101.112" => "Ed25519",
+        "2.5.4.3" => "CN",
+        "2.5.4.6" => "C",
+        "2.5.4.7" => "L",
+        "2.5.4.8" => "ST",
+        "2.5.4.10" => "O",
+        "2.5.4.11" => "OU",
+        "2.5.29.14" => "subjectKeyIdentifier",
+        "2.5.29.15" => "keyUsage",
+        "2.5.29.17" => "subjectAltName",
+        "2.5.29.19" => "basicConstraints",
+        "2.5.29.31" => "cRLDistributionPoints",
+        "2.5.29.35" => "authorityKeyIdentifier",
+        "2.5.29.37" => "extKeyUsage",
+        "1.3.6.1.5.5.7.1.1" => "authorityInfoAccess",
+        "1.3.6.1.5.5.7.3.1" => "serverAuth",
+        "1.3.6.1.5.5.7.3.2" => "clientAuth",
+        "1.3.6.1.5.5.7.3.3" => "codeSigning",
+        _ => "",
+    }
+}
+
+priv fn asn1_tag_name(el: Asn1Elem) -> str {
+    if el.tag_class == 0 {
+        match el.tag_num {
+            1 => "BOOLEAN",
+            2 => "INTEGER",
+            3 => "BIT STRING",
+            4 => "OCTET STRING",
+            5 => "NULL",
+            6 => "OBJECT IDENTIFIER",
+            12 => "UTF8String",
+            16 => "SEQUENCE",
+            17 => "SET",
+            18 => "NumericString",
+            19 => "PrintableString",
+            22 => "IA5String",
+            23 => "UTCTime",
+            24 => "GeneralizedTime",
+            28 => "UniversalString",
+            30 => "BMPString",
+            _ => "UNIVERSAL[${el.tag_num}]",
+        }
+    } else if el.tag_class == 2 {
+        "CONTEXT[${el.tag_num}]"
+    } else if el.tag_class == 1 {
+        "APPLICATION[${el.tag_num}]"
+    } else {
+        "PRIVATE[${el.tag_num}]"
+    }
+}
+
+priv fn asn1_dump_node(data: [u8], pos: u64, depth: u64, max_depth: u64, mut out: std.bytes.Bytes) -> u64 fails { ChefError } {
+    let el = asn1_read_elem(data, pos)?
+    for _ in 0..depth { out.push_str("  ") }
+    let tname = asn1_tag_name(el)
+    out.push_str("@${el.start} $tname (len=${el.content_len})")
+    let content = data[el.content_start..el.end]
+
+    if el.constructed && depth < max_depth {
+        out.push_byte('\n')
+        let cur = el.content_start
+        while cur < el.end {
+            cur = asn1_dump_node(data, cur, depth + 1, max_depth, mut out)?
+        }
+    } else if el.tag_class == 0 && el.tag_num == 6 {
+        let oid = asn1_decode_oid(content)
+        let friendly = oid_friendly_name(oid)
+        if !friendly.is_empty() {
+            out.push_str(": $oid ($friendly)\n")
+        } else {
+            out.push_str(": $oid\n")
+        }
+    } else if el.tag_class == 0 && (el.tag_num == 12 || el.tag_num == 18 || el.tag_num == 19 || el.tag_num == 22 || el.tag_num == 23 || el.tag_num == 24) {
+        let txt = std.text.from_utf8_lossy(content)
+        out.push_str(": \"$txt\"\n")
+    } else if el.tag_class == 0 && el.tag_num == 5 {
+        out.push_byte('\n')
+    } else if el.tag_class == 0 && el.tag_num == 1 && content.len() == 1 {
+        let bval = if content[0] == 0 { "false" } else { "true" }
+        out.push_str(": $bval\n")
+    } else {
+        let lim = if content.len() > 32 { 32 } else { content.len() }
+        let hex = std.enc.hex_str_in(content[0..lim], .Lower)
+        let suffix = if content.len() > 32 { "..." } else { "" }
+        out.push_str(": 0x$hex$suffix\n")
+    }
+    el.end
+}
+
+pub fn load_der_auto(input: [u8], force_hex: bool) -> Vec<u8> fails { ChefError } {
+    if !force_hex {
+        // Detect PEM header first
+        let head = if input.len() > 32 { input[0..32] } else { input }
+        if std.text.from_utf8_lossy(head).contains("-----BEGIN ") {
+            let (_label, der) = pem_decode_first(input)?
+            return der
+        }
+        // If starts with DER SEQUENCE tag 0x30 and parses cleanly to exact length, treat as raw DER.
+        if input.len() >= 2 && input[0] == 0x30 {
+            let ok = try {
+                let el = asn1_read_elem(input, 0)?
+                el.end == input.len()
+            } catch {
+                ChefError { .. } => false,
+            }
+            if ok {
+                let v: Vec<u8> = []
+                for i in 0..input.len() { v.push(input[i]) }
+                return v
+            }
+        }
+    }
+    // Otherwise try hex decoding (CyberChef's "Parse ASN.1 hex string"!)
+    from_hex(input, HexDecodeOptions { delimiter: .Auto })?
+}
+
+/// Parses ASN.1 BER/DER structures from hex, PEM, or raw DER bytes.
+pub fn run_asn1(input: [u8], opts: Asn1Options) -> Vec<u8> fails { ChefError } {
+    let der = load_der_auto(input, opts.hex_input)?
+    if der.len() == 0 {
+        fail chef_err("empty ASN.1 input")
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < der.len() {
+        pos = asn1_dump_node(der, pos, 0, opts.max_depth, mut out)?
+    }
+    out.into_vec()
+}

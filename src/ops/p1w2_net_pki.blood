@@ -1,0 +1,382 @@
+namespace bloodchef
+
+priv fn p1w2_u16_be(b: [u8], pos: u64) -> u64 { (b[pos].to_u64() << 8) | b[pos + 1].to_u64() }
+
+/// JA4 TLS ClientHello fingerprint (`t{ver}{sni}{cs_cnt}{ext_cnt}{alpn}_{cs_hash}_{ext_hash}`).
+pub fn run_ja4(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if input.len() < 43 || input[0] != 22 || input[5] != 1 {
+        fail chef_err("JA4 requires a TLS Handshake ClientHello record")
+    }
+    let pos: u64 = 9
+    let max_ver = p1w2_u16_be(input, pos); pos += 2
+    pos += 32 // random
+    let sid_len = input[pos].to_u64(); pos += 1 + sid_len
+    if pos + 2 > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+    let cs_len = p1w2_u16_be(input, pos); pos += 2
+    if pos + cs_len > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+    let cs_hex: Vec<str> = []
+    let ci: u64 = 0
+    while ci + 1 < cs_len {
+        let c = p1w2_u16_be(input, pos + ci)
+        if (c & 0x0f0f) != 0x0a0a {
+            cs_hex.push(std.enc.hex_str_in(input[(pos + ci)..(pos + ci + 2)], .Lower))
+        }
+        ci += 2
+    }
+    pos += cs_len
+    if pos >= input.len() { fail chef_err("truncated ClientHello compression") }
+    let comp_len = input[pos].to_u64(); pos += 1 + comp_len
+    let sni_flag = "i"
+    let alpn = "00"
+    let ext_hex: Vec<str> = []
+    let sig_algs: Vec<str> = []
+    if pos + 2 <= input.len() {
+        let ext_tot = p1w2_u16_be(input, pos); pos += 2
+        let ext_end = if pos + ext_tot <= input.len() { pos + ext_tot } else { input.len() }
+        while pos + 4 <= ext_end {
+            let et = p1w2_u16_be(input, pos)
+            let el = p1w2_u16_be(input, pos + 2)
+            let raw_t = input[pos..(pos + 2)]
+            pos += 4
+            if (et & 0x0f0f) != 0x0a0a {
+                if et == 0 { sni_flag = "d" }
+                if et == 16 && el >= 4 && pos + el <= ext_end {
+                    let plen = input[pos + 2].to_u64()
+                    if plen >= 1 && 3 + plen <= el {
+                        let first = input[pos + 3]
+                        let last = input[pos + 2 + plen]
+                        let buf = std.bytes.Bytes.with_capacity(2)
+                        buf.push_byte(first); buf.push_byte(last)
+                        alpn = buf.into_str_lossy()
+                    }
+                }
+                if et == 13 && el >= 4 && pos + el <= ext_end {
+                    let sl = p1w2_u16_be(input, pos)
+                    let si: u64 = 2
+                    while si + 1 < 2 + sl && si + 1 < el {
+                        sig_algs.push(std.enc.hex_str_in(input[(pos + si)..(pos + si + 2)], .Lower))
+                        si += 2
+                    }
+                }
+                if et == 43 && el >= 3 && pos + el <= ext_end {
+                    let vl = input[pos].to_u64()
+                    let vi: u64 = 1
+                    while vi + 1 < 1 + vl && vi + 1 < el {
+                        let v = p1w2_u16_be(input, pos + vi)
+                        if (v & 0x0f0f) != 0x0a0a && v > max_ver { max_ver = v }
+                        vi += 2
+                    }
+                }
+                if et != 0 && et != 16 {
+                    ext_hex.push(std.enc.hex_str_in(raw_t, .Lower))
+                }
+            }
+            pos += el
+        }
+    }
+    let ver_s = match max_ver {
+        0x0304 => "13", 0x0303 => "12", 0x0302 => "11", 0x0301 => "10", _ => "00",
+    }
+    let n_cs = cs_hex.len()
+    let n_ext = ext_hex.len() + (if sni_flag == "d" { 1 } else { 0 }) + (if alpn != "00" { 1 } else { 0 })
+    if n_cs > 99 { n_cs = 99 }
+    if n_ext > 99 { n_ext = 99 }
+    cs_hex.sort()
+    ext_hex.sort()
+    let cs_h = std.enc.hex_str_in(std.crypto.sha256(std.text.join(cs_hex, ",")), .Lower)
+    let ext_joined = if sig_algs.len() > 0 {
+        "${std.text.join(ext_hex, ",")}_${std.text.join(sig_algs, ",")}"
+    } else {
+        std.text.join(ext_hex, ",")
+    }
+    let ext_h = std.enc.hex_str_in(std.crypto.sha256(ext_joined), .Lower)
+    let cs_pad = if n_cs < 10 { "0$n_cs" } else { "$n_cs" }
+    let ext_pad = if n_ext < 10 { "0$n_ext" } else { "$n_ext" }
+    std.bytes.of_str("t$ver_s$sni_flag$cs_pad$ext_pad${alpn}_${cs_h[0..12]}_${ext_h[0..12]}\n")
+}
+
+/// Decodes IPv6 transition addresses (IPv4-mapped, 6to4, Teredo, NAT64).
+pub fn run_ipv6_transition(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("ipv6trans expects UTF-8 IPv6") }).trim()
+    let ip6 = try { std.sys.Ipv6Addr.parse(raw)? } catch { std.Malformed { .. } => fail chef_err("invalid IPv6 address '$raw'") }
+    let s: [u16; 8] = [
+        ((ip6.hi >> 48) & 0xffff).to_u16(),
+        ((ip6.hi >> 32) & 0xffff).to_u16(),
+        ((ip6.hi >> 16) & 0xffff).to_u16(),
+        (ip6.hi & 0xffff).to_u16(),
+        ((ip6.lo >> 48) & 0xffff).to_u16(),
+        ((ip6.lo >> 32) & 0xffff).to_u16(),
+        ((ip6.lo >> 16) & 0xffff).to_u16(),
+        (ip6.lo & 0xffff).to_u16(),
+    ]
+    let out = std.bytes.Bytes.new()
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+        let a = (s[6] >> 8).to_u64(); let b = (s[6] & 0xff).to_u64()
+        let c = (s[7] >> 8).to_u64(); let d = (s[7] & 0xff).to_u64()
+        out.push_str("type: IPv4-mapped IPv6 (::ffff:0:0/96)\nipv4: $a.$b.$c.$d\n")
+    } else if s[0] == 0x2002 {
+        let a = (s[1] >> 8).to_u64(); let b = (s[1] & 0xff).to_u64()
+        let c = (s[2] >> 8).to_u64(); let d = (s[2] & 0xff).to_u64()
+        out.push_str("type:   6to4 (2002::/16)\nipv4:   $a.$b.$c.$d\nsubnet: ${s[3].to_u64()}\n")
+    } else if s[0] == 0x2001 && s[1] == 0x0000 {
+        let sa = (s[2] >> 8).to_u64(); let sb = (s[2] & 0xff).to_u64()
+        let sc = (s[3] >> 8).to_u64(); let sd = (s[3] & 0xff).to_u64()
+        let port = (s[5] ^ 0xffff).to_u64()
+        let ca = ((s[6] >> 8) ^ 0xff).to_u64(); let cb = ((s[6] & 0xff) ^ 0xff).to_u64()
+        let cc = ((s[7] >> 8) ^ 0xff).to_u64(); let cd = ((s[7] & 0xff) ^ 0xff).to_u64()
+        out.push_str("type:   Teredo (2001:0000::/32)\nserver: $sa.$sb.$sc.$sd\nclient: $ca.$cb.$cc.$cd:$port\nflags:  0x${std.enc.hex_str_in([(s[4] >> 8).to_u8(), (s[4] & 0xff).to_u8()], .Lower)}\n")
+    } else if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let a = (s[6] >> 8).to_u64(); let b = (s[6] & 0xff).to_u64()
+        let c = (s[7] >> 8).to_u64(); let d = (s[7] & 0xff).to_u64()
+        out.push_str("type: NAT64 well-known prefix (64:ff9b::/96)\nipv4: $a.$b.$c.$d\n")
+    } else {
+        out.push_str("type: standard IPv6 (not a recognized transition prefix)\n")
+    }
+    out.into_vec()
+}
+
+/// Encodes simple `field:type=value` lines into Protobuf wire-format bytes.
+/// Types: varint, zigzag, string, bytes (hex), fixed32, fixed64.
+pub fn run_proto_encode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("protoenc expects UTF-8 lines") }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let eq = try { t.find("=")? } catch { NotFound { .. } => fail chef_err("expected field:type=value, got '$t'") }
+        let lhs = t[0..eq]
+        let rhs = t[(eq + 1)..t.len()]
+        let col = try { lhs.find(":")? } catch { NotFound { .. } => fail chef_err("expected field:type=value, got '$t'") }
+        let fnum = parse_u64_arg(lhs[0..col].trim(), "field number")?
+        let ftype = to_lower_ascii(lhs[(col + 1)..lhs.len()].trim())
+        match ftype {
+            "varint" | "uint" => {
+                push_uleb128(mut out, (fnum << 3) | 0)
+                push_uleb128(mut out, parse_u64_arg(rhs.trim(), "varint value")?)
+            }
+            "zigzag" | "sint" => {
+                push_uleb128(mut out, (fnum << 3) | 0)
+                let s = parse_i64_arg(rhs.trim(), "zigzag value")?
+                push_uleb128(mut out, ((s << 1) ^ (s >> 63)).to_u64())
+            }
+            "string" | "str" => {
+                push_uleb128(mut out, (fnum << 3) | 2)
+                push_uleb128(mut out, rhs.len())
+                out.push_str(rhs)
+            }
+            "bytes" | "hex" => {
+                let raw = from_hex(rhs, HexDecodeOptions { delimiter: .Auto })?
+                push_uleb128(mut out, (fnum << 3) | 2)
+                push_uleb128(mut out, raw.len())
+                out.push_bytes(raw)
+            }
+            "fixed32" => {
+                push_uleb128(mut out, (fnum << 3) | 5)
+                out.push_u32_le(parse_u64_arg(rhs.trim(), "fixed32 value")?.to_u32())
+            }
+            "fixed64" => {
+                push_uleb128(mut out, (fnum << 3) | 1)
+                out.push_u64_le(parse_u64_arg(rhs.trim(), "fixed64 value")?)
+            }
+            _ => fail usage_err("unknown protobuf field type '$ftype'"),
+        }
+    }
+    out.into_vec()
+}
+
+priv fn decode_mime_words(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s.byte(i) == '=' && s.byte(i + 1) == '?' {
+            let end_opt: Option<u64> = .None
+            for j in (i + 2)..(s.len() - 1) {
+                if s.byte(j) == '?' && s.byte(j + 1) == '=' { end_opt = .Some(j); break }
+            }
+            if end_opt is .Some(end_pos) {
+                let inner = s[(i + 2)..end_pos].clone()
+                let parts = inner.split("?")
+                if parts.len() == 3 {
+                    let enc = to_lower_ascii(parts[1])
+                    let body = parts[2]
+                    if enc == "q" {
+                        out.push_bytes(run_qp(body, QpOptions { decode: true, header: true }))
+                        i = end_pos + 2
+                        continue
+                    } else if enc == "b" {
+                        let dec = from_base64(body, Base64Options {}) ?? []
+                        out.push_bytes(dec)
+                        i = end_pos + 2
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes RFC 2045/2047 MIME headers (`=?charset?Q|B?...?=`) and body transfer encoding.
+pub fn run_mime_decode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let text = std.text.from_utf8_lossy(input)
+    let sep_pos: Option<u64> = .None
+    let sep_len: u64 = 0
+    for i in 0..text.len() {
+        if i + 4 <= text.len() && text[i..(i + 4)] == "\r\n\r\n" { sep_pos = .Some(i); sep_len = 4; break }
+        if i + 2 <= text.len() && text[i..(i + 2)] == "\n\n" { sep_pos = .Some(i); sep_len = 2; break }
+    }
+    let .Some(sp) = sep_pos else {
+        return std.bytes.of_str("${decode_mime_words(text)}\n")
+    }
+    let headers = text[0..sp]
+    let body = text[(sp + sep_len)..text.len()]
+    let cte = ""
+    let out = std.bytes.Bytes.new()
+    for line in headers.lines() {
+        let low = to_lower_ascii(line)
+        if low.starts_with("content-transfer-encoding:") {
+            cte = to_lower_ascii(line[26..line.len()].trim())
+        }
+        out.push_str(decode_mime_words(line))
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    if cte == "base64" {
+        let dec = from_base64(body, Base64Options {})?
+        out.push_bytes(dec)
+    } else if cte == "quoted-printable" {
+        out.push_bytes(run_qp(body, QpOptions { decode: true }))
+    } else {
+        out.push_str(body)
+    }
+    out.into_vec()
+}
+
+/// Parses an X.509 Certificate Revocation List (CRL) from PEM, DER, or hex.
+pub fn run_crl(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let der = load_der_auto(input, false)?
+    let outer = asn1_read_elem(der, 0)?
+    let tbs = asn1_read_elem(der, outer.content_start)?
+    let pos = tbs.content_start
+    let first = asn1_read_elem(der, pos)?
+    let ver: u64 = 1
+    if first.tag_class == 0 && first.tag_num == 2 && first.content_len == 1 {
+        ver = der[first.content_start].to_u64() + 1
+        pos = first.end
+    }
+    let _sig = asn1_read_elem(der, pos)?; pos = _sig.end
+    let issuer = asn1_read_elem(der, pos)?; pos = issuer.end
+    let this_u = asn1_read_elem(der, pos)?; pos = this_u.end
+    let next_u_s = ""
+    if pos < tbs.end {
+        let nu = asn1_read_elem(der, pos)?
+        if nu.tag_class == 0 && (nu.tag_num == 23 || nu.tag_num == 24) {
+            next_u_s = std.text.from_utf8_lossy(der[nu.content_start..nu.end])
+            pos = nu.end
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Version:     v$ver\n")
+    out.push_str("ThisUpdate:  ${std.text.from_utf8_lossy(der[this_u.content_start..this_u.end])}\n")
+    if !next_u_s.is_empty() { out.push_str("NextUpdate:  $next_u_s\n") }
+    let revoked_count: u64 = 0
+    if pos < tbs.end {
+        let seq = asn1_read_elem(der, pos)?
+        if seq.tag_class == 0 && seq.tag_num == 16 && seq.constructed {
+            let rpos = seq.content_start
+            while rpos < seq.end {
+                let entry = asn1_read_elem(der, rpos)?
+                let ser = asn1_read_elem(der, entry.content_start)?
+                let rdt = asn1_read_elem(der, ser.end)?
+                out.push_str("  revoked serial=${std.enc.hex_str_in(der[ser.content_start..ser.end], .Lower)} date=${std.text.from_utf8_lossy(der[rdt.content_start..rdt.end])}\n")
+                revoked_count += 1
+                rpos = entry.end
+            }
+        }
+    }
+    out.push_str("Revoked:     $revoked_count\n")
+    out.into_vec()
+}
+
+/// Converts a public key between PEM (SPKI) and JWK (RSA / EC P-256 / P-384 / Ed25519).
+pub fn run_jwk(input: [u8], to_pem: bool) -> Vec<u8> fails { ChefError } {
+    if to_pem {
+        let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("jwk expects UTF-8 JSON") }
+        let cur = std.json.Cursor.new(text)
+        let kty = try { cur.field("kty")?.as_str()? } catch { _ => fail chef_err("JWK missing 'kty'") }
+        if kty == "OKP" {
+            let crv = try { cur.field("crv")?.as_str()? } catch { _ => fail chef_err("OKP JWK missing 'crv'") }
+            let x_b64 = try { cur.field("x")?.as_str()? } catch { _ => fail chef_err("OKP JWK missing 'x'") }
+            let x = from_base64(x_b64, Base64Options { alphabet: .UrlNoPad })?
+            let prefix_hex = if crv == "Ed25519" { "302a300506032b6570032100" }
+                else if crv == "X25519" { "302a300506032b656e032100" }
+                else { fail chef_err("unsupported OKP curve '$crv'") }
+            let pre = from_hex(prefix_hex, HexDecodeOptions {})?
+            let der = std.bytes.Bytes.with_capacity(pre.len() + x.len())
+            der.push_bytes(pre); der.push_bytes(x)
+            return run_pem(std.enc.hex_str_in(der, .Lower), PemOptions { decode: true, label: "PUBLIC KEY" })?
+        }
+        fail chef_err("JWK-to-PEM currently supports OKP (Ed25519, X25519) keys")
+    }
+    let der = load_der_auto(input, false)?
+    let spki = asn1_read_elem(der, 0)?
+    let alg = asn1_read_elem(der, spki.content_start)?
+    let oid_el = asn1_read_elem(der, alg.content_start)?
+    let oid = asn1_decode_oid(der[oid_el.content_start..oid_el.end])
+    let bits = asn1_read_elem(der, alg.end)?
+    let key_bytes = if bits.content_len > 1 { der[(bits.content_start + 1)..bits.end] } else { [] }
+    if oid == "1.2.840.113549.1.1.1" {
+        let rsa_seq = asn1_read_elem(key_bytes, 0)?
+        let n_el = asn1_read_elem(key_bytes, rsa_seq.content_start)?
+        let e_el = asn1_read_elem(key_bytes, n_el.end)?
+        let n_bytes = key_bytes[n_el.content_start..n_el.end]
+        if n_bytes.len() > 1 && n_bytes[0] == 0 { n_bytes = n_bytes[1..n_bytes.len()] }
+        let e_bytes = key_bytes[e_el.content_start..e_el.end]
+        let n_b64 = std.text.from_utf8_lossy(to_base64(n_bytes, Base64Options { alphabet: .UrlNoPad }))
+        let e_b64 = std.text.from_utf8_lossy(to_base64(e_bytes, Base64Options { alphabet: .UrlNoPad }))
+        return std.bytes.of_str("{\"kty\":\"RSA\",\"n\":\"$n_b64\",\"e\":\"$e_b64\"}\n")
+    }
+    if oid == "1.3.101.112" || oid == "1.3.101.110" {
+        let crv = if oid == "1.3.101.112" { "Ed25519" } else { "X25519" }
+        let x_b64 = std.text.from_utf8_lossy(to_base64(key_bytes, Base64Options { alphabet: .UrlNoPad }))
+        return std.bytes.of_str("{\"kty\":\"OKP\",\"crv\":\"$crv\",\"x\":\"$x_b64\"}\n")
+    }
+    if oid == "1.2.840.10045.2.1" && key_bytes.len() >= 65 && key_bytes[0] == 0x04 {
+        let half = (key_bytes.len() - 1) / 2
+        let x_b64 = std.text.from_utf8_lossy(to_base64(key_bytes[1..(1 + half)], Base64Options { alphabet: .UrlNoPad }))
+        let y_b64 = std.text.from_utf8_lossy(to_base64(key_bytes[(1 + half)..key_bytes.len()], Base64Options { alphabet: .UrlNoPad }))
+        let crv = if half == 32 { "P-256" } else if half == 48 { "P-384" } else { "P-521" }
+        return std.bytes.of_str("{\"kty\":\"EC\",\"crv\":\"$crv\",\"x\":\"$x_b64\",\"y\":\"$y_b64\"}\n")
+    }
+    fail chef_err("unsupported SPKI OID '$oid' for JWK conversion")
+}
+
+/// Translates a timestamp or RFC 3339 date into iso, epoch, ms, us, ns, or filetime format.
+pub fn run_tfmt(input: [u8], fmt: str) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("tfmt expects UTF-8") }).trim()
+    let ts = try {
+        std.time.parse_rfc3339(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            let n = parse_i64_arg(raw, "timestamp")?
+            let ns = if n > 10_000_000_000_000_000 { (n - 116_444_736_000_000_000) * 100 }
+                else if n > 10_000_000_000_000_000 / 1000 { n }
+                else if n > 10_000_000_000_000 { n * 1_000 }
+                else if n > 10_000_000_000 { n * 1_000_000 }
+                else { n * 1_000_000_000 }
+            std.time.Timestamp { ns }
+        }
+    }
+    let out = match to_lower_ascii(fmt) {
+        "iso" | "rfc3339" | "" => std.time.format_rfc3339(ts),
+        "epoch" | "s" | "unix" => std.text.show(ts.ns / 1_000_000_000),
+        "ms" => std.text.show(ts.ns / 1_000_000),
+        "us" => std.text.show(ts.ns / 1_000),
+        "ns" => std.text.show(ts.ns),
+        "filetime" | "win" => std.text.show(ts.ns / 100 + 116_444_736_000_000_000),
+        _ => fail usage_err("unknown time format '$fmt' (iso, epoch, ms, us, ns, filetime)"),
+    }
+    std.bytes.of_str("$out\n")
+}

@@ -1,0 +1,84 @@
+namespace bloodchef
+
+test "pem, asn1, and x509 parsing" {
+    // Minimal DER SEQUENCE { INTEGER 42, OID sha256WithRSAEncryption, PrintableString "OK" }
+    let der = from_hex(b"301202012a06092a864886f70d01010b13024f4b", HexDecodeOptions {})?
+    let pem = run_pem(der, PemOptions { decode: true, label: "TEST DATA" })?
+    let pem_s = std.text.from_utf8_slice(pem)?
+    assert pem_s.contains("-----BEGIN TEST DATA-----")
+    let back = run_pem(pem, PemOptions {})?
+    assert back.view_of().eq(der)
+
+    let asn = run_asn1(pem, Asn1Options {})?
+    let asn_s = std.text.from_utf8(asn)?
+    assert asn_s.contains("SEQUENCE")
+    assert asn_s.contains("sha256WithRSAEncryption")
+    assert asn_s.contains("\"OK\"")
+}
+
+test "proto decode and varint roundtrips" {
+    let vi = run_varint(b"300 -1", VarintOptions { zigzag: true })?
+    let vi_s = std.text.from_utf8_slice(vi)?
+    let vid = run_varint(vi_s, VarintOptions { decode: true, zigzag: true })?
+    assert std.text.from_utf8(vid)? == "300\n-1\n"
+
+    // Protobuf message: field 1 (varint) = 150, field 2 (string) = "hi"
+    let msg = from_hex(b"08960112026869", HexDecodeOptions {})?
+    let decoded = run_proto(msg, ProtoOptions {})?
+    let dec_s = std.text.from_utf8(decoded)?
+    assert dec_s.contains("1 (varint): 150")
+    assert dec_s.contains("2 (string, 2B): \"hi\"")
+}
+
+test "tar, zip, lz4, and xz roundtrips" {
+    let payload = b"bloodchef archive & compression payload bloodchef!"
+
+    let t = run_tar(payload, ArchiveOptions { create: true, entry_name: "note.txt" })?
+    let tl = run_tar(t, ArchiveOptions {})?
+    assert std.text.from_utf8(tl)?.contains("note.txt")
+    let te = run_tar(t, ArchiveOptions { extract_path: .Some("note.txt") })?
+    assert te.view_of().eq(payload)
+
+    let z = run_zip(payload, ArchiveOptions { create: true, entry_name: "hello.txt" })?
+    let zl = run_zip(z, ArchiveOptions {})?
+    assert std.text.from_utf8(zl)?.contains("hello.txt")
+    let ze = run_zip(z, ArchiveOptions { extract_path: .Some("hello.txt") })?
+    assert ze.view_of().eq(payload)
+
+    let l4 = run_lz4(payload, Lz4Options { compress: true })?
+    let l4d = run_lz4(l4, Lz4Options { compress: false })?
+    assert l4d.view_of().eq(payload)
+
+    let x = run_xz(payload, XzOptions { compress: true })?
+    let xd = run_xz(x, XzOptions { compress: false })?
+    assert xd.view_of().eq(payload)
+
+    let bz = from_hex(b"425a6839314159265359b78d26420000041980600010001f67dc102000314c989906460954f531a9b4353d344dcaba40abe3188294d1bca8e4f083015dc88722ec27ec745dc914e14242de349908", HexDecodeOptions {})?
+    let bzd = run_bzip2_decompress(bz)?
+    assert std.text.from_utf8(bzd)? == "bloodchef bzip2 decompression test bloodchef bzip2!"
+}
+
+test "ioc extractors, carve, and auto magic" {
+    let log = b"Visit https://evil.example/a, contact a@b.com from 192.168.1.5 aa:bb:cc:dd:ee:ff /etc/passwd 900150983cd24fb0d6963f7d28e17f72"
+    let all = run_extract(log, ExtractOptions { kind: .All, unique: true })?
+    let all_s = std.text.from_utf8(all)?
+    assert all_s.contains("[ip] 192.168.1.5")
+    assert all_s.contains("[url] https://evil.example/a")
+    assert all_s.contains("[email] a@b.com")
+    assert all_s.contains("[mac] aa:bb:cc:dd:ee:ff")
+    assert all_s.contains("[path] /etc/passwd")
+    assert all_s.contains("[hash] 900150983cd24fb0d6963f7d28e17f72")
+
+    // Embed a PNG header + IEND after 8 filler bytes
+    let blob: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82, 0xff]
+    let list = run_carve(blob, CarveOptions {})?
+    assert std.text.from_utf8(list)?.contains("PNG image")
+    let carved = run_carve(blob, CarveOptions { extract: .Some(0) })?
+    assert carved.len() == 17
+
+    // Double-encoded hex(b64("hello world from bloodchef!"))
+    let b64 = to_base64(b"hello world from bloodchef!", Base64Options {})
+    let hx = to_hex(b64, HexEncodeOptions {})
+    let auto = run_auto(hx, AutoOptions { depth: 3, top: 5 })?
+    assert std.text.from_utf8(auto)?.contains("hex -d | b64 -d")
+}

@@ -1,0 +1,88 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct TlvOptions {
+    pub tag_len: u64 = 1
+    pub len_len: u64 = 1
+    pub little_endian: bool = false
+    pub json: bool = false
+}
+
+priv fn read_uint_order(data: [u8], pos: u64, width: u64, le: bool) -> u64 {
+    let val: u64 = 0
+    if le {
+        let i = width
+        while i > 0 {
+            i -= 1
+            val = (val << 8) | data[pos + i].to_u64()
+        }
+    } else {
+        for i in 0..width {
+            val = (val << 8) | data[pos + i].to_u64()
+        }
+    }
+    val
+}
+
+priv fn tlv_printable(data: [u8]) -> Option<str> {
+    if data.len() == 0 {
+        return .None
+    }
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 32 || b > 126 {
+            return .None
+        }
+    }
+    try { .Some(std.text.from_utf8_slice(data)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Parses fixed-width binary Tag-Length-Value streams (tag_len and len_len in 1, 2, 4, or 8 bytes).
+pub fn run_tlv(input: [u8], opts: TlvOptions) -> Vec<u8> fails { ChefError } {
+    if opts.tag_len == 0 || opts.tag_len > 8 {
+        fail usage_err("tlv tag width must be between 1 and 8")
+    }
+    if opts.len_len == 0 || opts.len_len > 8 {
+        fail usage_err("tlv length width must be between 1 and 8")
+    }
+    let out = std.bytes.Bytes.new()
+    if opts.json { out.push_byte('[') }
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < input.len() {
+        let hdr = opts.tag_len + opts.len_len
+        if pos + hdr > input.len() {
+            fail chef_err("truncated TLV header at offset $pos (need $hdr bytes, have ${input.len() - pos})")
+        }
+        let tag = read_uint_order(input, pos, opts.tag_len, opts.little_endian)
+        let len = read_uint_order(input, pos + opts.tag_len, opts.len_len, opts.little_endian)
+        let vstart = pos + hdr
+        if vstart + len > input.len() {
+            fail chef_err("truncated TLV value at offset $pos (declared $len bytes, have ${input.len() - vstart})")
+        }
+        let val = input[vstart..(vstart + len)]
+        let hex_val = std.enc.hex_str_in(val, .Lower)
+        let tag_hex = std.enc.hex_str_in(input[pos..(pos + opts.tag_len)], .Lower)
+        let ascii = tlv_printable(val)
+
+        if opts.json {
+            if count > 0 { out.push_byte(',') }
+            out.push_str("{\"offset\":$pos,\"tag\":\"0x$tag_hex\",\"tag_dec\":$tag,\"length\":$len,\"hex\":\"$hex_val\"")
+            if ascii is .Some(txt) {
+                out.push_str(",\"ascii\":")
+                push_json_str(mut out, txt)
+            }
+            out.push_byte('}')
+        } else {
+            out.push_str("@$pos  tag=0x$tag_hex ($tag)  len=$len  val=$hex_val")
+            if ascii is .Some(txt) {
+                out.push_str("  \"$txt\"")
+            }
+            out.push_byte('\n')
+        }
+        pos = vstart + len
+        count += 1
+    }
+    if opts.json { out.push_str("]\n") }
+    out.into_vec()
+}

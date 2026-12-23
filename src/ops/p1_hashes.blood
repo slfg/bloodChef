@@ -1,0 +1,285 @@
+namespace bloodchef
+
+// === MD4 (RFC 1320) & NT Hash ===
+priv fn md4_rotl(x: u32, n: u32) -> u32 { (x << n) | (x >> (32 - n)) }
+priv fn md4_add(a: u32, b: u32) -> u32 { ((a.to_u64() + b.to_u64()) & 0xffffffff).to_u32() }
+
+/// RFC 1320 MD4 digest (legacy — for NT Hash and forensics/CTF analysis only).
+pub fn md4_bytes(input: [u8]) -> [u8; 16] {
+    let bit_len: u64 = input.len() * 8
+    let pad = std.bytes.Bytes.with_capacity(input.len() + 72)
+    pad.push_bytes(input)
+    pad.push_byte(0x80)
+    while pad.len() % 64 != 56 { pad.push_byte(0) }
+    pad.push_u64_le(bit_len)
+    let data = pad.view_of()
+
+    let a0: u32 = 0x67452301
+    let b0: u32 = 0xefcdab89
+    let c0: u32 = 0x98badcfe
+    let d0: u32 = 0x10325476
+
+    let r1_s: [u32; 4] = [3, 7, 11, 19]
+    let r2_s: [u32; 4] = [3, 5, 9, 13]
+    let r3_s: [u32; 4] = [3, 9, 11, 15]
+    let r3_i: [u64; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+
+    let off: u64 = 0
+    while off < data.len() {
+        let x: [u32; 16] = [0; 16]
+        for i in 0..16u64 {
+            let p = off + i * 4
+            x[i] = data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
+        }
+        let a = a0; let b = b0; let c = c0; let d = d0
+        // Round 1
+        for i in 0..16u64 {
+            let f = (b & c) | ((b ^ 0xffffffff) & d)
+            let s = r1_s[i & 3]
+            let t = md4_rotl(md4_add(md4_add(a, f), x[i]), s)
+            a = d; d = c; c = b; b = t
+        }
+        // Round 2
+        for i in 0..16u64 {
+            let f = (b & c) | (b & d) | (c & d)
+            let k = (i % 4) * 4 + (i / 4)
+            let s = r2_s[i & 3]
+            let t = md4_rotl(md4_add(md4_add(md4_add(a, f), x[k]), 0x5a827999), s)
+            a = d; d = c; c = b; b = t
+        }
+        // Round 3
+        for i in 0..16u64 {
+            let f = b ^ c ^ d
+            let s = r3_s[i & 3]
+            let t = md4_rotl(md4_add(md4_add(md4_add(a, f), x[r3_i[i]]), 0x6ed9eba1), s)
+            a = d; d = c; c = b; b = t
+        }
+        a0 = md4_add(a0, a); b0 = md4_add(b0, b); c0 = md4_add(c0, c); d0 = md4_add(d0, d)
+        off += 64
+    }
+    let out: [u8; 16] = [0; 16]
+    let words: [u32; 4] = [a0, b0, c0, d0]
+    for i in 0..4u64 {
+        let w = words[i]
+        out[i * 4] = (w & 0xff).to_u8()
+        out[i * 4 + 1] = ((w >> 8) & 0xff).to_u8()
+        out[i * 4 + 2] = ((w >> 16) & 0xff).to_u8()
+        out[i * 4 + 3] = ((w >> 24) & 0xff).to_u8()
+    }
+    out
+}
+
+/// Windows NT Hash: MD4(UTF-16LE(password)).
+pub fn run_nthash(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("nthash expects UTF-8 password") }
+    let wide = encode_utf16(text, true)
+    let h = md4_bytes(wide)
+    std.bytes.of_str("${std.enc.hex_str_in(h, .Lower)}\n")
+}
+
+// === RIPEMD-160 ===
+priv fn rmd_f(j: u64, x: u32, y: u32, z: u32) -> u32 {
+    if j < 16 { x ^ y ^ z }
+    else if j < 32 { (x & y) | ((x ^ 0xffffffff) & z) }
+    else if j < 48 { (x | (y ^ 0xffffffff)) ^ z }
+    else if j < 64 { (x & z) | (y & (z ^ 0xffffffff)) }
+    else { x ^ (y | (z ^ 0xffffffff)) }
+}
+
+/// RIPEMD-160 digest (used in Bitcoin Hash160, PGP, legacy forensics).
+pub fn ripemd160_bytes(input: [u8]) -> [u8; 20] {
+    let bit_len = input.len() * 8
+    let pad = std.bytes.Bytes.with_capacity(input.len() + 72)
+    pad.push_bytes(input)
+    pad.push_byte(0x80)
+    while pad.len() % 64 != 56 { pad.push_byte(0) }
+    pad.push_u64_le(bit_len)
+    let data = pad.view_of()
+
+    let rl: [u64; 80] = [
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 7,4,13,1,10,6,15,3,12,0,9,5,2,14,11,8,
+        3,10,14,4,9,15,8,1,2,7,0,6,13,11,5,12, 1,9,11,10,0,8,12,4,13,3,7,15,14,5,6,2,
+        4,0,5,9,7,12,2,10,14,1,3,8,11,6,15,13,
+    ]
+    let rr: [u64; 80] = [
+        5,14,7,0,9,2,11,4,13,6,15,8,1,10,3,12, 6,11,3,7,0,13,5,10,14,15,8,12,4,9,1,2,
+        15,5,1,3,7,14,6,9,11,8,12,2,10,0,4,13, 8,6,4,1,3,11,15,0,5,12,2,13,9,7,10,14,
+        12,15,10,4,1,5,8,7,6,2,13,14,0,3,9,11,
+    ]
+    let sl: [u32; 80] = [
+        11,14,15,12,5,8,7,9,11,13,14,15,6,7,9,8, 7,6,8,13,11,9,7,15,7,12,15,9,11,7,13,12,
+        11,13,6,7,14,9,13,15,14,8,13,6,5,12,7,5, 11,12,14,15,14,15,9,8,9,14,5,6,8,6,5,12,
+        9,15,5,11,6,8,13,12,5,12,13,14,11,8,5,6,
+    ]
+    let sr: [u32; 80] = [
+        8,9,9,11,13,15,15,5,7,7,8,11,14,14,12,6, 9,13,15,7,12,8,9,11,7,7,12,7,6,15,13,11,
+        9,7,15,11,8,6,6,14,12,13,5,14,13,13,7,5, 15,5,8,11,14,14,6,14,6,9,12,9,12,5,15,8,
+        8,5,12,9,12,5,14,6,8,13,6,5,15,13,11,11,
+    ]
+    let kl: [u32; 5] = [0x00000000, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xa953fd4e]
+    let kr: [u32; 5] = [0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0x00000000]
+
+    let h0: u32 = 0x67452301
+    let h1: u32 = 0xefcdab89
+    let h2: u32 = 0x98badcfe
+    let h3: u32 = 0x10325476
+    let h4: u32 = 0xc3d2e1f0
+
+    let off: u64 = 0
+    while off < data.len() {
+        let x: [u32; 16] = [0; 16]
+        for i in 0..16u64 {
+            let p = off + i * 4
+            x[i] = data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
+        }
+        let al = h0; let bl = h1; let cl = h2; let dl = h3; let el = h4
+        let ar = h0; let br = h1; let cr = h2; let dr = h3; let er = h4
+        for j in 0..80u64 {
+            let t = md4_add(md4_rotl(md4_add(md4_add(al, rmd_f(j, bl, cl, dl)), md4_add(x[rl[j]], kl[j / 16])), sl[j]), el)
+            al = el; el = dl; dl = md4_rotl(cl, 10); cl = bl; bl = t
+            let tr = md4_add(md4_rotl(md4_add(md4_add(ar, rmd_f(79 - j, br, cr, dr)), md4_add(x[rr[j]], kr[j / 16])), sr[j]), er)
+            ar = er; er = dr; dr = md4_rotl(cr, 10); cr = br; br = tr
+        }
+        let t = md4_add(md4_add(h1, cl), dr)
+        h1 = md4_add(md4_add(h2, dl), er)
+        h2 = md4_add(md4_add(h3, el), ar)
+        h3 = md4_add(md4_add(h4, al), br)
+        h4 = md4_add(md4_add(h0, bl), cr)
+        h0 = t
+        off += 64
+    }
+    let out: [u8; 20] = [0; 20]
+    let words: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0..5u64 {
+        let w = words[i]
+        out[i * 4] = (w & 0xff).to_u8()
+        out[i * 4 + 1] = ((w >> 8) & 0xff).to_u8()
+        out[i * 4 + 2] = ((w >> 16) & 0xff).to_u8()
+        out[i * 4 + 3] = ((w >> 24) & 0xff).to_u8()
+    }
+    out
+}
+
+/// MurmurHash3 32-bit (x86_32).
+pub fn murmur3_32(data: [u8], seed: u32) -> u32 {
+    let c1: u32 = 0xcc9e2d51
+    let c2: u32 = 0x1b873593
+    let h = seed
+    let nblocks = data.len() / 4
+    for i in 0..nblocks {
+        let p = i * 4
+        let k = data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
+        k = ((k.to_u64() * c1.to_u64()) & 0xffffffff).to_u32()
+        k = md4_rotl(k, 15)
+        k = ((k.to_u64() * c2.to_u64()) & 0xffffffff).to_u32()
+        h ^= k
+        h = md4_rotl(h, 13)
+        h = md4_add(((h.to_u64() * 5) & 0xffffffff).to_u32(), 0xe6546b64)
+    }
+    let tail = nblocks * 4
+    let rem = data.len() & 3
+    let k1: u32 = 0
+    if rem >= 3 { k1 ^= data[tail + 2].to_u32() << 16 }
+    if rem >= 2 { k1 ^= data[tail + 1].to_u32() << 8 }
+    if rem >= 1 {
+        k1 ^= data[tail].to_u32()
+        k1 = ((k1.to_u64() * c1.to_u64()) & 0xffffffff).to_u32()
+        k1 = md4_rotl(k1, 15)
+        k1 = ((k1.to_u64() * c2.to_u64()) & 0xffffffff).to_u32()
+        h ^= k1
+    }
+    h ^= data.len().to_u32()
+    h ^= h >> 16
+    h = ((h.to_u64() * 0x85ebca6b) & 0xffffffff).to_u32()
+    h ^= h >> 13
+    h = ((h.to_u64() * 0xc2b2ae35) & 0xffffffff).to_u32()
+    h ^= h >> 16
+    h
+}
+
+/// Keccak-256 (Ethereum padding), MD4, RIPEMD-160, MurmurHash3, Luhn, TCP/IP & XOR checksums.
+pub fn run_extra_hash(input: [u8], algo: str, seed: u32) -> Vec<u8> fails { ChefError } {
+    match algo {
+        "keccak" | "keccak256" => std.bytes.of_str("${std.enc.hex_str_in(std.crypto.keccak256(input), .Lower)}\n"),
+        "md4" => std.bytes.of_str("${std.enc.hex_str_in(md4_bytes(input), .Lower)}\n"),
+        "nt" | "ntlm" | "nthash" => run_nthash(input)?,
+        "ripemd160" | "rmd160" => std.bytes.of_str("${std.enc.hex_str_in(ripemd160_bytes(input), .Lower)}\n"),
+        "murmur3" | "mmh3" => {
+            let h = murmur3_32(input, seed)
+            let b: [u8; 4] = [(h >> 24).to_u8(), (h >> 16).to_u8(), (h >> 8).to_u8(), h.to_u8()]
+            std.bytes.of_str("${std.enc.hex_str_in(b, .Lower)}\n")
+        }
+        "xorck" | "xor-checksum" => {
+            let x: u8 = 0
+            for i in 0..input.len() { x ^= input[i] }
+            std.bytes.of_str("${std.enc.hex_str_in([x], .Lower)}\n")
+        }
+        "tcpck" | "ipck" => {
+            let sum: u64 = 0
+            let i: u64 = 0
+            while i + 1 < input.len() {
+                sum += (input[i].to_u64() << 8) | input[i + 1].to_u64()
+                i += 2
+            }
+            if i < input.len() { sum += input[i].to_u64() << 8 }
+            while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+            let ck = (sum ^ 0xffff) & 0xffff
+            let b: [u8; 2] = [(ck >> 8).to_u8(), (ck & 0xff).to_u8()]
+            std.bytes.of_str("${std.enc.hex_str_in(b, .Lower)}\n")
+        }
+        "luhn" => {
+            let text = try { std.text.from_utf8_slice(input)?.trim() } catch { std.Malformed { .. } => fail chef_err("luhn expects ASCII digits") }
+            let digits: Vec<u64> = []
+            for i in 0..text.len() {
+                let c = text.byte(i)
+                if c >= '0' && c <= '9' { digits.push((c - '0').to_u64()) }
+                else if c != ' ' && c != '-' { fail chef_err("invalid Luhn digit at byte $i") }
+            }
+            if digits.len() == 0 { fail chef_err("no digits found for Luhn check") }
+            let sum: u64 = 0
+            let dbl = false
+            let i = digits.len()
+            while i > 0 {
+                i -= 1
+                let v = digits[i]
+                if dbl {
+                    v *= 2
+                    if v > 9 { v -= 9 }
+                }
+                sum += v
+                dbl = !dbl
+            }
+            let valid = (sum % 10) == 0
+            let vs = if valid { "true" } else { "false" }
+            // Check digit if appending one
+            let s2: u64 = 0
+            let dbl2 = true
+            let j = digits.len()
+            while j > 0 {
+                j -= 1
+                let v = digits[j]
+                if dbl2 { v *= 2; if v > 9 { v -= 9 } }
+                s2 += v
+                dbl2 = !dbl2
+            }
+            let cd = (10 - (s2 % 10)) % 10
+            std.bytes.of_str("valid: $vs\ncheck_digit: $cd\n")
+        }
+        _ => fail usage_err("unknown extra hash '$algo'"),
+    }
+}
+
+/// Parses a bcrypt modular crypt string into version, cost, salt, and hash.
+pub fn run_bcrypt_parse(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("bcrypt-parse expects UTF-8") }).trim()
+    let parts = raw.split("$")
+    if parts.len() != 4 || !parts[0].is_empty() || parts[3].len() < 22 {
+        fail chef_err("invalid bcrypt hash format (expected $2a$10$<22-char-salt><31-char-hash>)")
+    }
+    let ver = parts[1]
+    let cost = parts[2]
+    let body = parts[3]
+    let salt = body[0..22]
+    let hash_part = body[22..body.len()]
+    std.bytes.of_str("version: $$$ver\ncost:    $cost\nsalt:    $salt\nhash:    $hash_part\n")
+}

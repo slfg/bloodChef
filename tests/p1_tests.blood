@@ -1,0 +1,120 @@
+namespace bloodchef
+
+test "p1 encodings roundtrip (b45, b62, b92, bech32, cobs, hexcontent, caret, float, normuni)" {
+    let b45 = run_b45(b"Hello!!", B45Options {})?
+    assert std.text.from_utf8_slice(b45)? == "%69 VD92EX0"
+    assert std.text.from_utf8(run_b45(b45, B45Options { decode: true })?)? == "Hello!!"
+
+    let b62 = run_b62([0, 1, 2, 3], B62Options {})?
+    assert run_b62(b62, B62Options { decode: true })?.view_of().eq([0, 1, 2, 3])
+
+    let b92 = run_b92(b"BloodChef 2026!", B92Options {})?
+    assert std.text.from_utf8(run_b92(b92, B92Options { decode: true })?)? == "BloodChef 2026!"
+
+    let bech = run_bech32(b"hello", Bech32Options { hrp: "bc" })?
+    assert run_bech32(bech, Bech32Options { decode: true })?.view_of().eq(b"hello")
+
+    let cobs = run_cobs([1, 0, 2, 3, 0, 0, 4], CobsOptions {})?
+    assert run_cobs(cobs, CobsOptions { decode: true })?.view_of().eq([1, 0, 2, 3, 0, 0, 4])
+
+    let hc = run_hex_content([0x41, 0x00, 0xff, 0x42], HexContentOptions {})?
+    assert std.text.from_utf8_slice(hc)? == "A|00 FF|B"
+    assert run_hex_content(hc, HexContentOptions { decode: true })?.view_of().eq([0x41, 0x00, 0xff, 0x42])
+
+    assert run_caret(b"^M^I").view_of().eq([13, 9])
+
+    let fb = run_float(b"1.5", FloatOptions { decode: true })?
+    assert std.text.from_utf8(run_float(fb, FloatOptions {})?)?.starts_with("1.5")
+
+    assert std.text.from_utf8(run_normuni(std.bytes.of_str("“hi”\u{200b}Ａ"))?)? == "\"hi\"A"
+}
+
+test "p1 bitwise, utils, classic ciphers, and aes modes" {
+    assert run_bitop([0xff, 0x0f], BitOpOptions { kind: .Not })?.view_of().eq([0x00, 0xf0])
+    assert run_bitop([0x0f], BitOpOptions { kind: .And, key: "03" })?.view_of().eq([0x03])
+    assert std.text.from_utf8(run_bytes_op(b"abcd", BytesOpOptions { mode: .Reverse })?)? == "dcba"
+    assert std.text.from_utf8(run_replace(b"a-b-c", ReplaceOptions { find: "-", replace: ":" })?)? == "a:b:c"
+    assert std.text.from_utf8(run_dist(b"this is a test", DistOptions { mode: .Hamming, other: "wokka wokka!!!" })?)? == "37\n"
+    assert std.text.from_utf8(run_dist(b"kitten", DistOptions { mode: .Levenshtein, other: "sitting" })?)? == "3\n"
+    assert std.text.from_utf8(run_perms(b"0755")?)? == "rwxr-xr-x\n"
+    assert std.text.from_utf8(run_perms(b"rwxr-xr-x")?)? == "0755\n"
+    assert std.text.from_utf8(run_objectid(b"507f1f77bcf86cd799439011")?)?.contains("2012-10-17T")
+    assert std.text.from_utf8(run_color(b"#ff0000")?)?.contains("rgb(255, 0, 0)")
+
+    let m = run_morse(b"SOS", MorseOptions {})
+    assert std.text.from_utf8_slice(m)? == "... --- ..."
+    assert std.text.from_utf8(run_morse(m, MorseOptions { decode: true }))? == "SOS"
+    assert std.text.from_utf8(run_rot47(run_rot47(b"Hi! 42", Rot47Options {}), Rot47Options {}))? == "Hi! 42"
+    assert std.text.from_utf8(run_atbash(b"abcXYZ"))? == "zyxCBA"
+    let rf = run_railfence(b"WEAREDISCOVEREDFLEEATONCE", RailFenceOptions { rails: 3 })?
+    assert std.text.from_utf8_slice(rf)? == "WECRLTEERDSOEEFEAOCAIVDEN"
+    assert std.text.from_utf8(run_railfence(rf, RailFenceOptions { decode: true, rails: 3 })?)? == "WEAREDISCOVEREDFLEEATONCE"
+    let ctx = run_ctx1(b"secret", Ctx1Options {})?
+    assert std.text.from_utf8(run_ctx1(ctx, Ctx1Options { decode: true })?)? == "secret"
+
+    // TEA / XTEA / XXTEA roundtrips
+    let key16 = "000102030405060708090a0b0c0d0e0f"
+    let t_ct = run_tea(b"12345678", TeaOptions { variant: .Tea, key: key16.clone() })?
+    assert std.text.from_utf8(run_tea(t_ct, TeaOptions { variant: .Tea, decrypt: true, key: key16.clone() })?)? == "12345678"
+    let xt_ct = run_tea(b"12345678", TeaOptions { variant: .Xtea, key: key16.clone() })?
+    assert std.text.from_utf8(run_tea(xt_ct, TeaOptions { variant: .Xtea, decrypt: true, key: key16.clone() })?)? == "12345678"
+    let xxt_ct = run_tea(b"12345678", TeaOptions { variant: .Xxtea, key: key16.clone() })?
+    assert std.text.from_utf8(run_tea(xxt_ct, TeaOptions { variant: .Xxtea, decrypt: true, key: key16 })?)? == "12345678"
+
+    // Pure-Blood AES-CBC, CTR, ECB, and Key Wrap roundtrips
+    let k = from_hex(b"000102030405060708090a0b0c0d0e0f", HexDecodeOptions {})?
+    let iv = from_hex(b"101112131415161718191a1b1c1d1e1f", HexDecodeOptions {})?
+    let cbc = run_aes_mode(b"bloodchef cbc mode test", k, iv, "cbc", false)?
+    assert std.text.from_utf8(run_aes_mode(cbc, k, iv, "cbc", true)?)? == "bloodchef cbc mode test"
+    let ctr = run_aes_mode(b"bloodchef ctr", k, iv, "ctr", false)?
+    assert std.text.from_utf8(run_aes_mode(ctr, k, iv, "ctr", true)?)? == "bloodchef ctr"
+    let kw = run_aes_mode(k, k, [], "kw", false)?
+    assert run_aes_mode(kw, k, [], "kw", true)?.view_of().eq(k)
+}
+
+test "p1 hashes, net, pki, forensics, flow, and data formats" {
+    // MD4("") = 31d6cfe0d16ae931b73c59d7e0c089c0
+    assert std.text.from_utf8(run_extra_hash(b"", "md4", 0)?)? == "31d6cfe0d16ae931b73c59d7e0c089c0\n"
+    // RIPEMD-160("") = 9c1185a5c5e9fc54612808977ee8f548b2258d31
+    assert std.text.from_utf8(run_extra_hash(b"", "ripemd160", 0)?)? == "9c1185a5c5e9fc54612808977ee8f548b2258d31\n"
+    // Luhn check
+    assert std.text.from_utf8(run_extra_hash(b"79927398713", "luhn", 0)?)?.contains("valid: true")
+
+    // Net
+    assert std.text.from_utf8(run_strip_http(b"HTTP/1.1 200 OK\r\nHost: a\r\n\r\nbody")?)? == "body"
+    assert std.text.from_utf8(run_dechunk(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")?)? == "hello world"
+    assert std.text.from_utf8(run_mac_fmt(b"aa:bb:cc:dd:ee:ff", "cisco")?)? == "aabb.ccdd.eeff\n"
+    let nb = run_netbios(b"TEST", false)?
+    assert std.text.from_utf8(run_netbios(nb, true)?)? == "TEST\n"
+
+    // OID roundtrip
+    let oid_h = run_oid(b"1.2.840.113549.1.1.11", false)?
+    assert std.text.from_utf8(run_oid(oid_h, true)?)?.contains("sha256WithRSAEncryption")
+
+    // TOTP RFC 6238 vector (secret = "12345678901234567890" base32 = GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ, t=59 => 287082)
+    assert std.text.from_utf8(run_totp(b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59, 30, 6)?)? == "287082\n"
+
+    // De Bruijn cyclic pattern offset
+    let pat = run_debruijn([], 128, false)?
+    let off = run_debruijn(pat[20..24], 128, true)?
+    assert std.text.from_utf8(off)? == "20\n"
+
+    // PHP deserialize & HTML to text & strip ANSI
+    assert std.text.from_utf8(run_php_deserialize(b"a:1:{s:1:\"a\";i:42;}")?)? == "{\"a\":42}\n"
+    assert std.text.from_utf8(run_strip_html(b"<b>hi</b> &amp; bye", true))? == "hi & bye"
+    assert std.text.from_utf8(run_strip_ansi(b"\x1b[31mred\x1b[0m"))? == "red"
+
+    // Format converters
+    assert std.text.from_utf8(run_csv_to_json(b"a,b\n1,2\n", false)?)? == "[{\"a\":\"1\",\"b\":\"2\"}]\n"
+    assert std.text.from_utf8(run_yaml_to_json(b"a: 1\nb: true\n")?)? == "{\"a\":1,\"b\":true}\n"
+    assert std.text.from_utf8(run_md(b"# Hi\n")?)?.contains("<h1")
+    assert std.text.from_utf8(run_xml_beautify(b"<a><b>hi</b></a>")?)?.contains("  <b>")
+
+    // Flow control: Fork & Subsection
+    provide { std.sys.Random.Fixed } {
+        let forked = run_fork(b"hi\nbye", "hex", "\n")?
+        assert std.text.from_utf8(forked)? == "6869\n627965"
+        let sub = run_subsection(b"id=[ab] ok", "[a-z]{2}", "hex")?
+        assert std.text.from_utf8(sub)? == "6964=[6162] 6f6b"
+    }
+}

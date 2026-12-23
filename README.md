@@ -46,7 +46,7 @@ bloodchef --version
 ## Layout
 
 ```text
-package.blood         Package manifest (deps: regex, binfmt, trie)
+package.blood         Package manifest (deps: regex, binfmt, trie, tar, zip, lz4, xz, proto, cbor, csv, msgpack, yaml, xml, md, ansi)
 src/
   main.blood          CLI entry point and file/stdio I/O
   cli.blood           Flag parser, alias mapping, and help text
@@ -57,14 +57,49 @@ src/
     base64.blood      Base64 encode/decode
     base32.blood      Base32 / Base32hex encode/decode
     base58.blood      Base58 / Base58Check encode/decode (Bitcoin, Flickr, Ripple)
+    base85.blood      Ascii85, Z85, and RFC 1924 Base85 encode/decode
+    base.blood        Arbitrary-precision radix conversion (bases 2..=36)
     binary.blood      Binary, octal, and decimal byte encoding/decoding
     html.blood        HTML entity encode/decode (named, decimal, hex)
+    qp.blood          Quoted-Printable & RFC 2047 Q-encoding
     escape.blood      String escape/unescape (\n, \xHH, \uHHHH, \u{...}, octal)
+    endian.blood      Byte-order word swapping (16/32/64-bit)
+    tlv.blood         Binary TLV stream parser
+    json_op.blood     JSON beautify and minify (std.json)
     xor.blood         Repeating-key XOR + single-/multi-byte brute force
     rc4.blood         RC4 / RC4-drop[N] stream cipher (analysis/CTF only)
+    stream_crypto.blood ChaCha20, ChaCha20-Poly1305, and Salsa20
+    kdf.blood         PBKDF2, HKDF, and OpenSSL EVP_BytesToKey
+    vigenere.blood    Vigenère encode/decode + IoC/chi-square brute force
+    stats.blood       IoC, chi-square, byte & bigram frequency analysis
     rot.blood         ROT/Caesar, byte ADD/SUB, and bit ROL/ROR
     aes.blood         AES-128/256-GCM encrypt/decrypt
     zlib.blood        zlib, gzip, and raw DEFLATE compress/decompress
+    bzip2.blood       Pure-Blood Bzip2 decompressor (BZh1..9)
+    compress_extra.blood LZ4 (pkg/lz4) and XZ/LZMA2 (pkg/xz)
+    archives.blood    TAR (pkg/tar) and ZIP (pkg/zip) create/list/extract
+    pem_asn1.blood    PEM encode/decode and recursive ASN.1 BER/DER parser
+    x509.blood        X.509 certificate parser (PEM/DER/hex)
+    proto_op.blood    Protobuf wire-format decoder (pkg/proto) and LEB128/ZigZag varint
+    extract.blood     IOC extractors (IPs, URLs, domains, emails, hashes, MACs, paths)
+    carve.blood       Embedded file signature scanner and carver
+    auto_magic.blood  Heuristic CyberChef Magic auto-decoder
+    p1_encodings.blood Base45/62/92, Bech32/m, COBS, Hex Content, Caret, Float, text enc, Unicode norm
+    p1_bitwise.blood  Byte-level AND, OR, NOT, SHL, SHR
+    p1_utils.blood    Take/drop/nth, strip-nulls, rev, replace/count, distances, perms, ObjectID, color
+    p1_classic.blood  Morse, ROT47 (+ brute), Atbash, A1Z26, Rail Fence, CTX1
+    p1_crypto_ext.blood TEA, XTEA, XXTEA, XSalsa20, Flask session decode
+    p1_aes_modes.blood AES-128/192/256 ECB, CBC, CTR, and RFC 3394 Key Wrap/Unwrap
+    p1_hashes.blood   Keccak-256, MD4, NT Hash, RIPEMD-160, MurmurHash3, Luhn, TCP/IP & XOR checksum, bcrypt parse
+    p1_net.blood      HTTP strip/dechunk, Eth/IPv4/TCP/UDP/TLS/JA3, MAC, NetBIOS, UA, IP grouping
+    p1_pki_ext.blood  OID hex, X.509 bundle, SPKI pubkey, SSH key, CSR, dates/delta
+    p1_compress_ext.blood Windows LZNT1, plain XPRESS LZ77, and LZString decompress
+    p1_forensics.blood HTML/ANSI strip, EXIF/ID3, UUID, De Bruijn, TOTP, JS beautify, PHP unserialize, Fork, Subsection
+    p1_datafmt.blood  Markdown, XML beautify, CSV/YAML/CBOR/MessagePack to JSON (Blood pkgs)
+    p1w2_formats.blood JSON-to-CSV/YAML, CBOR/MessagePack encoders, BSON decode, JPath
+    p1w2_net_pki.blood JA4, IPv6 transition, Protobuf encode, MIME decode, CRL, JWK, time translate
+    p1w2_crypto.blood Fernet, DES, 3DES, Blowfish, and Microsoft Script Decoder (.vbe/.jse)
+    p1w2_comp_hash.blood SSDEEP fuzzy hash/compare and pure-Blood Bzip2 compressor
     hash.blood        Digests, checksums, HMAC-SHA*, and hash identification
     url.blood         URL percent encode/decode, URL parser, and IDNA/punycode
     net.blood         Defang/refang and IP/CIDR inspection (pkg/trie)
@@ -92,23 +127,46 @@ bloodchef "<op> | <op> ..." [-i TEXT | -f FILE] [-o FILE] [-v]
 | Encoding | `b64` | `-d`, `--url`, `--no-pad`, `-w N`, `--strict` |
 | Encoding | `b32` | `-d`, `--hex`, `--no-pad` |
 | Encoding | `b58` | `-d`, `--flickr` \| `--ripple`, `--check`, `--strict` |
+| Encoding | `b85` | `-d`, `--z85` \| `--rfc1924`, `--wrap` |
+| Encoding | `base` | `--from N`, `--to M`, `--bytes [-d]`, `-u` |
 | Encoding | `bin` | `-d`, `--oct` \| `--dec`, `-s SEP`, `-w N` (aliases: `binary`, `oct`, `charcode`) |
 | Encoding | `html` | `-d`, `--all`, `--hex` |
+| Encoding | `qp` | `-d`, `--header` |
 | Encoding | `escape` | `-d`, `--all`, `--json-safe` (alias: `unescape`) |
+| Data | `endian` | `-w N`, `--pad` |
+| Data | `tlv` | `-t N`, `-l N`, `--le`, `--json` |
+| Data | `json` | `-m` (minify), `--indent N` |
 | Crypto | `xor` | `-k KEY [--kf fmt] [--null]` or `-B [--key-len N] [--top N] [--crib STR] [--raw \| --json]` |
 | Crypto | `rc4` | `-d`, `-k KEY`, `--kf hex\|utf8\|b64`, `--drop N` *(legacy/CTF only)* |
+| Crypto | `chacha` | `-d`, `-k KEY`, `--kf fmt`, `--nonce HEX`, `--counter N`, `--salsa`, `--aead [--aad S]` |
+| Crypto | `kdf` | `[pbkdf2\|hkdf\|evp]`, `--algo A`, `-s SALT [--sf fmt]`, `--info S`, `-c N`, `--len N`, `--raw \| --json` |
+| Crypto | `vig` | `-d`, `-k KEY` \| `-B [--max-len N] [--json]` |
 | Crypto | `rot` | `-d`, `-n N`, `--byte` \| `--rol` \| `--ror`, `--all` |
 | Crypto | `aes` | `-d`, `-k KEY`, `--kf hex\|utf8\|b64`, `--iv HEX`, `--aad TEXT` |
 | Packing | `zlib` | `-d`, `-m zlib\|gzip\|raw` (64 MiB safety cap) |
+| Packing | `bzip2` | Decompress `BZh1..9` (64 MiB safety cap) |
+| Packing | `lz4` | `-d` \| `-c`, `--block` (`pkg/lz4`) |
+| Packing | `xz` | `-d` \| `-c` (`pkg/xz`) |
+| Archives | `tar` | `-c --name P` \| `-x P` \| `--idx N`, `--json` (`pkg/tar`) |
+| Archives | `zip` | `-c --name P [--store]` \| `-x P` \| `--idx N`, `--json` (`pkg/zip`) |
 | Hashing | `hash` | `[ALGO \| all]` (`md5`, `sha1`, `sha256`, `sha384`, `sha512`, `sha3-224/256/512`, `shake128/256`, `blake2b/s`, `blake3`, `xxh64`, `crc32/c`, `adler32`, `fnv1a/32`), `-u`, `-k KEY [--kf fmt]`, `--len N`, `--id` |
 | Network | `url` | `-d`, `--form`, `--parse`, `--puny`, `--json` |
 | Network | `defang` | `-d` (refang) |
 | Network | `ip` | `--contains IP`, `--json` |
 | Network | `jwt` | `--json` (decode-only; does not verify signature) |
+| PKI | `pem` | `-d --label TYPE`, `--hex` |
+| PKI | `asn1` | `--hex`, `--depth N` (BER/DER recursive parser + OID names) |
+| PKI | `x509` | `--json` (PEM/DER/hex X.509 certificate inspector) |
+| Binary | `proto` | `--hex`, `--depth N`, `--json` (`pkg/proto` schemaless decoder) |
+| Binary | `varint` | `-d`, `--zigzag`, `--raw` (LEB128/Protobuf varint) |
 | Forensics | `magic` | `--json` (signatures, entropy, and `pkg/binfmt` binary headers) |
+| Forensics | `auto` | `--depth N`, `--top N`, `--raw \| --json` (CyberChef Magic auto-decoder) |
+| Forensics | `carve` | `-x IDX`, `--json` (scan & extract embedded files) |
+| Forensics | `extract` | `[ips\|urls\|domains\|emails\|hashes\|macs\|paths\|all]`, `-u`, `--count`, `--defang`, `--json` |
 | Forensics | `hexdump` | `-d`, `-w N`, `-n LEN`, `--skip OFF` |
 | Forensics | `strings` | `-n MIN`, `--enc ascii\|utf16le\|utf16be\|all`, `--offsets`, `--null` |
 | Forensics | `time` | `-u auto\|s\|ms\|us\|ns\|filetime` (also parses RFC 3339 / ISO dates) |
+| Analysis | `stats` | `--mode all\|ioc\|chi\|freq`, `--top N`, `--no-bigrams`, `--json` (aliases: `ioc`, `chi`, `freq`) |
 | Analysis | `regex` | `<PAT>` (or `-p PAT`), `--icase`, `-m`, `--dotall`, `-w`, `--longest`, `--bytes`, `--sep S`, `--caps` \| `--both` \| `--spans` \| `--count` \| `--hl` \| `--json` |
 | Analysis | `entropy` | `-r` \| `--json` \| `--table`, `-H`, `-b N`, `-p N` |
 

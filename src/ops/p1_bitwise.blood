@@ -1,0 +1,44 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum BitOpKind {
+    And
+    Or
+    Not
+    Shl
+    Shr
+}
+
+pub struct BitOpOptions {
+    pub kind: BitOpKind = .And
+    pub key: str = ""
+    pub key_format: KeyFormat = .Hex
+    pub shift: u64 = 1
+}
+
+/// Byte-level AND, OR, NOT, SHL, and SHR operations.
+pub fn run_bitop(input: [u8], opts: BitOpOptions) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    match opts.kind {
+        .Not => {
+            for i in 0..input.len() { out.push_byte(input[i] ^ 0xff) }
+        }
+        .Shl => {
+            let s = opts.shift & 7
+            for i in 0..input.len() { out.push_byte(input[i] << s.to_u8()) }
+        }
+        .Shr => {
+            let s = opts.shift & 7
+            for i in 0..input.len() { out.push_byte(input[i] >> s.to_u8()) }
+        }
+        .And => {
+            let key = decode_key_any(opts.key, opts.key_format, "and")?
+            for i in 0..input.len() { out.push_byte(input[i] & key[i % key.len()]) }
+        }
+        .Or => {
+            let key = decode_key_any(opts.key, opts.key_format, "or")?
+            for i in 0..input.len() { out.push_byte(input[i] | key[i % key.len()]) }
+        }
+    }
+    out.into_vec()
+}

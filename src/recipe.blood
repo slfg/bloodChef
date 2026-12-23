@@ -7,18 +7,125 @@ pub enum Op {
     FromBase64 { opts: Base64Options }
     Base32 { opts: Base32Options }
     Base58 { opts: Base58Options }
+    Base85 { opts: Base85Options }
+    Base { opts: BaseOptions }
     Binary { opts: BinaryOptions }
     Html { opts: HtmlOptions }
+    Qp { opts: QpOptions }
     Escape { opts: EscapeOptions }
+    Endian { opts: EndianOptions }
+    Tlv { opts: TlvOptions }
+    Json { opts: JsonOpOptions }
     Url { opts: UrlOptions }
     Defang { opts: DefangOptions }
     Ip { opts: IpOptions }
     Jwt { opts: JwtOptions }
+    Pem { opts: PemOptions }
+    Asn1 { opts: Asn1Options }
+    X509 { opts: X509Options }
+    Proto { opts: ProtoOptions }
+    Varint { opts: VarintOptions }
     Xor { opts: XorOptions }
     Rc4 { opts: Rc4Options }
+    StreamCrypto { opts: StreamCryptoOptions }
+    Kdf { opts: KdfOptions }
+    Vigenere { opts: VigenereOptions }
+    Stats { opts: StatsOptions }
     Rot { opts: RotOptions }
     Aes { opts: AesOptions }
     Zlib { opts: ZlibOptions }
+    Bzip2 { compress: bool }
+    Lz4 { opts: Lz4Options }
+    Xz { opts: XzOptions }
+    Tar { opts: ArchiveOptions }
+    Zip { opts: ArchiveOptions }
+    Carve { opts: CarveOptions }
+    Extract { opts: ExtractOptions }
+    Auto { opts: AutoOptions }
+    B45 { opts: B45Options }
+    B62 { opts: B62Options }
+    B92 { opts: B92Options }
+    Bech32 { opts: Bech32Options }
+    Cobs { opts: CobsOptions }
+    HexContent { opts: HexContentOptions }
+    Caret
+    Float { opts: FloatOptions }
+    B64Offsets
+    TextEnc { opts: TextEncOptions }
+    NormUni
+    BitOp { opts: BitOpOptions }
+    BytesOp { opts: BytesOpOptions }
+    Replace { opts: ReplaceOptions }
+    Dist { opts: DistOptions }
+    Perms
+    ObjectId
+    Color
+    Morse { opts: MorseOptions }
+    Rot47 { opts: Rot47Options }
+    Atbash
+    A1z26 { opts: A1z26Options }
+    RailFence { opts: RailFenceOptions }
+    Ctx1 { opts: Ctx1Options }
+    Tea { opts: TeaOptions }
+    FlaskDecode
+    ExtraHash { algo: str, seed: u32 }
+    BcryptParse
+    StripHttp
+    Dechunk
+    Pkt { mode: PktMode }
+    MacFmt { sep: str }
+    Netbios { decode: bool }
+    Ua
+    IpGroup { prefix: u64 }
+    Oid { decode: bool }
+    X509Bundle { json: bool }
+    PubKeyFromCert
+    SshKey
+    Csr
+    Dates { other: str }
+    Lznt1
+    Xpress
+    LzString { b64: bool }
+    StripHtml { decode_entities: bool }
+    RemoveExif
+    ExtractExif
+    ExtractId3
+    Uuid { generate: bool }
+    DeBruijn { len: u64, find: bool }
+    Totp { ts: u64, period: u64, digits: u64 }
+    JsBeautify
+    PhpDeserialize
+    Fork { sub: str, delim: str }
+    Subsection { pat: str, sub: str }
+    StripAnsi
+    Md
+    XmlBeautify
+    Csv2Json { tsv: bool }
+    CborDecode
+    MsgpackDecode
+    Yaml2Json
+    Json2Csv
+    Json2Yaml
+    CborEncode
+    MsgpackEncode
+    BsonDecode
+    Jpath { expr: str }
+    Ja4
+    Ipv6Trans
+    ProtoEncode
+    MimeDecode
+    Crl
+    Jwk { to_pem: bool }
+    Tfmt { fmt: str }
+    Xsalsa20 { key: str, key_format: KeyFormat, nonce_hex: str }
+    Fernet { key: str, key_format: KeyFormat, iv_hex: str, ts: u64, decrypt: bool }
+    Des { key: str, key_format: KeyFormat, iv_hex: str, triple: bool, cbc: bool, decrypt: bool, no_pad: bool }
+    Blowfish { key: str, key_format: KeyFormat, iv_hex: str, cbc: bool, decrypt: bool, no_pad: bool }
+    VbeDecode
+    Ssdeep
+    SsdeepCmp { other: str }
+    Comment
+    Merge
     Strings { opts: StringsOptions }
     Hexdump { opts: HexdumpOptions }
     Magic { opts: MagicOptions }
@@ -41,18 +148,150 @@ pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random } fails {
         .FromBase64(opts) => from_base64(input, opts)?,
         .Base32(opts) => run_base32(input, opts)?,
         .Base58(opts) => run_base58(input, opts)?,
+        .Base85(opts) => run_base85(input, opts)?,
+        .Base(opts) => run_base(input, opts)?,
         .Binary(opts) => run_binary(input, opts)?,
         .Html(opts) => run_html(input, opts),
+        .Qp(opts) => run_qp(input, opts),
         .Escape(opts) => run_escape(input, opts)?,
+        .Endian(opts) => run_endian(input, opts)?,
+        .Tlv(opts) => run_tlv(input, opts)?,
+        .Json(opts) => run_json(input, opts)?,
         .Url(opts) => run_url(input, opts)?,
         .Defang(opts) => run_defang(input, opts)?,
         .Ip(opts) => run_ip(input, opts)?,
         .Jwt(opts) => run_jwt(input, opts)?,
+        .Pem(opts) => run_pem(input, opts)?,
+        .Asn1(opts) => run_asn1(input, opts)?,
+        .X509(opts) => run_x509(input, opts)?,
+        .Proto(opts) => run_proto(input, opts)?,
+        .Varint(opts) => run_varint(input, opts)?,
         .Xor(opts) => run_xor(input, opts)?,
         .Rc4(opts) => run_rc4(input, opts)?,
+        .StreamCrypto(opts) => run_stream_crypto(input, opts)?,
+        .Kdf(opts) => run_kdf(input, opts)?,
+        .Vigenere(opts) => run_vigenere(input, opts)?,
+        .Stats(opts) => run_stats(input, opts),
         .Rot(opts) => run_rot(input, opts),
         .Aes(opts) => run_aes(input, opts)?,
         .Zlib(opts) => run_zlib(input, opts)?,
+        .Bzip2 { compress } => if compress { run_bzip2_compress(input) } else { run_bzip2_decompress(input)? },
+        .Lz4(opts) => run_lz4(input, opts)?,
+        .Xz(opts) => run_xz(input, opts)?,
+        .Tar(opts) => run_tar(input, opts)?,
+        .Zip(opts) => run_zip(input, opts)?,
+        .Carve(opts) => run_carve(input, opts)?,
+        .Extract(opts) => run_extract(input, opts)?,
+        .Auto(opts) => run_auto(input, opts)?,
+        .B45(opts) => run_b45(input, opts)?,
+        .B62(opts) => run_b62(input, opts)?,
+        .B92(opts) => run_b92(input, opts)?,
+        .Bech32(opts) => run_bech32(input, opts)?,
+        .Cobs(opts) => run_cobs(input, opts)?,
+        .HexContent(opts) => run_hex_content(input, opts)?,
+        .Caret => run_caret(input),
+        .Float(opts) => run_float(input, opts)?,
+        .B64Offsets => run_b64_offsets(input),
+        .TextEnc(opts) => run_textenc(input, opts)?,
+        .NormUni => run_normuni(input)?,
+        .BitOp(opts) => run_bitop(input, opts)?,
+        .BytesOp(opts) => run_bytes_op(input, opts)?,
+        .Replace(opts) => run_replace(input, opts)?,
+        .Dist(opts) => run_dist(input, opts)?,
+        .Perms => run_perms(input)?,
+        .ObjectId => run_objectid(input)?,
+        .Color => run_color(input)?,
+        .Morse(opts) => run_morse(input, opts),
+        .Rot47(opts) => run_rot47(input, opts),
+        .Atbash => run_atbash(input),
+        .A1z26(opts) => run_a1z26(input, opts)?,
+        .RailFence(opts) => run_railfence(input, opts)?,
+        .Ctx1(opts) => run_ctx1(input, opts)?,
+        .Tea(opts) => run_tea(input, opts)?,
+        .FlaskDecode => run_flask_decode(input)?,
+        .ExtraHash { algo, seed } => run_extra_hash(input, algo, seed)?,
+        .BcryptParse => run_bcrypt_parse(input)?,
+        .StripHttp => run_strip_http(input)?,
+        .Dechunk => run_dechunk(input)?,
+        .Pkt { mode } => run_pkt(input, mode)?,
+        .MacFmt { sep } => run_mac_fmt(input, sep)?,
+        .Netbios { decode } => run_netbios(input, decode)?,
+        .Ua => run_ua(input)?,
+        .IpGroup { prefix } => run_ip_group(input, prefix)?,
+        .Oid { decode } => run_oid(input, decode)?,
+        .X509Bundle { json } => run_x509_bundle(input, json)?,
+        .PubKeyFromCert => run_pubkey_from_cert(input)?,
+        .SshKey => run_ssh_key(input)?,
+        .Csr => run_csr(input)?,
+        .Dates { other } => run_dates(input, other)?,
+        .Lznt1 => run_lznt1_decompress(input)?,
+        .Xpress => run_xpress_decompress(input)?,
+        .LzString { b64 } => run_lzstring_decompress(input, b64)?,
+        .StripHtml { decode_entities } => run_strip_html(input, decode_entities),
+        .RemoveExif => run_remove_exif(input)?,
+        .ExtractExif => run_extract_exif(input)?,
+        .ExtractId3 => run_extract_id3(input),
+        .Uuid { generate } => run_uuid(input, generate)?,
+        .DeBruijn { len, find } => run_debruijn(input, len, find)?,
+        .Totp { ts, period, digits } => run_totp(input, ts, period, digits)?,
+        .JsBeautify => run_js_beautify(input),
+        .PhpDeserialize => run_php_deserialize(input)?,
+        .Fork { sub, delim } => run_fork(input, sub, delim)?,
+        .Subsection { pat, sub } => run_subsection(input, pat, sub)?,
+        .StripAnsi => run_strip_ansi(input),
+        .Md => run_md(input)?,
+        .XmlBeautify => run_xml_beautify(input)?,
+        .Csv2Json { tsv } => run_csv_to_json(input, tsv)?,
+        .CborDecode => run_cbor_decode(input)?,
+        .MsgpackDecode => run_msgpack_decode(input)?,
+        .Yaml2Json => run_yaml_to_json(input)?,
+        .Json2Csv => run_json_to_csv(input)?,
+        .Json2Yaml => run_json_to_yaml(input)?,
+        .CborEncode => run_cbor_encode(input)?,
+        .MsgpackEncode => run_msgpack_encode(input)?,
+        .BsonDecode => run_bson_decode(input)?,
+        .Jpath { expr } => run_jpath(input, expr)?,
+        .Ja4 => run_ja4(input)?,
+        .Ipv6Trans => run_ipv6_transition(input)?,
+        .ProtoEncode => run_proto_encode(input)?,
+        .MimeDecode => run_mime_decode(input)?,
+        .Crl => run_crl(input)?,
+        .Jwk { to_pem } => run_jwk(input, to_pem)?,
+        .Tfmt { fmt } => run_tfmt(input, fmt)?,
+        .Xsalsa20 { key, key_format, nonce_hex } => {
+            let kr = decode_key_any(key, key_format, "xsalsa20")?
+            let nr = from_hex(nonce_hex, HexDecodeOptions { delimiter: .Auto })?
+            run_xsalsa20(input, kr, nr)?
+        }
+        .Fernet { key, key_format, iv_hex, ts, decrypt } => {
+            let kr = decode_key_any(key, key_format, "fernet")?
+            let ir: Vec<u8> = if iv_hex.is_empty() { [] } else { from_hex(iv_hex, HexDecodeOptions { delimiter: .Auto })? }
+            run_fernet(input, kr, ir, ts, decrypt)?
+        }
+        .Des { key, key_format, iv_hex, triple, cbc, decrypt, no_pad } => {
+            let kr = decode_key_any(key, key_format, "des")?
+            let ir: Vec<u8> = if iv_hex.is_empty() { [] } else { from_hex(iv_hex, HexDecodeOptions { delimiter: .Auto })? }
+            run_des(input, kr, ir, BlockCipherFlags { triple, cbc, decrypt, no_pad })?
+        }
+        .Blowfish { key, key_format, iv_hex, cbc, decrypt, no_pad } => {
+            let kr = decode_key_any(key, key_format, "blowfish")?
+            let ir: Vec<u8> = if iv_hex.is_empty() { [] } else { from_hex(iv_hex, HexDecodeOptions { delimiter: .Auto })? }
+            run_blowfish(input, kr, ir, BlockCipherFlags { cbc, decrypt, no_pad })?
+        }
+        .VbeDecode => run_vbe_decode(input)?,
+        .Ssdeep => run_ssdeep(input),
+        .SsdeepCmp { other } => run_ssdeep_compare(input, other)?,
+        .Comment => {
+            let v: Vec<u8> = []; for i in 0..input.len() { v.push(input[i]) }; v
+        }
+        .Merge => {
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            for i in 0..input.len() {
+                let b = input[i]
+                if b != '\n' && b != '\r' { out.push_byte(b) }
+            }
+            out.into_vec()
+        }
         .Strings(opts) => run_strings(input, opts),
         .Hexdump(opts) => run_hexdump(input, opts)?,
         .Magic(opts) => run_magic(input, opts),

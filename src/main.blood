@@ -79,7 +79,8 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
     }
 
     let op = parse_op(parsed.command, parsed.op_args)?
-    let input = read_input(parsed.io)?
+    let skip_stdin = parsed.io.inline_input is .None && parsed.io.input_file is .None && (op is .Uuid { generate: true } | .DeBruijn { find: false, .. })
+    let input: Vec<u8> = if skip_stdin { [] } else { read_input(parsed.io)? }
     let output = apply_op(op, input)?
     write_output(parsed.io, move output)?
 }

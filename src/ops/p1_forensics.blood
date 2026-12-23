@@ -1,0 +1,434 @@
+namespace bloodchef
+
+/// Strips HTML tags (and optionally decodes entities for HTML To Text).
+pub fn run_strip_html(input: [u8], decode_entities: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let in_tag = false
+    let tag_buf = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b = input[i]
+        if b == '<' {
+            in_tag = true
+            tag_buf.clear()
+        } else if in_tag {
+            if b == '>' {
+                in_tag = false
+                if decode_entities {
+                    let t = to_lower_ascii(tag_buf.into_str_lossy())
+                    if t.starts_with("br") || t.starts_with("/p") || t.starts_with("/div") || t.starts_with("/li") || t.starts_with("/tr") || t.starts_with("/h") {
+                        out.push_byte('\n')
+                    }
+                    tag_buf = std.bytes.Bytes.new()
+                }
+            } else if tag_buf.len() < 16 {
+                tag_buf.push_byte(b)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let res = out.into_vec()
+    if decode_entities {
+        run_html(res, HtmlOptions { decode: true })
+    } else {
+        res
+    }
+}
+
+/// Removes JPEG EXIF/APP1 metadata segments cleanly.
+pub fn run_remove_exif(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if input.len() < 4 || input[0] != 0xff || input[1] != 0xd8 {
+        fail chef_err("remove-exif expects JPEG input (FF D8)")
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes([0xff, 0xd8])
+    let pos: u64 = 2
+    while pos + 2 <= input.len() {
+        if input[pos] != 0xff {
+            out.push_bytes(input[pos..input.len()])
+            break
+        }
+        let marker = input[pos + 1]
+        if marker == 0xda || marker == 0xd9 {
+            out.push_bytes(input[pos..input.len()])
+            break
+        }
+        if pos + 4 > input.len() { break }
+        let seg_len = (input[pos + 2].to_u64() << 8) | input[pos + 3].to_u64()
+        if seg_len < 2 || pos + 2 + seg_len > input.len() {
+            out.push_bytes(input[pos..input.len()])
+            break
+        }
+        // Strip APP1 (EXIF/XMP) and APP13 (IPTC)
+        if marker != 0xe1 && marker != 0xed {
+            out.push_bytes(input[pos..(pos + 2 + seg_len)])
+        }
+        pos += 2 + seg_len
+    }
+    out.into_vec()
+}
+
+priv fn exif_read16(tiff: [u8], off: u64, le: bool) -> u64 {
+    if off + 2 > tiff.len() { 0 }
+    else if le { tiff[off].to_u64() | (tiff[off + 1].to_u64() << 8) }
+    else { (tiff[off].to_u64() << 8) | tiff[off + 1].to_u64() }
+}
+
+priv fn exif_read32(tiff: [u8], off: u64, le: bool) -> u64 {
+    if off + 4 > tiff.len() { 0 }
+    else if le { tiff[off].to_u64() | (tiff[off + 1].to_u64() << 8) | (tiff[off + 2].to_u64() << 16) | (tiff[off + 3].to_u64() << 24) }
+    else { (tiff[off].to_u64() << 24) | (tiff[off + 1].to_u64() << 16) | (tiff[off + 2].to_u64() << 8) | tiff[off + 3].to_u64() }
+}
+
+priv fn js_push_indent(mut o: std.bytes.Bytes, lvl: u64) {
+    for _ in 0..lvl { o.push_str("  ") }
+}
+
+/// Extracts basic EXIF tag metadata from JPEG APP1 segments.
+pub fn run_extract_exif(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if input.len() < 4 || input[0] != 0xff || input[1] != 0xd8 {
+        fail chef_err("extract-exif expects JPEG input (FF D8)")
+    }
+    let pos: u64 = 2
+    while pos + 4 <= input.len() && input[pos] == 0xff {
+        let marker = input[pos + 1]
+        if marker == 0xda || marker == 0xd9 { break }
+        let seg_len = (input[pos + 2].to_u64() << 8) | input[pos + 3].to_u64()
+        if pos + 2 + seg_len > input.len() { break }
+        if marker == 0xe1 && seg_len > 16 {
+            let body = input[(pos + 4)..(pos + 2 + seg_len)]
+            if body.len() > 14 && std.text.from_utf8_lossy(body[0..6]) == "Exif\x00\x00" {
+                let tiff = body[6..body.len()]
+                let le = tiff[0] == 'I' && tiff[1] == 'I'
+                let ifd_off = exif_read32(tiff, 4, le)
+                let count = exif_read16(tiff, ifd_off, le)
+                let out = std.bytes.Bytes.new()
+                for i in 0..count {
+                    let e = ifd_off + 2 + i * 12
+                    if e + 12 > tiff.len() { break }
+                    let tag = exif_read16(tiff, e, le)
+                    let ftype = exif_read16(tiff, e + 2, le)
+                    let cnt = exif_read32(tiff, e + 4, le)
+                    let tname = match tag {
+                        0x010f => "Make", 0x0110 => "Model", 0x0112 => "Orientation",
+                        0x0131 => "Software", 0x0132 => "DateTime", 0x013b => "Artist",
+                        0x8298 => "Copyright", 0x8769 => "ExifIFD", 0x8825 => "GPSIFD",
+                        _ => "Tag",
+                    }
+                    if ftype == 2 && cnt > 0 && cnt < 256 {
+                        let voff = if cnt <= 4 { e + 8 } else { exif_read32(tiff, e + 8, le) }
+                        if voff + cnt <= tiff.len() {
+                            let val = std.text.from_utf8_lossy(tiff[voff..(voff + cnt - 1)])
+                            out.push_str("$tname (0x${std.enc.hex_str_in([(tag >> 8).to_u8(), (tag & 0xff).to_u8()], .Lower)}): $val\n")
+                        }
+                    } else {
+                        let val = exif_read32(tiff, e + 8, le)
+                        out.push_str("$tname (0x${std.enc.hex_str_in([(tag >> 8).to_u8(), (tag & 0xff).to_u8()], .Lower)}): $val\n")
+                    }
+                }
+                return out.into_vec()
+            }
+        }
+        pos += 2 + seg_len
+    }
+    std.bytes.of_str("No EXIF metadata found.\n")
+}
+
+/// Extracts ID3v2 and ID3v1 audio tags from MP3 files.
+pub fn run_extract_id3(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if input.len() >= 10 && input[0] == 'I' && input[1] == 'D' && input[2] == '3' {
+        let ver = input[3].to_u64()
+        let rev = input[4].to_u64()
+        let sz = ((input[6].to_u64() & 0x7f) << 21) | ((input[7].to_u64() & 0x7f) << 14) | ((input[8].to_u64() & 0x7f) << 7) | (input[9].to_u64() & 0x7f)
+        out.push_str("[ID3v2.$ver.$rev] ($sz bytes)\n")
+        let end = if 10 + sz <= input.len() { 10 + sz } else { input.len() }
+        let pos: u64 = 10
+        while pos + 10 <= end && input[pos] != 0 {
+            let fid = std.text.from_utf8_lossy(input[pos..(pos + 4)])
+            let fsz: u64 = if ver == 4 {
+                ((input[pos + 4].to_u64() & 0x7f) << 21) | ((input[pos + 5].to_u64() & 0x7f) << 14) | ((input[pos + 6].to_u64() & 0x7f) << 7) | (input[pos + 7].to_u64() & 0x7f)
+            } else {
+                (input[pos + 4].to_u64() << 24) | (input[pos + 5].to_u64() << 16) | (input[pos + 6].to_u64() << 8) | input[pos + 7].to_u64()
+            }
+            pos += 10
+            if pos + fsz > end { break }
+            if fid.starts_with("T") && fsz > 1 {
+                let enc = input[pos]
+                let body = input[(pos + 1)..(pos + fsz)]
+                let val = if enc == 1 || enc == 2 {
+                    let s = if body.len() >= 2 && ((body[0] == 0xff && body[1] == 0xfe) || (body[0] == 0xfe && body[1] == 0xff)) { body[2..body.len()] } else { body }
+                    std.text.from_utf8_lossy(s)
+                } else {
+                    std.text.from_utf8_lossy(body)
+                }
+                out.push_str("  $fid: $val\n")
+            }
+            pos += fsz
+        }
+    }
+    if input.len() >= 128 && std.text.from_utf8_lossy(input[(input.len() - 128)..(input.len() - 125)]) == "TAG" {
+        let base = input.len() - 128
+        out.push_str("[ID3v1]\n")
+        out.push_str("  title:  ${std.text.from_utf8_lossy(input[(base + 3)..(base + 33)]).trim()}\n")
+        out.push_str("  artist: ${std.text.from_utf8_lossy(input[(base + 33)..(base + 63)]).trim()}\n")
+        out.push_str("  album:  ${std.text.from_utf8_lossy(input[(base + 63)..(base + 93)]).trim()}\n")
+        out.push_str("  year:   ${std.text.from_utf8_lossy(input[(base + 93)..(base + 97)]).trim()}\n")
+    }
+    if out.len() == 0 {
+        return std.bytes.of_str("No ID3 tags found.\n")
+    }
+    out.into_vec()
+}
+
+/// Generates a UUID v4 (random) or parses an existing UUID (version, variant, v7 timestamp).
+pub fn run_uuid(input: [u8], generate: bool) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    if generate {
+        let b = try {
+            std.sys.Random.bytes(16)?
+        } catch {
+            std.os.Errno { code } => fail chef_err("failed to generate random UUID (errno $code)"),
+        }
+        b[6] = (b[6] & 0x0f) | 0x40
+        b[8] = (b[8] & 0x3f) | 0x80
+        let h = std.enc.hex_str_in(b, .Lower)
+        return std.bytes.of_str("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}\n")
+    }
+    let clean = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let c = input[i]
+        if c != '-' && !is_ascii_ws(c) { clean.push_byte(c) }
+    }
+    let raw = from_hex(clean, HexDecodeOptions { delimiter: .None })?
+    if raw.len() != 16 { fail chef_err("UUID must be 16 bytes (32 hex digits)") }
+    let ver = (raw[6] >> 4).to_u64()
+    let var_bits = raw[8] >> 6
+    let variant = if (raw[8] & 0x80) == 0 { "NCS" }
+        else if var_bits == 2 { "RFC 4122/9562" }
+        else if (raw[8] & 0xe0) == 0xc0 { "Microsoft" }
+        else { "Future/reserved" }
+    let h = std.enc.hex_str_in(raw, .Lower)
+    let out = std.bytes.Bytes.new()
+    out.push_str("uuid:    ${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}\n")
+    out.push_str("version: v$ver\nvariant: $variant\n")
+    if ver == 7 {
+        let ms: u64 = 0
+        for i in 0..6u64 { ms = (ms << 8) | raw[i].to_u64() }
+        let formatted = std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 })
+        out.push_str("time:    $ms ms ($formatted)\n")
+    }
+    out.into_vec()
+}
+
+/// Generates a cyclic De Bruijn sequence (length N) or locates a 4-byte pattern offset.
+pub fn run_debruijn(input: [u8], len: u64, find_mode: bool) -> Vec<u8> fails { ChefError } {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let max_len = if len == 0 { 256 } else if len > 20280 { 20280 } else { len }
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let built = false
+    let _ = built
+    for a in 0..26u64 {
+        for b in 0..26u64 {
+            for c in 0..10u64 {
+                if out.len() < max_len { out.push_byte(alpha.byte(a)) }
+                if out.len() < max_len { out.push_byte(alpha.byte(26 + b)) }
+                if out.len() < max_len { out.push_byte(alpha.byte(52 + c)) }
+                if out.len() >= max_len { break }
+            }
+            if out.len() >= max_len { break }
+        }
+        if out.len() >= max_len { break }
+    }
+    if !find_mode {
+        return out.into_vec()
+    }
+    let needle = std.text.from_utf8_lossy(input).trim().clone()
+    let hay = out.into_str_lossy()
+    let pos = try { hay.find(needle)? } catch { NotFound { .. } => fail chef_err("pattern '$needle' not found in cyclic sequence") }
+    std.bytes.of_str("$pos\n")
+}
+
+/// RFC 6238 TOTP code generator (input = Base32 secret; note: unaudited std.crypto).
+pub fn run_totp(input: [u8], unix_sec: u64, period: u64, digits: u64) -> Vec<u8> fails { ChefError } {
+    if period == 0 { fail usage_err("totp period must be >= 1") }
+    if digits < 6 || digits > 8 { fail usage_err("totp digits must be 6..=8") }
+    let secret = run_base32(input, Base32Options { decode: true })?
+    let ctr = unix_sec / period
+    let msg = std.bytes.Bytes.with_capacity(8)
+    msg.push_u64_be(ctr)
+    let mac = std.crypto.hmac_sha1(secret, msg)
+    let off = (mac[19] & 0x0f).to_u64()
+    let code: u64 = (((mac[off] & 0x7f).to_u64()) << 24)
+        | (mac[off + 1].to_u64() << 16)
+        | (mac[off + 2].to_u64() << 8)
+        | mac[off + 3].to_u64()
+    let mod_v: u64 = 1
+    for _ in 0..digits { mod_v *= 10 }
+    let val = code % mod_v
+    let s = std.text.show(val)
+    let out = std.bytes.Bytes.with_capacity(digits + 1)
+    for _ in s.len()..digits { out.push_byte('0') }
+    out.push_str(s)
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+/// Lightweight JavaScript beautifier (indents braces/semicolons while preserving strings).
+pub fn run_js_beautify(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len() * 2)
+    let indent: u64 = 0
+    let in_str: u8 = 0
+    let esc = false
+    for i in 0..input.len() {
+        let b = input[i]
+        if in_str != 0 {
+            out.push_byte(b)
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == in_str { in_str = 0 }
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            in_str = b
+            out.push_byte(b)
+        } else if b == '{' {
+            out.push_str(" {\n")
+            indent += 1
+            js_push_indent(mut out, indent)
+        } else if b == '}' {
+            if indent > 0 { indent -= 1 }
+            out.push_byte('\n')
+            js_push_indent(mut out, indent)
+            out.push_byte('}')
+        } else if b == ';' {
+            out.push_str(";\n")
+            js_push_indent(mut out, indent)
+        } else if b == '\n' || b == '\r' {
+            continue
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+/// Lightweight PHP `serialize()` parser outputting readable JSON-like text.
+pub fn run_php_deserialize(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = try { std.text.from_utf8_slice(input)?.trim() } catch { std.Malformed { .. } => fail chef_err("php deserialize expects UTF-8") }
+    let pos: u64 = 0
+    let out = std.bytes.Bytes.new()
+    php_parse_val(raw, mut pos, mut out)?
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+priv fn php_read_until(s: str, mut pos: u64, ch: u8) -> str fails { ChefError } {
+    let start = pos
+    while pos < s.len() && s.byte(pos) != ch { pos += 1 }
+    if pos >= s.len() { fail chef_err("truncated PHP serialized value at byte $start") }
+    let res = s[start..pos].clone()
+    pos += 1
+    res
+}
+
+priv fn php_parse_val(s: str, mut pos: u64, mut out: std.bytes.Bytes) fails { ChefError } {
+    if pos >= s.len() { fail chef_err("unexpected end of PHP serialized value") }
+    let tag = s.byte(pos)
+    pos += 1
+    match tag {
+        'N' => {
+            if pos >= s.len() || s.byte(pos) != ';' { fail chef_err("invalid PHP null") }
+            pos += 1
+            out.push_str("null")
+        }
+        'b' => {
+            if pos + 2 >= s.len() || s.byte(pos) != ':' { fail chef_err("invalid PHP bool") }
+            pos += 1
+            let v = s.byte(pos); pos += 2
+            out.push_str(if v == '1' { "true" } else { "false" })
+        }
+        'i' | 'd' => {
+            if pos >= s.len() || s.byte(pos) != ':' { fail chef_err("invalid PHP number") }
+            pos += 1
+            let num = php_read_until(s, mut pos, ';')?
+            out.push_str(num)
+        }
+        's' => {
+            if pos >= s.len() || s.byte(pos) != ':' { fail chef_err("invalid PHP string") }
+            pos += 1
+            let len_s = php_read_until(s, mut pos, ':')?
+            let len = parse_u64_arg(len_s, "php string length")?
+            if pos + len + 3 > s.len() || s.byte(pos) != '"' { fail chef_err("invalid PHP string body") }
+            pos += 1
+            push_json_str(mut out, s[pos..(pos + len)])
+            pos += len + 2 // skip ";
+        }
+        'a' => {
+            if pos >= s.len() || s.byte(pos) != ':' { fail chef_err("invalid PHP array") }
+            pos += 1
+            let cnt_s = php_read_until(s, mut pos, ':')?
+            let cnt = parse_u64_arg(cnt_s, "php array length")?
+            if pos >= s.len() || s.byte(pos) != '{' { fail chef_err("expected '{' in PHP array") }
+            pos += 1
+            out.push_byte('{')
+            for i in 0..cnt {
+                if i > 0 { out.push_byte(',') }
+                let kb = std.bytes.Bytes.new()
+                php_parse_val(s, mut pos, mut kb)?
+                let ks = kb.into_str_lossy()
+                if ks.starts_with("\"") { out.push_str(ks) } else { push_json_str(mut out, ks) }
+                out.push_byte(':')
+                php_parse_val(s, mut pos, mut out)?
+            }
+            if pos >= s.len() || s.byte(pos) != '}' { fail chef_err("expected '}' in PHP array") }
+            pos += 1
+            out.push_byte('}')
+        }
+        _ => fail chef_err("unsupported PHP serialization tag at byte ${pos - 1}"),
+    }
+}
+
+/// Runs a sub-recipe independently on each input line (CyberChef Fork/Merge).
+pub fn run_fork(input: [u8], sub_recipe: str, delim: str) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let steps = parse_recipe(sub_recipe)?
+    let text = std.text.from_utf8_lossy(input)
+    let parts = if delim == "\n" { text.lines() } else { text.split(delim) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        let piece = parts[i]
+        if i > 0 { out.push_str(delim) }
+        let res = bake_steps(steps, std.bytes.of_str(piece))?
+        out.push_bytes(res)
+    }
+    out.into_vec()
+}
+
+/// Applies a sub-recipe in-place to every regex match (CyberChef Subsection).
+pub fn run_subsection(input: [u8], pat: str, sub_recipe: str) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let steps = parse_recipe(sub_recipe)?
+    let m = try {
+        regex.Matcher.compile(pat, regex.CompileOptions {
+            unicode: false,
+            budget: .Runtime,
+        })?
+    } catch {
+        regex.Refused { .. } => fail chef_err("invalid subsection regex '$pat'"),
+    }
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    m.find_all_bytes_into(input, mut spans)
+    let n = std.buf.len(spans)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0
+    for i in 0..n {
+        let sp = std.buf.get(spans, i)
+        if sp.lo > pos { out.push_bytes(input[pos..sp.lo]) }
+        let chunk = std.bytes.Bytes.with_capacity(sp.hi - sp.lo)
+        chunk.push_bytes(input[sp.lo..sp.hi])
+        let replaced = bake_steps(steps, chunk.into_vec())?
+        out.push_bytes(replaced)
+        pos = sp.hi
+    }
+    if pos < input.len() { out.push_bytes(input[pos..input.len()]) }
+    out.into_vec()
+}

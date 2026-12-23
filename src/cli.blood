@@ -1,6 +1,6 @@
 namespace bloodchef
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.7.0"
 
 pub struct IoConfig {
     pub inline_input: Option<str> = .None
@@ -28,18 +28,41 @@ pub fn canonical_op_name(name: str) -> str {
         "from-base64" | "from-b64" => "from-base64",
         "b32" | "base32" => "b32",
         "b58" | "base58" => "b58",
+        "b85" | "base85" | "ascii85" | "z85" => lower,
+        "base" | "radix" => "base",
         "bin" | "binary" | "to-bin" | "from-bin" | "oct" | "octal" | "charcode" => lower,
         "html" | "html-entity" | "entities" => "html",
+        "qp" | "quoted-printable" => "qp",
         "escape" | "unescape" | "esc" => lower,
+        "endian" | "swap-endian" => "endian",
+        "tlv" => "tlv",
+        "json" | "jq-fmt" => "json",
         "url" | "urlencode" | "percent" => "url",
         "defang" | "refang" => lower,
         "ip" | "cidr" | "ipinfo" => "ip",
         "jwt" => "jwt",
+        "pem" => "pem",
+        "asn1" | "der" => "asn1",
+        "x509" | "cert" => "x509",
+        "proto" | "protobuf" => "proto",
+        "varint" | "leb128" => "varint",
         "aes" | "aes-enc" | "aes-dec" => lower,
         "xor" => "xor",
         "rc4" | "arc4" | "rc4-drop" => "rc4",
+        "chacha" | "chacha20" | "salsa" | "salsa20" => lower,
+        "kdf" | "pbkdf2" | "hkdf" | "evp" => lower,
+        "vig" | "vigenere" => "vig",
+        "stats" | "ioc" | "chi" | "chi2" | "freq" => lower,
         "rot" | "rot13" | "caesar" => "rot",
         "zlib" | "inflate" | "deflate" | "gzip" => lower,
+        "bzip2" | "bz2" | "bunzip2" => "bzip2",
+        "lz4" => "lz4",
+        "xz" | "lzma" | "lzma2" => "xz",
+        "tar" | "untar" => lower,
+        "zip" | "unzip" => lower,
+        "carve" | "binwalk" => "carve",
+        "extract" | "ioc-extract" => "extract",
+        "auto" | "detect" | "chef-magic" => "auto",
         "strings" | "str" => "strings",
         "hexdump" | "hd" | "xxd" => "hexdump",
         "magic" | "file" | "bininfo" => "magic",
@@ -64,33 +87,62 @@ pub fn help_text() -> str {
       b64      [-d] [--url] [--no-pad] [-w N] [--strict]
       b32      [-d] [--hex] [--no-pad]
       b58      [-d] [--flickr | --ripple] [--check] [--strict]
+      b85      [-d] [--z85 | --rfc1924] [--wrap]
+      base     [--from N] [--to M] [--bytes [-d]] [-u]
       bin      [-d] [--oct | --dec] [-s SEP] [-w N]
       html     [-d] [--all] [--hex]
+      qp       [-d] [--header]
       escape   [-d] [--all] [--json-safe]
+      endian   [-w N] [--pad]
+      tlv      [-t N] [-l N] [--le] [--json]
+      json     [-m] [--indent N]
       xor      -k KEY [--kf hex|utf8|b64] [--null]
                -B [--key-len N] [--top N] [--crib STR] [--raw | --json]
       rc4      [-d] -k KEY [--kf hex|utf8|b64] [--drop N]
+      chacha   [-d] -k KEY [--kf fmt] [--nonce HEX] [--counter N] [--salsa] [--aead [--aad S]]
+      kdf      [pbkdf2|hkdf|evp] [--algo A] [-s SALT [--sf fmt]] [--info S] [-c N] [--len N] [--raw|--json]
+      vig      [-d] [-k KEY | -B [--max-len N] [--json]]
       rot      [-d] [-n N] [--byte | --rol | --ror] [--all]
       aes      [-d] -k KEY [--kf hex|utf8|b64] [--iv HEX] [--aad TEXT]
       zlib     [-d] [-m zlib|gzip|raw]
+      bzip2    [-c | -d] (compress/decompress BZh1..9)
+      lz4      [-d] [-c] [--block]
+      xz       [-d] [-c]
+      tar      [-c --name P | -x P | --idx N] [--json]
+      zip      [-c --name P [--store] | -x P | --idx N] [--json]
 
     Hashing:
       hash     [ALGO | all] [-u] [-k KEY [--kf fmt]] [--len N] [--id]
 
-    Networking:
+    Networking & PKI:
       url      [-d] [--form] [--parse | --puny] [--json]
       defang   [-d]
       ip       [--contains IP] [--json]
       jwt      [--json]
+      pem      [-d --label L] [--hex]
+      asn1     [--hex] [--depth N]
+      x509     [--json]
+      proto    [--hex] [--depth N] [--json]
+      varint   [-d] [--zigzag] [--raw]
 
-    Forensics & Analysis:
-      magic    [--json]   (file type, entropy & ELF64/Mach-O/PE/ar inspection)
-      hexdump  [-d] [-w N] [-n LEN] [--skip OFF]
-      strings  [-n MIN] [--enc ascii|utf16le|utf16be|all] [--offsets] [--null]
-      time     [-u auto|s|ms|us|ns|filetime]
-      regex    <PAT> [--icase] [-m] [--dotall] [-w] [--bytes] [--sep S]
-               [--caps | --both | --spans | --count | --hl | --json]
-      entropy  [-r | --json | --table] [-H] [-b N] [-p N]
+    Forensics, Extraction & Analysis:
+      magic / auto / carve / extract / hexdump / strings / time / stats / regex / entropy
+
+    Additional P1 Utilities (bloodchef <op> -h for flags):
+      Formats:  b45, b62, b92, bech32, cobs, hexcontent, caret, float, b64off,
+                textenc, normuni, csv2json, json2csv, yaml2json, json2yaml,
+                cbor2json, cbor-enc, msgpack2json, msgpack-enc, bson, jpath, xmlfmt, md
+      Crypto:   aes (-m gcm|cbc|ctr|ecb|kw), des, 3des, blowfish, fernet, xsalsa20,
+                tea, xtea, xxtea, flask, vbe, morse, rot47, atbash, a1z26, railfence, ctx1
+      Bits/Txt: and, or, not, shl, shr, take, drop, take-nth, drop-nth, strip-nulls,
+                rev, replace, count, hamming, levenshtein, offsets, strip-ansi, strip-html, html2text
+      Net/PKI:  strip-http, dechunk, eth, ipv4, strip-ipv4, tcp, strip-tcp, udp, strip-udp,
+                tls, ja3, ja4, ipv6trans, mac, netbios, ua, ipgroup, mime, protoenc,
+                oid, x509-bundle, pubkey, ssh-key, csr, crl, jwk
+      Hash/Cmp: keccak, md4, nt, ripemd160, murmur3, ssdeep, ssdeep-cmp, luhn, tcpck, xorck,
+                bcrypt-parse, lznt1, xpress, lzstring
+      Misc/DFIR: perms, objectid, color, dates, tfmt, exif, remove-exif, id3, uuid, debruijn,
+                 totp, jsfmt, php, fork, subsection, merge, comment
 
     I/O:
       -i TEXT  Inline input (default: stdin)
@@ -221,6 +273,40 @@ pub fn op_help(raw_op: str) -> str {
 
             Note: RC4 is legacy/broken — for CTF and malware analysis only.
             """,
+        "b85" | "base85" | "ascii85" | "z85" => "bloodchef b85 [-d] [--z85 | --rfc1924] [--wrap]\n",
+        "base" => "bloodchef base [--from N] [--to M] [--bytes [-d]] [-u]\n",
+        "qp" => "bloodchef qp [-d] [--header]\n",
+        "endian" => "bloodchef endian [-w N] [--pad]  (default -w 4)\n",
+        "tlv" => "bloodchef tlv [-t N] [-l N] [--le] [--json]\n",
+        "json" => "bloodchef json [-m | --minify] [--indent N]\n",
+        "chacha" | "chacha20" | "salsa" | "salsa20" =>
+            """
+            bloodchef chacha [-d] -k KEY [--kf hex|utf8|b64] [--nonce HEX] [--counter N] [--salsa] [--aead [--aad S]]
+
+            Note: uses Blood's pre-alpha std.crypto (unaudited; for analysis/CTFs only).
+            """,
+        "kdf" | "pbkdf2" | "hkdf" | "evp" =>
+            """
+            bloodchef kdf [pbkdf2|hkdf|evp] [--algo md5|sha1|sha256|sha384|sha512]
+                          [-s SALT [--sf fmt]] [--info S [--if fmt]] [-c ITERS] [--len N] [--iv-len N] [--raw | --json]
+
+            Note: uses Blood's pre-alpha std.crypto (unaudited; for analysis/CTFs only).
+            """,
+        "vig" => "bloodchef vig [-d] [-k KEY | -B [--max-len N] [--json]]\n",
+        "stats" | "ioc" | "chi" | "chi2" | "freq" => "bloodchef stats [--mode all|ioc|chi|freq] [--top N] [--no-bigrams] [--json]\n",
+        "pem" => "bloodchef pem [-d --label TYPE] [--hex]\n",
+        "asn1" => "bloodchef asn1 [--hex] [--depth N]\n",
+        "x509" => "bloodchef x509 [--json]\n",
+        "proto" => "bloodchef proto [--hex] [--depth N] [--json]\n",
+        "varint" => "bloodchef varint [-d] [--zigzag] [--raw]\n",
+        "bzip2" => "bloodchef bzip2  (decompress BZh1..BZh9 stream)\n",
+        "lz4" => "bloodchef lz4 [-d | -c] [--block]\n",
+        "xz" => "bloodchef xz [-d | -c]\n",
+        "tar" | "untar" => "bloodchef tar [-c --name PATH | -x PATH | --idx N] [--json]\n",
+        "zip" | "unzip" => "bloodchef zip [-c --name PATH [--store] | -x PATH | --idx N] [--json]\n",
+        "carve" => "bloodchef carve [-x IDX] [--json]\n",
+        "extract" => "bloodchef extract [ips|urls|domains|emails|hashes|macs|paths|all] [-u] [--count] [--defang] [--json]\n",
+        "auto" => "bloodchef auto [--depth N] [--top N] [--raw | --json]\n",
         "url" =>
             """
             bloodchef url [-d] [--form] [--parse | --puny] [--json]
@@ -456,6 +542,7 @@ priv fn parse_aes_op(args: [str], force_decrypt: bool) -> Op fails { ChefError }
     let key_format: KeyFormat = .Hex
     let iv_hex: Option<str> = .None
     let aad = ""
+    let mode = "gcm"
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -468,13 +555,14 @@ priv fn parse_aes_op(args: [str], force_decrypt: bool) -> Op fails { ChefError }
             }
             "--iv" | "--nonce" => { iv_hex = .Some(need_val(args, i, a)?); i += 2 }
             "--aad" => { aad = need_val(args, i, a)?; i += 2 }
+            "-m" | "--mode" => { mode = need_val(args, i, a)?; i += 2 }
             _ => fail usage_err("unknown aes option '$a'"),
         }
     }
     if key.is_empty() {
-        fail usage_err("aes requires -k KEY (16 or 32 bytes for AES-128/256-GCM)")
+        fail usage_err("aes requires -k KEY (16, 24, or 32 bytes)")
     }
-    .Aes(AesOptions { decrypt, key, key_format, iv_hex, aad })
+    .Aes(AesOptions { decrypt, key, key_format, iv_hex, aad, mode })
 }
 
 priv fn parse_regex_op(args: [str]) -> Op fails { ChefError } {
@@ -706,6 +794,433 @@ priv fn parse_rc4_op(args: [str]) -> Op fails { ChefError } {
         fail usage_err("rc4 requires -k KEY")
     }
     .Rc4(Rc4Options { key, key_format, drop })
+}
+
+priv fn parse_b85_op(args: [str], default_alpha: Base85Alphabet) -> Op fails { ChefError } {
+    let decode = false
+    let alphabet = default_alpha
+    let wrap_markers = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--ascii85" => { alphabet = .Ascii85; i += 1 }
+            "--z85" => { alphabet = .Z85; i += 1 }
+            "--rfc1924" => { alphabet = .Rfc1924; i += 1 }
+            "--wrap" => { wrap_markers = true; i += 1 }
+            _ => fail usage_err("unknown b85 option '$a'"),
+        }
+    }
+    .Base85(Base85Options { decode, alphabet, wrap_markers })
+}
+
+priv fn parse_base_op(args: [str]) -> Op fails { ChefError } {
+    let from_radix: u64 = 10
+    let to_radix: u64 = 16
+    let bytes_mode = false
+    let decode = false
+    let upper = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--from" => { from_radix = parse_u64_arg(need_val(args, i, a)?, "from radix")?; i += 2 }
+            "--to" => { to_radix = parse_u64_arg(need_val(args, i, a)?, "to radix")?; i += 2 }
+            "--bytes" => { bytes_mode = true; i += 1 }
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "-u" | "--upper" => { upper = true; i += 1 }
+            _ => fail usage_err("unknown base option '$a'"),
+        }
+    }
+    .Base(BaseOptions { from_radix, to_radix, bytes_mode, decode, upper })
+}
+
+priv fn parse_qp_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let header = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--header" | "-H" => { header = true; i += 1 }
+            _ => fail usage_err("unknown qp option '$a'"),
+        }
+    }
+    .Qp(QpOptions { decode, header })
+}
+
+priv fn parse_endian_op(args: [str]) -> Op fails { ChefError } {
+    let word_size: u64 = 4
+    let pad = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-w" | "--word" => { word_size = parse_u64_arg(need_val(args, i, a)?, "word size")?; i += 2 }
+            "--pad" => { pad = true; i += 1 }
+            _ => fail usage_err("unknown endian option '$a'"),
+        }
+    }
+    .Endian(EndianOptions { word_size, pad })
+}
+
+priv fn parse_tlv_op(args: [str]) -> Op fails { ChefError } {
+    let tag_len: u64 = 1
+    let len_len: u64 = 1
+    let little_endian = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-t" | "--tag" => { tag_len = parse_u64_arg(need_val(args, i, a)?, "tag width")?; i += 2 }
+            "-l" | "--len" => { len_len = parse_u64_arg(need_val(args, i, a)?, "len width")?; i += 2 }
+            "--le" => { little_endian = true; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown tlv option '$a'"),
+        }
+    }
+    .Tlv(TlvOptions { tag_len, len_len, little_endian, json })
+}
+
+priv fn parse_json_op(args: [str]) -> Op fails { ChefError } {
+    let minify = false
+    let indent: u64 = 2
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-m" | "--minify" => { minify = true; i += 1 }
+            "--indent" => { indent = parse_u64_arg(need_val(args, i, a)?, "indent")?; i += 2 }
+            _ => fail usage_err("unknown json option '$a'"),
+        }
+    }
+    .Json(JsonOpOptions { minify, indent })
+}
+
+priv fn parse_stream_crypto_op(args: [str], default_cipher: StreamCipher) -> Op fails { ChefError } {
+    let cipher = default_cipher
+    let decrypt = false
+    let aead = false
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let nonce_hex = ""
+    let counter: u64 = 0
+    let aad = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { decrypt = true; i += 1 }
+            "--salsa" | "--salsa20" => { cipher = .Salsa20; i += 1 }
+            "--chacha" | "--chacha20" => { cipher = .ChaCha20; i += 1 }
+            "--aead" => { aead = true; i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" | "--key-format" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "--nonce" | "--iv" => { nonce_hex = need_val(args, i, a)?; i += 2 }
+            "--counter" | "-c" => { counter = parse_u64_arg(need_val(args, i, a)?, "counter")?; i += 2 }
+            "--aad" => { aad = need_val(args, i, a)?; i += 2 }
+            _ => fail usage_err("unknown stream cipher option '$a'"),
+        }
+    }
+    if key.is_empty() {
+        fail usage_err("chacha/salsa20 requires -k KEY (32 bytes)")
+    }
+    .StreamCrypto(StreamCryptoOptions { cipher, decrypt, aead, key, key_format, nonce_hex, counter, aad })
+}
+
+priv fn parse_kdf_algo(raw: str) -> KdfAlgo fails { ChefError } {
+    match to_lower_ascii(raw) {
+        "md5" => .Md5,
+        "sha1" | "sha-1" => .Sha1,
+        "sha256" | "sha-256" => .Sha256,
+        "sha384" | "sha-384" => .Sha384,
+        "sha512" | "sha-512" => .Sha512,
+        _ => fail usage_err("unknown kdf algo '$raw' (expected md5, sha1, sha256, sha384, or sha512)"),
+    }
+}
+
+priv fn parse_kdf_op(args: [str], default_mode: KdfMode) -> Op fails { ChefError } {
+    let mode = default_mode
+    let has_algo = false
+    let algo: KdfAlgo = if default_mode is .Evp { .Md5 } else { .Sha256 }
+    let salt = ""
+    let salt_format: KeyFormat = .Utf8
+    let info = ""
+    let info_format: KeyFormat = .Utf8
+    let has_iters = false
+    let iterations: u64 = if default_mode is .Evp { 1 } else { 10000 }
+    let out_len: u64 = 32
+    let iv_len: u64 = 16
+    let raw = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "pbkdf2" => { mode = .Pbkdf2; if !has_algo { algo = .Sha256 }; if !has_iters { iterations = 10000 }; i += 1 }
+            "hkdf" => { mode = .Hkdf; if !has_algo { algo = .Sha256 }; i += 1 }
+            "evp" => { mode = .Evp; if !has_algo { algo = .Md5 }; if !has_iters { iterations = 1 }; i += 1 }
+            "--algo" => { algo = parse_kdf_algo(need_val(args, i, a)?)?; has_algo = true; i += 2 }
+            "-s" | "--salt" => { salt = need_val(args, i, a)?; i += 2 }
+            "--sf" => { salt_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "--info" => { info = need_val(args, i, a)?; i += 2 }
+            "--if" => { info_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "-c" | "--iters" => { iterations = parse_u64_arg(need_val(args, i, a)?, "iterations")?; has_iters = true; i += 2 }
+            "--len" => { out_len = parse_u64_arg(need_val(args, i, a)?, "output length")?; i += 2 }
+            "--iv-len" => { iv_len = parse_u64_arg(need_val(args, i, a)?, "iv length")?; i += 2 }
+            "--raw" => { raw = true; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown kdf option '$a'"),
+        }
+    }
+    .Kdf(KdfOptions { mode, algo, salt, salt_format, info, info_format, iterations, out_len, iv_len, raw, json })
+}
+
+priv fn parse_vig_op(args: [str]) -> Op fails { ChefError } {
+    let key = ""
+    let decode = false
+    let brute = false
+    let max_key_len: u64 = 12
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "-B" | "--brute" => { brute = true; i += 1 }
+            "--max-len" => { max_key_len = parse_u64_arg(need_val(args, i, a)?, "max key length")?; i += 2 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown vigenere option '$a'"),
+        }
+    }
+    if !brute && key.is_empty() {
+        fail usage_err("vigenere requires -k KEY or -B")
+    }
+    .Vigenere(VigenereOptions { key, decode, brute, max_key_len, json })
+}
+
+priv fn parse_stats_op(args: [str], default_mode: StatsMode) -> Op fails { ChefError } {
+    let mode = default_mode
+    let top: u64 = 16
+    let bigrams = true
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--mode" => {
+                let m = to_lower_ascii(need_val(args, i, a)?)
+                mode = match m {
+                    "all" => .All,
+                    "ioc" => .Ioc,
+                    "chi" | "chi2" | "chi-square" => .ChiSquare,
+                    "freq" | "frequency" => .Frequency,
+                    _ => fail usage_err("unknown stats mode '$m'"),
+                }
+                i += 2
+            }
+            "--top" => { top = parse_u64_arg(need_val(args, i, a)?, "top")?; i += 2 }
+            "--no-bigrams" => { bigrams = false; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown stats option '$a'"),
+        }
+    }
+    .Stats(StatsOptions { mode, top, bigrams, json })
+}
+
+priv fn parse_pem_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let hex_out = false
+    let label = "CERTIFICATE"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--wrap" | "--encode" => { decode = true; i += 1 }
+            "--hex" => { hex_out = true; i += 1 }
+            "--label" => { label = need_val(args, i, a)?; i += 2 }
+            _ => fail usage_err("unknown pem option '$a'"),
+        }
+    }
+    .Pem(PemOptions { decode, hex_out, label })
+}
+
+priv fn parse_asn1_op(args: [str]) -> Op fails { ChefError } {
+    let hex_input = false
+    let max_depth: u64 = 16
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--hex" => { hex_input = true; i += 1 }
+            "--depth" => { max_depth = parse_u64_arg(need_val(args, i, a)?, "depth")?; i += 2 }
+            _ => fail usage_err("unknown asn1 option '$a'"),
+        }
+    }
+    .Asn1(Asn1Options { hex_input, max_depth })
+}
+
+priv fn parse_x509_op(args: [str]) -> Op fails { ChefError } {
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown x509 option '$a'"),
+        }
+    }
+    .X509(X509Options { json })
+}
+
+priv fn parse_proto_op(args: [str]) -> Op fails { ChefError } {
+    let json = false
+    let hex_input = false
+    let max_depth: u64 = 12
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--json" => { json = true; i += 1 }
+            "--hex" => { hex_input = true; i += 1 }
+            "--depth" => { max_depth = parse_u64_arg(need_val(args, i, a)?, "depth")?; i += 2 }
+            _ => fail usage_err("unknown proto option '$a'"),
+        }
+    }
+    .Proto(ProtoOptions { json, hex_input, max_depth })
+}
+
+priv fn parse_varint_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let zigzag = false
+    let raw = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--zigzag" => { zigzag = true; i += 1 }
+            "--raw" => { raw = true; i += 1 }
+            _ => fail usage_err("unknown varint option '$a'"),
+        }
+    }
+    .Varint(VarintOptions { decode, zigzag, raw })
+}
+
+priv fn parse_lz4_op(args: [str]) -> Op fails { ChefError } {
+    let compress = false
+    let block = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decompress" | "--decode" => { compress = false; i += 1 }
+            "-c" | "--compress" => { compress = true; i += 1 }
+            "--block" => { block = true; i += 1 }
+            _ => fail usage_err("unknown lz4 option '$a'"),
+        }
+    }
+    .Lz4(Lz4Options { compress, block })
+}
+
+priv fn parse_xz_op(args: [str]) -> Op fails { ChefError } {
+    let compress = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decompress" | "--decode" => { compress = false; i += 1 }
+            "-c" | "--compress" => { compress = true; i += 1 }
+            _ => fail usage_err("unknown xz option '$a'"),
+        }
+    }
+    .Xz(XzOptions { compress })
+}
+
+priv fn parse_archive_op(args: [str], is_zip: bool) -> Op fails { ChefError } {
+    let create = false
+    let entry_name = "data.bin"
+    let extract_path: Option<str> = .None
+    let extract_index: Option<u64> = .None
+    let store = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-c" | "--create" => { create = true; i += 1 }
+            "-l" | "--list" | "-d" => { create = false; i += 1 }
+            "--name" => { entry_name = need_val(args, i, a)?; i += 2 }
+            "-x" | "--extract" => { extract_path = .Some(need_val(args, i, a)?); i += 2 }
+            "--idx" => { extract_index = .Some(parse_u64_arg(need_val(args, i, a)?, "entry index")?); i += 2 }
+            "--store" => { store = true; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown archive option '$a'"),
+        }
+    }
+    let opts = ArchiveOptions { create, entry_name, extract_path, extract_index, store, json }
+    if is_zip { .Zip(opts) } else { .Tar(opts) }
+}
+
+priv fn parse_carve_op(args: [str]) -> Op fails { ChefError } {
+    let extract: Option<u64> = .None
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-x" | "--extract" => { extract = .Some(parse_u64_arg(need_val(args, i, a)?, "file index")?); i += 2 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown carve option '$a'"),
+        }
+    }
+    .Carve(CarveOptions { extract, json })
+}
+
+priv fn parse_extract_op(args: [str]) -> Op fails { ChefError } {
+    let kind: ExtractKind = .All
+    let has_kind = false
+    let unique = false
+    let count = false
+    let defang = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-u" | "--unique" => { unique = true; i += 1 }
+            "--count" => { count = true; i += 1 }
+            "--defang" => { defang = true; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ if a.starts_with("-") => fail usage_err("unknown extract option '$a'"),
+            _ if !has_kind => { kind = parse_extract_kind(a)?; has_kind = true; i += 1 }
+            _ => fail usage_err("unexpected extract argument '$a'"),
+        }
+    }
+    .Extract(ExtractOptions { kind, unique, count, defang, json })
+}
+
+priv fn parse_auto_op(args: [str]) -> Op fails { ChefError } {
+    let depth: u64 = 3
+    let top: u64 = 5
+    let raw_best = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--depth" => { depth = parse_u64_arg(need_val(args, i, a)?, "depth")?; i += 2 }
+            "--top" => { top = parse_u64_arg(need_val(args, i, a)?, "top")?; i += 2 }
+            "--raw" => { raw_best = true; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown auto option '$a'"),
+        }
+    }
+    .Auto(AutoOptions { depth, top, raw_best, json })
 }
 
 priv fn parse_url_op(args: [str]) -> Op fails { ChefError } {
@@ -981,6 +1496,398 @@ priv fn parse_hash_op(args: [str]) -> Op fails { ChefError } {
     .Hash(HashOptions { algo, upper, key, key_format, out_len, identify })
 }
 
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn parse_b45_op(args: [str]) -> Op {
+    .B45(B45Options { decode: has_flag(args, "-d") || has_flag(args, "--decode") })
+}
+priv fn parse_b62_op(args: [str]) -> Op {
+    .B62(B62Options { decode: has_flag(args, "-d") || has_flag(args, "--decode") })
+}
+priv fn parse_b92_op(args: [str]) -> Op {
+    .B92(B92Options { decode: has_flag(args, "-d") || has_flag(args, "--decode") })
+}
+priv fn parse_bech32_op(args: [str], default_m: bool) -> Op fails { ChefError } {
+    let decode = false
+    let hrp = "bc"
+    let bech32m = default_m
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--hrp" => { hrp = need_val(args, i, a)?; i += 2 }
+            "--bech32m" => { bech32m = true; i += 1 }
+            _ => fail usage_err("unknown bech32 option '$a'"),
+        }
+    }
+    .Bech32(Bech32Options { decode, hrp, bech32m })
+}
+priv fn parse_float_op(args: [str]) -> Op {
+    .Float(FloatOptions {
+        decode: has_flag(args, "-d") || has_flag(args, "--decode"),
+        f64_mode: has_flag(args, "--f64"),
+        little_endian: has_flag(args, "--le"),
+    })
+}
+priv fn parse_textenc_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let encoding = "utf8"
+    let brute = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--enc" => { encoding = need_val(args, i, a)?; i += 2 }
+            "-B" | "--brute" => { brute = true; i += 1 }
+            _ => fail usage_err("unknown textenc option '$a'"),
+        }
+    }
+    .TextEnc(TextEncOptions { decode, encoding, brute })
+}
+priv fn parse_bitop_op(args: [str], kind: BitOpKind) -> Op fails { ChefError } {
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let shift: u64 = 1
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "-n" | "--shift" => { shift = parse_u64_arg(need_val(args, i, a)?, "shift")?; i += 2 }
+            _ => fail usage_err("unknown bitwise option '$a'"),
+        }
+    }
+    .BitOp(BitOpOptions { kind, key, key_format, shift })
+}
+priv fn parse_bytesop_op(args: [str], mode: BytesOpMode) -> Op fails { ChefError } {
+    let start: u64 = 0
+    let count: u64 = 0
+    let step: u64 = 2
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--start" | "--skip" => { start = parse_u64_arg(need_val(args, i, a)?, "start")?; i += 2 }
+            "-n" | "--count" | "--len" => { count = parse_u64_arg(need_val(args, i, a)?, "count")?; i += 2 }
+            "--step" => { step = parse_u64_arg(need_val(args, i, a)?, "step")?; i += 2 }
+            _ => fail usage_err("unknown byte-slice option '$a'"),
+        }
+    }
+    .BytesOp(BytesOpOptions { mode, start, count, step })
+}
+priv fn parse_replace_op(args: [str], count_only: bool) -> Op fails { ChefError } {
+    let find = ""
+    let replace = ""
+    let is_regex = false
+    let pos_idx: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-p" | "--find" => { find = need_val(args, i, a)?; i += 2 }
+            "-r" | "--with" => { replace = need_val(args, i, a)?; i += 2 }
+            "--regex" | "-E" => { is_regex = true; i += 1 }
+            _ if pos_idx == 0 => { find = a.clone(); pos_idx = 1; i += 1 }
+            _ if pos_idx == 1 => { replace = a.clone(); pos_idx = 2; i += 1 }
+            _ => fail usage_err("unexpected replace/count argument '$a'"),
+        }
+    }
+    .Replace(ReplaceOptions { find, replace, is_regex, count_only })
+}
+priv fn parse_dist_op(args: [str], mode: DistMode) -> Op fails { ChefError } {
+    let other = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--other" => { other = need_val(args, i, a)?; i += 2 }
+            _ => fail usage_err("unknown distance option '$a'"),
+        }
+    }
+    .Dist(DistOptions { mode, other })
+}
+priv fn parse_rot47_op(args: [str]) -> Op fails { ChefError } {
+    let brute = false
+    let top: u64 = 5
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-B" | "--brute" => { brute = true; i += 1 }
+            "--top" => { top = parse_u64_arg(need_val(args, i, a)?, "top")?; i += 2 }
+            _ => fail usage_err("unknown rot47 option '$a'"),
+        }
+    }
+    .Rot47(Rot47Options { brute, top })
+}
+priv fn parse_railfence_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let rails: u64 = 3
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "-n" | "--rails" => { rails = parse_u64_arg(need_val(args, i, a)?, "rails")?; i += 2 }
+            _ => fail usage_err("unknown railfence option '$a'"),
+        }
+    }
+    .RailFence(RailFenceOptions { decode, rails })
+}
+priv fn parse_tea_op(args: [str], variant: TeaVariant) -> Op fails { ChefError } {
+    let decrypt = false
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { decrypt = true; i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            _ => fail usage_err("unknown tea option '$a'"),
+        }
+    }
+    .Tea(TeaOptions { variant, decrypt, key, key_format })
+}
+priv fn parse_murmur_op(args: [str]) -> Op fails { ChefError } {
+    let seed: u32 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--seed" => { seed = parse_u64_arg(need_val(args, i, a)?, "seed")?.to_u32(); i += 2 }
+            _ => fail usage_err("unknown murmur3 option '$a'"),
+        }
+    }
+    .ExtraHash { algo: "murmur3", seed }
+}
+priv fn parse_mac_op(args: [str]) -> Op fails { ChefError } {
+    let sep = "colon"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-s" | "--sep" => { sep = need_val(args, i, a)?; i += 2 }
+            _ => fail usage_err("unknown mac option '$a'"),
+        }
+    }
+    .MacFmt { sep }
+}
+priv fn parse_ipgroup_op(args: [str]) -> Op fails { ChefError } {
+    let prefix: u64 = 24
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-p" | "--prefix" => { prefix = parse_u64_arg(need_val(args, i, a)?, "prefix")?; i += 2 }
+            _ => fail usage_err("unknown ipgroup option '$a'"),
+        }
+    }
+    .IpGroup { prefix }
+}
+priv fn parse_dates_op(args: [str]) -> Op fails { ChefError } {
+    let other = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--delta" | "--other" => { other = need_val(args, i, a)?; i += 2 }
+            _ => fail usage_err("unknown dates option '$a'"),
+        }
+    }
+    .Dates { other }
+}
+priv fn parse_debruijn_op(args: [str]) -> Op fails { ChefError } {
+    let len: u64 = 256
+    let find = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-n" | "--len" => { len = parse_u64_arg(need_val(args, i, a)?, "length")?; i += 2 }
+            "--find" | "-d" => { find = true; i += 1 }
+            _ => fail usage_err("unknown debruijn option '$a'"),
+        }
+    }
+    .DeBruijn { len, find }
+}
+priv fn parse_totp_op(args: [str]) -> Op fails { ChefError } {
+    let ts: u64 = 0
+    let period: u64 = 30
+    let digits: u64 = 6
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--time" | "-t" => { ts = parse_u64_arg(need_val(args, i, a)?, "time")?; i += 2 }
+            "--period" => { period = parse_u64_arg(need_val(args, i, a)?, "period")?; i += 2 }
+            "--digits" => { digits = parse_u64_arg(need_val(args, i, a)?, "digits")?; i += 2 }
+            _ => fail usage_err("unknown totp option '$a'"),
+        }
+    }
+    .Totp { ts, period, digits }
+}
+priv fn parse_fork_op(args: [str]) -> Op fails { ChefError } {
+    let sub = ""
+    let delim = "\n"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-s" | "--sep" => { delim = unescape_sep(need_val(args, i, a)?); i += 2 }
+            _ if sub.is_empty() => { sub = a.clone(); i += 1 }
+            _ => fail usage_err("unexpected fork argument '$a'"),
+        }
+    }
+    if sub.is_empty() { fail usage_err("fork requires a sub-recipe string") }
+    .Fork { sub, delim }
+}
+priv fn parse_subsection_op(args: [str]) -> Op fails { ChefError } {
+    let pat = ""
+    let sub = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            _ if pat.is_empty() => { pat = a.clone(); i += 1 }
+            _ if sub.is_empty() => { sub = a.clone(); i += 1 }
+            _ => fail usage_err("unexpected subsection argument '$a'"),
+        }
+    }
+    if pat.is_empty() || sub.is_empty() { fail usage_err("subsection requires <PAT> <SUB_RECIPE>") }
+    .Subsection { pat, sub }
+}
+
+priv fn parse_jpath_op(args: [str]) -> Op fails { ChefError } {
+    let expr = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-p" || a == "--path" { expr = need_val(args, i, a)?; i += 2 }
+        else if expr.is_empty() { expr = a.clone(); i += 1 }
+        else { fail usage_err("unexpected jpath argument '$a'") }
+    }
+    .Jpath { expr }
+}
+priv fn parse_tfmt_op(args: [str]) -> Op fails { ChefError } {
+    let fmt = "iso"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-f" | "--fmt" | "--format" => { fmt = need_val(args, i, a)?; i += 2 }
+            _ if !a.starts_with("-") => { fmt = a.clone(); i += 1 }
+            _ => fail usage_err("unknown tfmt option '$a'"),
+        }
+    }
+    .Tfmt { fmt }
+}
+priv fn parse_xsalsa20_op(args: [str]) -> Op fails { ChefError } {
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let nonce_hex = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "--nonce" | "--iv" => { nonce_hex = need_val(args, i, a)?; i += 2 }
+            _ => fail usage_err("unknown xsalsa20 option '$a'"),
+        }
+    }
+    if key.is_empty() || nonce_hex.is_empty() { fail usage_err("xsalsa20 requires -k KEY and --nonce HEX (24 bytes)") }
+    .Xsalsa20 { key, key_format, nonce_hex }
+}
+priv fn parse_fernet_op(args: [str]) -> Op fails { ChefError } {
+    let key = ""
+    let key_format: KeyFormat = .Base64
+    let iv_hex = ""
+    let ts: u64 = 0
+    let decrypt = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { decrypt = true; i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "--iv" => { iv_hex = need_val(args, i, a)?; i += 2 }
+            "--time" | "-t" => { ts = parse_u64_arg(need_val(args, i, a)?, "timestamp")?; i += 2 }
+            _ => fail usage_err("unknown fernet option '$a'"),
+        }
+    }
+    if key.is_empty() { fail usage_err("fernet requires -k KEY (32 bytes)") }
+    .Fernet { key, key_format, iv_hex, ts, decrypt }
+}
+priv fn parse_des_op(args: [str], triple: bool) -> Op fails { ChefError } {
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let iv_hex = ""
+    let cbc = false
+    let decrypt = false
+    let no_pad = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { decrypt = true; i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "--iv" => { iv_hex = need_val(args, i, a)?; cbc = true; i += 2 }
+            "--cbc" => { cbc = true; i += 1 }
+            "--no-pad" => { no_pad = true; i += 1 }
+            _ => fail usage_err("unknown des/3des option '$a'"),
+        }
+    }
+    if key.is_empty() { fail usage_err("des/3des requires -k KEY") }
+    .Des { key, key_format, iv_hex, triple, cbc, decrypt, no_pad }
+}
+priv fn parse_bf_op(args: [str]) -> Op fails { ChefError } {
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let iv_hex = ""
+    let cbc = false
+    let decrypt = false
+    let no_pad = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { decrypt = true; i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
+            "--iv" => { iv_hex = need_val(args, i, a)?; cbc = true; i += 2 }
+            "--cbc" => { cbc = true; i += 1 }
+            "--no-pad" => { no_pad = true; i += 1 }
+            _ => fail usage_err("unknown blowfish option '$a'"),
+        }
+    }
+    if key.is_empty() { fail usage_err("blowfish requires -k KEY (4..=56 bytes)") }
+    .Blowfish { key, key_format, iv_hex, cbc, decrypt, no_pad }
+}
+priv fn parse_ssdeep_cmp_op(args: [str]) -> Op fails { ChefError } {
+    let other = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--other" { other = need_val(args, i, a)?; i += 2 }
+        else if other.is_empty() { other = a.clone(); i += 1 }
+        else { fail usage_err("unexpected ssdeep-cmp argument '$a'") }
+    }
+    .SsdeepCmp { other }
+}
+
 /// Parses operation flags into a typed `Op`. Reused by direct CLI and pipeline recipes.
 pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
     let name = canonical_op_name(raw_name)
@@ -991,27 +1898,172 @@ pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "from-base64" => parse_b64_op(args, true)?,
         "b32" => parse_b32_op(args)?,
         "b58" => parse_b58_op(args)?,
+        "b85" | "base85" | "ascii85" => parse_b85_op(args, .Ascii85)?,
+        "z85" => parse_b85_op(args, .Z85)?,
+        "base" => parse_base_op(args)?,
         "bin" | "binary" | "to-bin" => parse_bin_op(args, false, .Binary)?,
         "from-bin" => parse_bin_op(args, true, .Binary)?,
         "oct" | "octal" => parse_bin_op(args, false, .Octal)?,
         "charcode" => parse_bin_op(args, false, .Decimal)?,
         "html" => parse_html_op(args)?,
+        "qp" => parse_qp_op(args)?,
         "escape" | "esc" => parse_escape_op(args, false)?,
         "unescape" => parse_escape_op(args, true)?,
+        "endian" => parse_endian_op(args)?,
+        "tlv" => parse_tlv_op(args)?,
+        "json" => parse_json_op(args)?,
         "url" => parse_url_op(args)?,
         "defang" => parse_defang_op(args, false)?,
         "refang" => parse_defang_op(args, true)?,
         "ip" => parse_ip_op(args)?,
         "jwt" => parse_jwt_op(args)?,
+        "pem" => parse_pem_op(args)?,
+        "asn1" => parse_asn1_op(args)?,
+        "x509" => parse_x509_op(args)?,
+        "proto" => parse_proto_op(args)?,
+        "varint" => parse_varint_op(args)?,
         "aes" | "aes-enc" => parse_aes_op(args, false)?,
         "aes-dec" => parse_aes_op(args, true)?,
         "xor" => parse_xor_op(args)?,
         "rc4" => parse_rc4_op(args)?,
+        "chacha" | "chacha20" => parse_stream_crypto_op(args, .ChaCha20)?,
+        "salsa" | "salsa20" => parse_stream_crypto_op(args, .Salsa20)?,
+        "kdf" | "pbkdf2" => parse_kdf_op(args, .Pbkdf2)?,
+        "hkdf" => parse_kdf_op(args, .Hkdf)?,
+        "evp" => parse_kdf_op(args, .Evp)?,
+        "vig" => parse_vig_op(args)?,
+        "stats" => parse_stats_op(args, .All)?,
+        "ioc" => parse_stats_op(args, .Ioc)?,
+        "chi" | "chi2" => parse_stats_op(args, .ChiSquare)?,
+        "freq" => parse_stats_op(args, .Frequency)?,
         "rot" => parse_rot_op(args)?,
         "zlib" => parse_zlib_op(args, false, .Zlib)?,
         "inflate" => parse_zlib_op(args, true, .Zlib)?,
         "deflate" => parse_zlib_op(args, false, .Raw)?,
         "gzip" => parse_zlib_op(args, false, .Gzip)?,
+        "bzip2" => .Bzip2 { compress: has_flag(args, "-c") || has_flag(args, "--compress") },
+        "lz4" => parse_lz4_op(args)?,
+        "xz" => parse_xz_op(args)?,
+        "tar" | "untar" => parse_archive_op(args, false)?,
+        "zip" | "unzip" => parse_archive_op(args, true)?,
+        "carve" => parse_carve_op(args)?,
+        "extract" => parse_extract_op(args)?,
+        "auto" => parse_auto_op(args)?,
+        "b45" | "base45" => parse_b45_op(args),
+        "b62" | "base62" => parse_b62_op(args),
+        "b92" | "base92" => parse_b92_op(args),
+        "bech32" | "bech32m" => parse_bech32_op(args, name == "bech32m")?,
+        "cobs" => .Cobs(CobsOptions { decode: has_flag(args, "-d") || has_flag(args, "--decode") }),
+        "hexcontent" => .HexContent(HexContentOptions { decode: has_flag(args, "-d") || has_flag(args, "--decode"), all: has_flag(args, "--all") }),
+        "caret" => .Caret,
+        "float" => parse_float_op(args),
+        "b64off" => .B64Offsets,
+        "textenc" => parse_textenc_op(args)?,
+        "normuni" => .NormUni,
+        "and" => parse_bitop_op(args, .And)?,
+        "or" => parse_bitop_op(args, .Or)?,
+        "not" => .BitOp(BitOpOptions { kind: .Not }),
+        "shl" => parse_bitop_op(args, .Shl)?,
+        "shr" => parse_bitop_op(args, .Shr)?,
+        "take" => parse_bytesop_op(args, .Take)?,
+        "drop" => parse_bytesop_op(args, .Drop)?,
+        "take-nth" => parse_bytesop_op(args, .TakeNth)?,
+        "drop-nth" => parse_bytesop_op(args, .DropNth)?,
+        "strip-nulls" => .BytesOp(BytesOpOptions { mode: .StripNulls }),
+        "rev" | "reverse" => .BytesOp(BytesOpOptions { mode: if has_flag(args, "--lines") { .ReverseLines } else { .Reverse } }),
+        "replace" => parse_replace_op(args, false)?,
+        "count" => parse_replace_op(args, true)?,
+        "hamming" => parse_dist_op(args, .Hamming)?,
+        "levenshtein" => parse_dist_op(args, .Levenshtein)?,
+        "offsets" => parse_dist_op(args, .Offsets)?,
+        "perms" => .Perms,
+        "objectid" => .ObjectId,
+        "color" => .Color,
+        "morse" => .Morse(MorseOptions { decode: has_flag(args, "-d") || has_flag(args, "--decode") }),
+        "rot47" => parse_rot47_op(args)?,
+        "atbash" => .Atbash,
+        "a1z26" => .A1z26(A1z26Options { decode: has_flag(args, "-d") || has_flag(args, "--decode") }),
+        "railfence" => parse_railfence_op(args)?,
+        "ctx1" => .Ctx1(Ctx1Options { decode: has_flag(args, "-d") || has_flag(args, "--decode") }),
+        "tea" => parse_tea_op(args, .Tea)?,
+        "xtea" => parse_tea_op(args, .Xtea)?,
+        "xxtea" => parse_tea_op(args, .Xxtea)?,
+        "flask" => .FlaskDecode,
+        "keccak" | "keccak256" => .ExtraHash { algo: "keccak", seed: 0 },
+        "md4" => .ExtraHash { algo: "md4", seed: 0 },
+        "nt" | "nthash" | "ntlm" => .ExtraHash { algo: "nt", seed: 0 },
+        "ripemd160" | "rmd160" => .ExtraHash { algo: "ripemd160", seed: 0 },
+        "murmur3" | "mmh3" => parse_murmur_op(args)?,
+        "luhn" => .ExtraHash { algo: "luhn", seed: 0 },
+        "tcpck" | "ipck" => .ExtraHash { algo: "tcpck", seed: 0 },
+        "xorck" => .ExtraHash { algo: "xorck", seed: 0 },
+        "bcrypt-parse" => .BcryptParse,
+        "strip-http" => .StripHttp,
+        "dechunk" => .Dechunk,
+        "eth" => .Pkt { mode: .Eth },
+        "ipv4" => .Pkt { mode: .Ipv4 },
+        "strip-ipv4" => .Pkt { mode: .StripIpv4 },
+        "tcp" => .Pkt { mode: .Tcp },
+        "strip-tcp" => .Pkt { mode: .StripTcp },
+        "udp" => .Pkt { mode: .Udp },
+        "strip-udp" => .Pkt { mode: .StripUdp },
+        "tls" => .Pkt { mode: .Tls },
+        "ja3" => .Pkt { mode: .Ja3 },
+        "mac" => parse_mac_op(args)?,
+        "netbios" => .Netbios { decode: has_flag(args, "-d") || has_flag(args, "--decode") },
+        "ua" => .Ua,
+        "ipgroup" => parse_ipgroup_op(args)?,
+        "oid" => .Oid { decode: has_flag(args, "-d") || has_flag(args, "--decode") },
+        "x509-bundle" => .X509Bundle { json: has_flag(args, "--json") },
+        "pubkey" => .PubKeyFromCert,
+        "ssh-key" => .SshKey,
+        "csr" => .Csr,
+        "dates" => parse_dates_op(args)?,
+        "lznt1" => .Lznt1,
+        "xpress" => .Xpress,
+        "lzstring" => .LzString { b64: has_flag(args, "--b64") },
+        "strip-html" => .StripHtml { decode_entities: false },
+        "html2text" => .StripHtml { decode_entities: true },
+        "remove-exif" => .RemoveExif,
+        "exif" | "extract-exif" => .ExtractExif,
+        "id3" | "extract-id3" => .ExtractId3,
+        "uuid" => .Uuid { generate: !has_flag(args, "-d") && !has_flag(args, "--parse") },
+        "debruijn" => parse_debruijn_op(args)?,
+        "totp" => parse_totp_op(args)?,
+        "jsfmt" => .JsBeautify,
+        "php" => .PhpDeserialize,
+        "fork" => parse_fork_op(args)?,
+        "subsection" => parse_subsection_op(args)?,
+        "strip-ansi" => .StripAnsi,
+        "md" => .Md,
+        "xmlfmt" => .XmlBeautify,
+        "csv2json" | "tsv2json" => .Csv2Json { tsv: name == "tsv2json" || has_flag(args, "--tsv") },
+        "cbor2json" | "cbor" => .CborDecode,
+        "msgpack2json" | "msgpack" => .MsgpackDecode,
+        "yaml2json" | "yaml" => .Yaml2Json,
+        "json2csv" => .Json2Csv,
+        "json2yaml" => .Json2Yaml,
+        "cbor-enc" => .CborEncode,
+        "msgpack-enc" => .MsgpackEncode,
+        "bson" => .BsonDecode,
+        "jpath" => parse_jpath_op(args)?,
+        "ja4" => .Ja4,
+        "ipv6trans" => .Ipv6Trans,
+        "protoenc" => .ProtoEncode,
+        "mime" => .MimeDecode,
+        "crl" => .Crl,
+        "jwk" => .Jwk { to_pem: has_flag(args, "-d") || has_flag(args, "--pem") },
+        "tfmt" => parse_tfmt_op(args)?,
+        "xsalsa20" => parse_xsalsa20_op(args)?,
+        "fernet" => parse_fernet_op(args)?,
+        "des" => parse_des_op(args, false)?,
+        "3des" | "tripledes" => parse_des_op(args, true)?,
+        "blowfish" | "bf" => parse_bf_op(args)?,
+        "vbe" | "jse" => .VbeDecode,
+        "ssdeep" => .Ssdeep,
+        "ssdeep-cmp" => parse_ssdeep_cmp_op(args)?,
+        "comment" => .Comment,
+        "merge" => .Merge,
         "strings" => parse_strings_op(args)?,
         "hexdump" => parse_hexdump_op(args)?,
         "magic" => parse_magic_op(args)?,

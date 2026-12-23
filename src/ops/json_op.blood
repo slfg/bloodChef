@@ -1,0 +1,61 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct JsonOpOptions {
+    pub minify: bool = false
+    pub indent: u64 = 2
+}
+
+priv fn minify_json_text(src: str) -> str fails { ChefError } {
+    // Validate first via format_pretty_with so invalid JSON fails cleanly.
+    let _check = try {
+        std.json.format_pretty_with(src, std.json.PrettyOptions { indent: 0, max_output: 0 })?
+    } catch {
+        std.json.Bad { .. } => fail chef_err("invalid JSON input"),
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let in_str = false
+    let esc = false
+    for i in 0..src.len() {
+        let b = src.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+        } else if !is_ascii_ws(b) {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// JSON Beautify and Minify backed by std.json.
+pub fn run_json(input: [u8], opts: JsonOpOptions) -> Vec<u8> fails { ChefError } {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { .. } => fail chef_err("json expects valid UTF-8 input"),
+    }
+    let text = raw.trim()
+    if text.is_empty() {
+        fail chef_err("empty JSON input")
+    }
+    if opts.minify {
+        let mini = minify_json_text(text)?
+        return std.bytes.of_str("$mini\n")
+    }
+    let pretty = try {
+        std.json.format_pretty_with(text, std.json.PrettyOptions { indent: opts.indent, max_output: 0 })?
+    } catch {
+        std.json.Bad { .. } => fail chef_err("invalid JSON input"),
+    }
+    std.bytes.of_str("$pretty\n")
+}

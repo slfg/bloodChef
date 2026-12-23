@@ -1,0 +1,220 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum StatsMode {
+    All
+    Ioc
+    ChiSquare
+    Frequency
+}
+
+@derive(Copy)
+pub struct StatsOptions {
+    pub mode: StatsMode = .All
+    pub top: u64 = 16
+    pub bigrams: bool = true
+    pub json: bool = false
+}
+
+@derive(Copy)
+struct FreqEntry {
+    byte: u8
+    count: u64
+}
+
+@derive(Copy)
+struct BigramEntry {
+    a: u8
+    b: u8
+    count: u64
+}
+
+priv fn stats_english_freq(idx: u64) -> f64 {
+    match idx {
+        0 => 0.08167, 1 => 0.01492, 2 => 0.02782, 3 => 0.04253, 4 => 0.12702,
+        5 => 0.02228, 6 => 0.02015, 7 => 0.06094, 8 => 0.06966, 9 => 0.00153,
+        10 => 0.00772, 11 => 0.04025, 12 => 0.02406, 13 => 0.06749, 14 => 0.07507,
+        15 => 0.01929, 16 => 0.00095, 17 => 0.05987, 18 => 0.06327, 19 => 0.09056,
+        20 => 0.02758, 21 => 0.00978, 22 => 0.02360, 23 => 0.00150, 24 => 0.01974,
+        _ => 0.00074,
+    }
+}
+
+priv fn byte_label(b: u8) -> str {
+    let s = std.bytes.Bytes.with_capacity(4)
+    if b == '\n' { return "\\n" }
+    if b == '\r' { return "\\r" }
+    if b == '\t' { return "\\t" }
+    if b == ' ' { return "' '" }
+    if b >= 33 && b <= 126 {
+        s.push_byte(b)
+    } else {
+        s.push_str("0x")
+        s.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Lower))
+        s.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Lower))
+    }
+    s.into_str_lossy()
+}
+
+/// Index of Coincidence, Chi-square vs English, and byte/bigram frequency distribution.
+pub fn run_stats(input: [u8], opts: StatsOptions) -> Vec<u8> {
+    let byte_counts: [u64; 256] = [0; 256]
+    let letter_counts: [u64; 26] = [0; 26]
+    let letter_total: u64 = 0
+    for i in 0..input.len() {
+        let b = input[i]
+        byte_counts[b.to_u64()] += 1
+        if b >= 'A' && b <= 'Z' {
+            letter_counts[(b - 'A').to_u64()] += 1
+            letter_total += 1
+        } else if b >= 'a' && b <= 'z' {
+            letter_counts[(b - 'a').to_u64()] += 1
+            letter_total += 1
+        }
+    }
+
+    // Raw byte IoC and normalized letter IoC.
+    let byte_ioc: f64 = 0.0
+    if input.len() >= 2 {
+        let num: u64 = 0
+        for i in 0..256u64 {
+            let c = byte_counts[i]
+            if c > 1 { num += c * (c - 1) }
+        }
+        byte_ioc = num.to_f64() / (input.len() * (input.len() - 1)).to_f64()
+    }
+    let letter_ioc: f64 = 0.0
+    if letter_total >= 2 {
+        let num: u64 = 0
+        for i in 0..26u64 {
+            let c = letter_counts[i]
+            if c > 1 { num += c * (c - 1) }
+        }
+        letter_ioc = num.to_f64() / (letter_total * (letter_total - 1)).to_f64()
+    }
+    let norm_ioc = letter_ioc * 26.0
+
+    // Chi-square against English letter distribution.
+    let chi_sq: f64 = 0.0
+    if letter_total > 0 {
+        let lf = letter_total.to_f64()
+        for i in 0..26u64 {
+            let exp = stats_english_freq(i) * lf
+            let diff = letter_counts[i].to_f64() - exp
+            chi_sq += (diff * diff) / exp
+        }
+    }
+
+    // Frequency distribution sorted descending.
+    let freqs: Vec<FreqEntry> = []
+    for i in 0..256u64 {
+        if byte_counts[i] > 0 {
+            freqs.push(FreqEntry { byte: i.to_u8(), count: byte_counts[i] })
+        }
+    }
+    freqs.sort_by { a, b =>
+        if a.count > b.count { Ordering.Less } else if a.count < b.count { Ordering.Greater } else { a.byte.cmp(b.byte) }
+    }
+
+    // Top bigrams (case-folded ASCII letters).
+    let bigrams: Vec<BigramEntry> = []
+    if opts.bigrams && input.len() >= 2 {
+        let bm: Map<u64, u64> = Map.new()
+        let prev_valid = false
+        let prev_c: u8 = 0
+        for i in 0..input.len() {
+            let b = input[i]
+            let c: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            let is_let = c >= 'a' && c <= 'z'
+            if is_let && prev_valid {
+                let k = (prev_c.to_u64() << 8) | c.to_u64()
+                let cur = bm.lookup(k) ?? 0
+                bm.insert(k, cur + 1)
+            }
+            prev_valid = is_let
+            prev_c = c
+        }
+        let keys = bm.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let cnt = bm.lookup(k) ?? 0
+            bigrams.push(BigramEntry { a: ((k >> 8) & 0xff).to_u8(), b: (k & 0xff).to_u8(), count: cnt })
+        }
+        bigrams.sort_by { x, y =>
+            if x.count > y.count { Ordering.Less } else if x.count < y.count { Ordering.Greater } else { x.a.cmp(y.a) }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if opts.json {
+        out.push_str("{\"bytes\":${input.len()},\"letters\":$letter_total")
+        out.push_str(",\"byte_ioc\":${format_fixed(byte_ioc, 6)},\"letter_ioc\":${format_fixed(letter_ioc, 6)},\"normalized_ioc\":${format_fixed(norm_ioc, 4)}")
+        out.push_str(",\"chi_square\":${format_fixed(chi_sq, 4)}")
+        out.push_str(",\"top_bytes\":[")
+        let shown = if opts.top == 0 || opts.top > freqs.len() { freqs.len() } else { opts.top }
+        for i in 0..shown {
+            if i > 0 { out.push_byte(',') }
+            let pct = if input.len() > 0 { freqs[i].count.to_f64() * 100.0 / input.len().to_f64() } else { 0.0 }
+            out.push_str("{\"byte\":${freqs[i].byte.to_u64()},\"label\":")
+            push_json_str(mut out, byte_label(freqs[i].byte))
+            out.push_str(",\"count\":${freqs[i].count},\"pct\":${format_fixed(pct, 2)}}")
+        }
+        out.push_byte(']')
+        if opts.bigrams {
+            out.push_str(",\"top_bigrams\":[")
+            let bshown = if bigrams.len() > 10 { 10 } else { bigrams.len() }
+            for i in 0..bshown {
+                if i > 0 { out.push_byte(',') }
+                let pair = std.bytes.Bytes.with_capacity(2)
+                pair.push_byte(bigrams[i].a)
+                pair.push_byte(bigrams[i].b)
+                out.push_str("{\"bigram\":\"${pair.into_str_lossy()}\",\"count\":${bigrams[i].count}}")
+            }
+            out.push_byte(']')
+        }
+        out.push_str("}\n")
+        return out.into_vec()
+    }
+
+    match opts.mode {
+        .Ioc => {
+            out.push_str("letter_ioc:     ${format_fixed(letter_ioc, 6)}  (normalized x26: ${format_fixed(norm_ioc, 4)}; English ~1.73, random ~1.00)\n")
+            out.push_str("byte_ioc:       ${format_fixed(byte_ioc, 6)}  (random bytes ~0.003906)\n")
+        }
+        .ChiSquare => {
+            out.push_str("chi_square:     ${format_fixed(chi_sq, 4)}  (letters: $letter_total; lower = closer to English)\n")
+        }
+        .Frequency => {
+            let shown = if opts.top == 0 || opts.top > freqs.len() { freqs.len() } else { opts.top }
+            for i in 0..shown {
+                let pct = if input.len() > 0 { freqs[i].count.to_f64() * 100.0 / input.len().to_f64() } else { 0.0 }
+                out.push_str("${byte_label(freqs[i].byte)}\t${freqs[i].count}\t${format_fixed(pct, 2)}%\n")
+            }
+        }
+        .All => {
+            out.push_str("bytes:          ${input.len()}  (letters: $letter_total)\n")
+            out.push_str("letter_ioc:     ${format_fixed(letter_ioc, 6)}  (normalized x26: ${format_fixed(norm_ioc, 4)})\n")
+            out.push_str("byte_ioc:       ${format_fixed(byte_ioc, 6)}\n")
+            out.push_str("chi_square:     ${format_fixed(chi_sq, 4)}  (vs English; lower = closer)\n")
+            let shown = if opts.top == 0 || opts.top > freqs.len() { freqs.len() } else { opts.top }
+            if shown > 0 {
+                out.push_str("\nTop bytes:\n")
+                for i in 0..shown {
+                    let pct = if input.len() > 0 { freqs[i].count.to_f64() * 100.0 / input.len().to_f64() } else { 0.0 }
+                    out.push_str("  ${byte_label(freqs[i].byte)}\t${freqs[i].count}\t${format_fixed(pct, 2)}%\n")
+                }
+            }
+            if opts.bigrams && bigrams.len() > 0 {
+                let bshown = if bigrams.len() > 10 { 10 } else { bigrams.len() }
+                out.push_str("\nTop bigrams:\n")
+                for i in 0..bshown {
+                    let pair = std.bytes.Bytes.with_capacity(2)
+                    pair.push_byte(bigrams[i].a)
+                    pair.push_byte(bigrams[i].b)
+                    out.push_str("  ${pair.into_str_lossy()}\t${bigrams[i].count}\n")
+                }
+            }
+        }
+    }
+    out.into_vec()
+}

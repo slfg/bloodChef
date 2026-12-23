@@ -1,0 +1,539 @@
+namespace bloodchef
+
+// Simple JSON AST solely for lossless conversion to YAML, CSV, CBOR, MessagePack, and JPath.
+enum JVal {
+    Null
+    Bool { v: bool }
+    Num { raw: str, is_float: bool }
+    Str { v: str }
+    Arr { items: Vec<JVal> }
+    Obj { keys: Vec<str>, vals: Vec<JVal> }
+}
+
+priv fn jskip_ws(s: str, mut pos: u64) {
+    while pos < s.len() && is_ascii_ws(s.byte(pos)) { pos += 1 }
+}
+
+priv fn jparse_str(s: str, mut pos: u64) -> str fails { ChefError } {
+    if pos >= s.len() || s.byte(pos) != '"' { fail chef_err("expected JSON string at byte $pos") }
+    pos += 1
+    let buf = std.bytes.Bytes.new()
+    while pos < s.len() {
+        let b = s.byte(pos)
+        pos += 1
+        if b == '"' { return buf.into_str_lossy() }
+        if b == '\\' {
+            if pos >= s.len() { fail chef_err("unterminated escape in JSON string") }
+            let n = s.byte(pos); pos += 1
+            match n {
+                '"' => buf.push_byte('"'),
+                '\\' => buf.push_byte('\\'),
+                '/' => buf.push_byte('/'),
+                'b' => buf.push_byte(8),
+                'f' => buf.push_byte(12),
+                'n' => buf.push_byte('\n'),
+                'r' => buf.push_byte('\r'),
+                't' => buf.push_byte('\t'),
+                'u' => {
+                    if pos + 4 > s.len() { fail chef_err("truncated \\u escape") }
+                    let cp: u32 = 0
+                    for _ in 0..4u64 {
+                        let .Some(d) = std.enc.hex_nibble(s.byte(pos)) else { fail chef_err("invalid \\u escape") }
+                        cp = (cp << 4) | d.to_u32()
+                        pos += 1
+                    }
+                    if cp >= 0xd800 && cp <= 0xdbff && pos + 6 <= s.len() && s.byte(pos) == '\\' && s.byte(pos + 1) == 'u' {
+                        pos += 2
+                        let lo: u32 = 0
+                        for _ in 0..4u64 {
+                            let .Some(d) = std.enc.hex_nibble(s.byte(pos)) else { fail chef_err("invalid surrogate \\u") }
+                            lo = (lo << 4) | d.to_u32()
+                            pos += 1
+                        }
+                        let full = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                        let _ok = push_utf8(mut buf, full)
+                    } else {
+                        let _ok = push_utf8(mut buf, cp)
+                    }
+                }
+                _ => buf.push_byte(n),
+            }
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    fail chef_err("unterminated JSON string")
+}
+
+priv fn jparse_val(s: str, mut pos: u64, depth: u64) -> JVal fails { ChefError } {
+    if depth > 64 { fail chef_err("JSON nesting exceeds limit (64)") }
+    jskip_ws(s, mut pos)
+    if pos >= s.len() { fail chef_err("unexpected end of JSON") }
+    let b = s.byte(pos)
+    match b {
+        'n' if pos + 4 <= s.len() && s[pos..(pos + 4)] == "null" => { pos += 4; .Null }
+        't' if pos + 4 <= s.len() && s[pos..(pos + 4)] == "true" => { pos += 4; .Bool { v: true } }
+        'f' if pos + 5 <= s.len() && s[pos..(pos + 5)] == "false" => { pos += 5; .Bool { v: false } }
+        '"' => .Str { v: jparse_str(s, mut pos)? },
+        '[' => {
+            pos += 1
+            let items: Vec<JVal> = []
+            jskip_ws(s, mut pos)
+            if pos < s.len() && s.byte(pos) == ']' { pos += 1; return .Arr { items } }
+            while true {
+                items.push(jparse_val(s, mut pos, depth + 1)?)
+                jskip_ws(s, mut pos)
+                if pos >= s.len() { fail chef_err("unterminated JSON array") }
+                let ch = s.byte(pos)
+                if ch == ']' { pos += 1; break }
+                if ch != ',' { fail chef_err("expected ',' or ']' in JSON array at byte $pos") }
+                pos += 1
+            }
+            .Arr { items }
+        }
+        '{' => {
+            pos += 1
+            let keys: Vec<str> = []
+            let vals: Vec<JVal> = []
+            jskip_ws(s, mut pos)
+            if pos < s.len() && s.byte(pos) == '}' { pos += 1; return .Obj { keys, vals } }
+            while true {
+                jskip_ws(s, mut pos)
+                let k = jparse_str(s, mut pos)?
+                jskip_ws(s, mut pos)
+                if pos >= s.len() || s.byte(pos) != ':' { fail chef_err("expected ':' in JSON object at byte $pos") }
+                pos += 1
+                let v = jparse_val(s, mut pos, depth + 1)?
+                keys.push(k)
+                vals.push(v)
+                jskip_ws(s, mut pos)
+                if pos >= s.len() { fail chef_err("unterminated JSON object") }
+                let ch = s.byte(pos)
+                if ch == '}' { pos += 1; break }
+                if ch != ',' { fail chef_err("expected ',' or '}' in JSON object at byte $pos") }
+                pos += 1
+            }
+            .Obj { keys, vals }
+        }
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+            let start = pos
+            let is_float = false
+            while pos < s.len() {
+                let c = s.byte(pos)
+                if c == '.' || c == 'e' || c == 'E' { is_float = true }
+                if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' { pos += 1 }
+                else { break }
+            }
+            .Num { raw: s[start..pos].clone(), is_float }
+        }
+        _ => fail chef_err("unexpected JSON token at byte $pos"),
+    }
+}
+
+priv fn parse_json_ast(input: [u8]) -> JVal fails { ChefError } {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("JSON expects valid UTF-8") }
+    let pos: u64 = 0
+    let v = jparse_val(text, mut pos, 0)?
+    jskip_ws(text, mut pos)
+    if pos != text.len() { fail chef_err("trailing data after JSON at byte $pos") }
+    v
+}
+
+priv fn jval_to_json(val: JVal, mut out: std.bytes.Bytes) {
+    match val {
+        .Null => out.push_str("null"),
+        .Bool { v } => out.push_str(if v { "true" } else { "false" }),
+        .Num { raw, .. } => out.push_str(raw),
+        .Str { v } => push_json_str(mut out, v),
+        .Arr { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                jval_to_json(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj { keys, vals } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json_str(mut out, keys[i])
+                out.push_byte(':')
+                jval_to_json(vals[i], mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn csv_push_cell(mut out: std.bytes.Bytes, s: str) {
+    let needs_q = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs_q { out.push_str(s); return }
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\"\"") } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+priv fn jval_to_csv_cell(val: JVal) -> str {
+    match val {
+        .Null => "",
+        .Bool { v } => if v { "true" } else { "false" },
+        .Num { raw, .. } => raw.clone(),
+        .Str { v } => v.clone(),
+        _ => {
+            let b = std.bytes.Bytes.new()
+            jval_to_json(val, mut b)
+            b.into_str_lossy()
+        }
+    }
+}
+
+/// Converts a JSON array of objects to RFC 4180 CSV.
+pub fn run_json_to_csv(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let root = parse_json_ast(input)?
+    let .Arr { items } = root else { fail chef_err("json2csv expects a JSON array of objects") }
+    if items.len() == 0 { return [] }
+    let cols: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        if items[i] is .Obj { keys, .. } {
+            for j in 0..keys.len() {
+                if seen.insert(keys[j].clone()) { cols.push(keys[j].clone()) }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for j in 0..cols.len() {
+        if j > 0 { out.push_byte(',') }
+        csv_push_cell(mut out, cols[j])
+    }
+    out.push_byte('\n')
+    for i in 0..items.len() {
+        if items[i] is .Obj { keys, vals } {
+            for j in 0..cols.len() {
+                if j > 0 { out.push_byte(',') }
+                let col = cols[j]
+                let cell = ""
+                for k in 0..keys.len() {
+                    if keys[k] == col { cell = jval_to_csv_cell(vals[k]); break }
+                }
+                csv_push_cell(mut out, cell)
+            }
+            out.push_byte('\n')
+        }
+    }
+    out.into_vec()
+}
+
+priv fn yaml_quote_if_needed(s: str) -> str {
+    if s.is_empty() || s == "true" || s == "false" || s == "null" || s == "~" || s.contains(":") || s.contains("#") || s.contains("\n") || s.starts_with(" ") || s.ends_with(" ") || s.starts_with("-") || s.starts_with("[") || s.starts_with("{") {
+        let b = std.bytes.Bytes.new()
+        push_json_str(mut b, s)
+        return b.into_str_lossy()
+    }
+    s.clone()
+}
+
+priv fn jval_to_yaml(val: JVal, indent: u64, mut out: std.bytes.Bytes) {
+    match val {
+        .Null => out.push_str("null"),
+        .Bool { v } => out.push_str(if v { "true" } else { "false" }),
+        .Num { raw, .. } => out.push_str(raw),
+        .Str { v } => out.push_str(yaml_quote_if_needed(v)),
+        .Arr { items } => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte('\n'); for _ in 0..indent { out.push_str("  ") } }
+                out.push_str("- ")
+                match items[i] {
+                    .Arr { .. } | .Obj { .. } => {
+                        out.push_byte('\n')
+                        for _ in 0..(indent + 1) { out.push_str("  ") }
+                        jval_to_yaml(items[i], indent + 1, mut out)
+                    }
+                    _ => jval_to_yaml(items[i], indent + 1, mut out),
+                }
+            }
+        }
+        .Obj { keys, vals } => {
+            if keys.len() == 0 { out.push_str("{}"); return }
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte('\n'); for _ in 0..indent { out.push_str("  ") } }
+                out.push_str(yaml_quote_if_needed(keys[i]))
+                match vals[i] {
+                    .Arr { items } if items.len() > 0 => {
+                        out.push_str(":\n")
+                        for _ in 0..(indent + 1) { out.push_str("  ") }
+                        jval_to_yaml(vals[i], indent + 1, mut out)
+                    }
+                    .Obj { keys: ck, .. } if ck.len() > 0 => {
+                        out.push_str(":\n")
+                        for _ in 0..(indent + 1) { out.push_str("  ") }
+                        jval_to_yaml(vals[i], indent + 1, mut out)
+                    }
+                    _ => {
+                        out.push_str(": ")
+                        jval_to_yaml(vals[i], indent + 1, mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Converts JSON to clean YAML.
+pub fn run_json_to_yaml(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let root = parse_json_ast(input)?
+    let out = std.bytes.Bytes.new()
+    jval_to_yaml(root, 0, mut out)
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+priv fn jval_to_cbor(val: JVal, mut enc: cbor.Encoder) fails { ChefError } {
+    match val {
+        .Null => enc.null(),
+        .Bool { v } => enc.bool(v),
+        .Num { raw, is_float } => {
+            if is_float {
+                let fv = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => fail chef_err("invalid float '$raw'") }
+                enc.f64(fv)
+            } else if raw.starts_with("-") {
+                let iv = parse_i64_arg(raw, "json integer")?
+                enc.i64(iv)
+            } else {
+                let uv = parse_u64_arg(raw, "json integer")?
+                enc.u64(uv)
+            }
+        }
+        .Str { v } => enc.text(v),
+        .Arr { items } => {
+            enc.array(items.len())
+            for i in 0..items.len() { jval_to_cbor(items[i], mut enc)? }
+        }
+        .Obj { keys, vals } => {
+            enc.map(keys.len())
+            for i in 0..keys.len() {
+                enc.text(keys[i])
+                jval_to_cbor(vals[i], mut enc)?
+            }
+        }
+    }
+}
+
+/// Encodes JSON to binary CBOR using pkg/cbor.
+pub fn run_cbor_encode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let root = parse_json_ast(input)?
+    let enc = cbor.Encoder.new()
+    jval_to_cbor(root, mut enc)?
+    enc.finish()
+}
+
+priv fn jval_to_msgpack(val: JVal, mut out: std.bytes.Bytes) fails { ChefError } {
+    match val {
+        .Null => out.push_byte(0xc0),
+        .Bool { v } => out.push_byte(if v { 0xc3 } else { 0xc2 }),
+        .Num { raw, is_float } => {
+            if is_float {
+                let fv = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => fail chef_err("invalid float '$raw'") }
+                out.push_byte(0xcb)
+                out.push_u64_be(fv.to_bits())
+            } else if raw.starts_with("-") {
+                let iv = parse_i64_arg(raw, "json int")?
+                if iv >= -32 { out.push_byte((iv & 0xff).to_u8()) }
+                else if iv >= -128 { out.push_byte(0xd0); out.push_byte((iv & 0xff).to_u8()) }
+                else if iv >= -32768 { out.push_byte(0xd1); out.push_u16_be((iv & 0xffff).to_u16()) }
+                else if iv >= -2147483648 { out.push_byte(0xd2); out.push_u32_be((iv & 0xffffffff).to_u32()) }
+                else { out.push_byte(0xd3); out.push_u64_be(iv.to_u64()) }
+            } else {
+                let uv = parse_u64_arg(raw, "json uint")?
+                if uv <= 0x7f { out.push_byte(uv.to_u8()) }
+                else if uv <= 0xff { out.push_byte(0xcc); out.push_byte(uv.to_u8()) }
+                else if uv <= 0xffff { out.push_byte(0xcd); out.push_u16_be(uv.to_u16()) }
+                else if uv <= 0xffffffff { out.push_byte(0xce); out.push_u32_be(uv.to_u32()) }
+                else { out.push_byte(0xcf); out.push_u64_be(uv) }
+            }
+        }
+        .Str { v } => {
+            let n = v.len()
+            if n <= 31 { out.push_byte((0xa0 | n).to_u8()) }
+            else if n <= 0xff { out.push_byte(0xd9); out.push_byte(n.to_u8()) }
+            else if n <= 0xffff { out.push_byte(0xda); out.push_u16_be(n.to_u16()) }
+            else { out.push_byte(0xdb); out.push_u32_be(n.to_u32()) }
+            out.push_str(v)
+        }
+        .Arr { items } => {
+            let n = items.len()
+            if n <= 15 { out.push_byte((0x90 | n).to_u8()) }
+            else if n <= 0xffff { out.push_byte(0xdc); out.push_u16_be(n.to_u16()) }
+            else { out.push_byte(0xdd); out.push_u32_be(n.to_u32()) }
+            for i in 0..n { jval_to_msgpack(items[i], mut out)? }
+        }
+        .Obj { keys, vals } => {
+            let n = keys.len()
+            if n <= 15 { out.push_byte((0x80 | n).to_u8()) }
+            else if n <= 0xffff { out.push_byte(0xde); out.push_u16_be(n.to_u16()) }
+            else { out.push_byte(0xdf); out.push_u32_be(n.to_u32()) }
+            for i in 0..n {
+                jval_to_msgpack(.Str { v: keys[i].clone() }, mut out)?
+                jval_to_msgpack(vals[i], mut out)?
+            }
+        }
+    }
+}
+
+/// Encodes JSON to binary MessagePack.
+pub fn run_msgpack_encode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let root = parse_json_ast(input)?
+    let out = std.bytes.Bytes.new()
+    jval_to_msgpack(root, mut out)?
+    out.into_vec()
+}
+
+priv fn bson_u32_le(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64() | (b[pos + 1].to_u64() << 8) | (b[pos + 2].to_u64() << 16) | (b[pos + 3].to_u64() << 24)
+}
+
+priv fn bson_u64_le(b: [u8], pos: u64) -> u64 {
+    bson_u32_le(b, pos) | (bson_u32_le(b, pos + 4) << 32)
+}
+
+priv fn bson_doc_to_json(data: [u8], pos: u64, is_arr: bool, mut out: std.bytes.Bytes) -> u64 fails { ChefError } {
+    if pos + 5 > data.len() { fail chef_err("truncated BSON document") }
+    let total = bson_u32_le(data, pos)
+    let end = pos + total
+    if total < 5 || end > data.len() { fail chef_err("invalid BSON document length $total") }
+    out.push_byte(if is_arr { '[' } else { '{' })
+    let cur = pos + 4
+    let first = true
+    while cur < end - 1 {
+        let etype = data[cur]; cur += 1
+        let kstart = cur
+        while cur < end && data[cur] != 0 { cur += 1 }
+        if cur >= end { fail chef_err("unterminated BSON key") }
+        let key = std.text.from_utf8_lossy(data[kstart..cur])
+        cur += 1
+        if !first { out.push_byte(',') }
+        first = false
+        if !is_arr {
+            push_json_str(mut out, key)
+            out.push_byte(':')
+        }
+        match etype {
+            0x01 => {
+                if cur + 8 > end { fail chef_err("truncated BSON double") }
+                let fv = std.f64.from_bits(bson_u64_le(data, cur))
+                out.push_str(std.text.show(fv))
+                cur += 8
+            }
+            0x02 => {
+                if cur + 4 > end { fail chef_err("truncated BSON string len") }
+                let sl = bson_u32_le(data, cur); cur += 4
+                if sl == 0 || cur + sl > end { fail chef_err("invalid BSON string") }
+                push_json_str(mut out, std.text.from_utf8_lossy(data[cur..(cur + sl - 1)]))
+                cur += sl
+            }
+            0x03 => { cur = bson_doc_to_json(data, cur, false, mut out)? }
+            0x04 => { cur = bson_doc_to_json(data, cur, true, mut out)? }
+            0x05 => {
+                if cur + 5 > end { fail chef_err("truncated BSON binary") }
+                let bl = bson_u32_le(data, cur); cur += 5
+                if cur + bl > end { fail chef_err("truncated BSON binary data") }
+                out.push_str("\"0x${std.enc.hex_str_in(data[cur..(cur + bl)], .Lower)}\"")
+                cur += bl
+            }
+            0x07 => {
+                if cur + 12 > end { fail chef_err("truncated BSON ObjectId") }
+                out.push_str("\"${std.enc.hex_str_in(data[cur..(cur + 12)], .Lower)}\"")
+                cur += 12
+            }
+            0x08 => {
+                if cur + 1 > end { fail chef_err("truncated BSON bool") }
+                out.push_str(if data[cur] != 0 { "true" } else { "false" })
+                cur += 1
+            }
+            0x09 | 0x11 | 0x12 => {
+                if cur + 8 > end { fail chef_err("truncated BSON int64") }
+                out.push_i64(bson_u64_le(data, cur).to_i64())
+                cur += 8
+            }
+            0x0a | 0x06 => out.push_str("null"),
+            0x10 => {
+                if cur + 4 > end { fail chef_err("truncated BSON int32") }
+                let v = bson_u32_le(data, cur).to_u32().to_i32()
+                out.push_i64(v.to_i64())
+                cur += 4
+            }
+            _ => fail chef_err("unsupported BSON type 0x${std.enc.hex_str_in([etype], .Lower)}"),
+        }
+    }
+    out.push_byte(if is_arr { ']' } else { '}' })
+    end
+}
+
+/// Deserializes binary BSON document into JSON.
+pub fn run_bson_decode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.new()
+    let _end = bson_doc_to_json(input, 0, false, mut out)?
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+/// Evaluates simple JSONPath expressions (`$.a.b[0].c`, `a.b`, `$[1]`).
+pub fn run_jpath(input: [u8], path: str) -> Vec<u8> fails { ChefError } {
+    let cur = parse_json_ast(input)?
+    let p = path.trim()
+    if p.starts_with("$.") { p = p[2..p.len()].clone() }
+    else if p.starts_with("$") { p = p[1..p.len()].clone() }
+
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '.' { i += 1; continue }
+        if p.byte(i) == '[' {
+            let j = i + 1
+            while j < p.len() && p.byte(j) != ']' { j += 1 }
+            if j >= p.len() { fail usage_err("unterminated '[' in jpath '$path'") }
+            let idx = parse_u64_arg(p[(i + 1)..j], "jpath index")?
+            cur = match move cur {
+                .Arr { items } => {
+                    if idx >= items.len() { fail chef_err("jpath index $idx out of bounds (${items.len()})") }
+                    let list = items
+                    while list.len() > idx + 1 { let _ = try { list.pop()? } catch { NotFound { .. } => break } }
+                    try { list.pop()? } catch { NotFound { .. } => fail chef_err("jpath index $idx out of bounds") }
+                }
+                _ => fail chef_err("cannot index non-array at '$path'"),
+            }
+            i = j + 1
+        } else {
+            let j = i
+            while j < p.len() && p.byte(j) != '.' && p.byte(j) != '[' { j += 1 }
+            let key = p[i..j]
+            cur = match move cur {
+                .Obj { keys, vals } => {
+                    let found_idx: Option<u64> = .None
+                    for k in 0..keys.len() {
+                        if keys[k] == key { found_idx = .Some(k); break }
+                    }
+                    let .Some(fi) = found_idx else { fail chef_err("jpath key '$key' not found") }
+                    let list = vals
+                    while list.len() > fi + 1 { let _ = try { list.pop()? } catch { NotFound { .. } => break } }
+                    try { list.pop()? } catch { NotFound { .. } => fail chef_err("jpath key '$key' not found") }
+                }
+                _ => fail chef_err("cannot look up key '$key' on non-object"),
+            }
+            i = j
+        }
+    }
+    match cur {
+        .Str { v } => std.bytes.of_str("$v\n"),
+        _ => {
+            let out = std.bytes.Bytes.new()
+            jval_to_json(cur, mut out)
+            out.push_byte('\n')
+            out.into_vec()
+        }
+    }
+}

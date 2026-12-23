@@ -1,0 +1,52 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct EndianOptions {
+    pub word_size: u64 = 4
+    pub pad: bool = false
+}
+
+/// Swaps byte order within fixed-width words (2, 4, 8, or any word size >= 2).
+pub fn run_endian(input: [u8], opts: EndianOptions) -> Vec<u8> fails { ChefError } {
+    let w = opts.word_size
+    if w < 2 {
+        fail usage_err("endian word size must be at least 2")
+    }
+    if input.len() == 0 {
+        return []
+    }
+    let full_len = if opts.pad && input.len() % w != 0 {
+        ((input.len() / w) + 1) * w
+    } else {
+        input.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(full_len)
+    let i: u64 = 0
+    while i < full_len {
+        if i + w <= input.len() {
+            let j = w
+            while j > 0 {
+                j -= 1
+                out.push_byte(input[i + j])
+            }
+        } else if opts.pad {
+            let j = w
+            while j > 0 {
+                j -= 1
+                let idx = i + j
+                if idx < input.len() {
+                    out.push_byte(input[idx])
+                } else {
+                    out.push_byte(0)
+                }
+            }
+        } else {
+            // Preserve trailing partial word untouched
+            for j in i..input.len() {
+                out.push_byte(input[j])
+            }
+        }
+        i += w
+    }
+    out.into_vec()
+}

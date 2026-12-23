@@ -1,0 +1,321 @@
+namespace bloodchef
+
+const BZIP2_MAX_OUTPUT: u64 = 67_108_864
+const BZIP2_MAX_ALPHA: u64 = 258
+const BZIP2_MAX_CODE_LEN: u64 = 20
+
+@derive(Copy)
+struct BitReader {
+    data: [u8]
+    pos: u64 = 0
+    buf: u64 = 0
+    bits: u64 = 0
+}
+
+priv fn br_read(mut br: BitReader, count: u64) -> u64 fails { ChefError } {
+    if count == 0 {
+        return 0
+    }
+    while br.bits < count {
+        if br.pos >= br.data.len() {
+            fail chef_err("truncated bzip2 bitstream")
+        }
+        br.buf = (br.buf << 8) | br.data[br.pos].to_u64()
+        br.pos += 1
+        br.bits += 8
+    }
+    br.bits -= count
+    (br.buf >> br.bits) & ((1u64 << count) - 1)
+}
+
+struct BzHuff {
+    min_len: u64
+    max_len: u64
+    limit: [u64; 22]
+    base: [u64; 22]
+    perm: Vec<u64>
+}
+
+priv fn bz_build_huff(lengths: [u8], alpha_size: u64) -> BzHuff fails { ChefError } {
+    let min_l: u64 = 23
+    let max_l: u64 = 0
+    for i in 0..alpha_size {
+        let l = lengths[i].to_u64()
+        if l > BZIP2_MAX_CODE_LEN {
+            fail chef_err("invalid bzip2 Huffman code length $l")
+        }
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+    }
+    let perm: Vec<u64> = []
+    for l in min_l..(max_l + 1) {
+        for i in 0..alpha_size {
+            if lengths[i].to_u64() == l {
+                perm.push(i)
+            }
+        }
+    }
+    let base: [u64; 22] = [0; 22]
+    for i in 0..alpha_size {
+        base[lengths[i].to_u64() + 1] += 1
+    }
+    for i in 1..22u64 {
+        base[i] += base[i - 1]
+    }
+    let limit: [u64; 22] = [0; 22]
+    let vec: u64 = 0
+    for i in min_l..(max_l + 1) {
+        vec += base[i + 1] - base[i]
+        limit[i] = vec - 1
+        vec <<= 1
+    }
+    for i in (min_l + 1)..(max_l + 1) {
+        base[i] = ((limit[i - 1] + 1) << 1) - base[i]
+    }
+    BzHuff { min_len: min_l, max_len: max_l, limit, base, perm }
+}
+
+priv fn bz_decode_sym(mut br: BitReader, h: BzHuff) -> u64 fails { ChefError } {
+    let zn = h.min_len
+    let zvec = br_read(mut br, zn)?
+    while zn <= h.max_len {
+        if zvec <= h.limit[zn] {
+            let idx = zvec - h.base[zn]
+            if idx >= h.perm.len() {
+                fail chef_err("corrupt bzip2 Huffman symbol index")
+            }
+            return h.perm[idx]
+        }
+        zn += 1
+        zvec = (zvec << 1) | br_read(mut br, 1)?
+    }
+    fail chef_err("corrupt bzip2 Huffman code")
+}
+
+/// Pure-Blood Bzip2 decompressor (BZh1..BZh9, multi-block, 64 MiB safety cap).
+pub fn run_bzip2_decompress(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if input.len() < 10 || input[0] != 'B' || input[1] != 'Z' || input[2] != 'h' {
+        fail chef_err("invalid bzip2 header (expected BZh)")
+    }
+    let level = input[3]
+    if level < '1' || level > '9' {
+        fail chef_err("invalid bzip2 block size level")
+    }
+    let block_max = (level - '0').to_u64() * 100_000
+
+    let br = BitReader { data: input, pos: 4, buf: 0, bits: 0 }
+    let out = std.bytes.Bytes.new()
+
+    while true {
+        let m_hi = br_read(mut br, 24)?
+        let m_lo = br_read(mut br, 24)?
+        let magic = (m_hi << 24) | m_lo
+        if magic == 0x177245385090 {
+            // End-of-stream marker + 32-bit combined CRC
+            let _combined_crc = br_read(mut br, 32)?
+            break
+        }
+        if magic != 0x314159265359 {
+            fail chef_err("corrupt bzip2 block magic")
+        }
+
+        let _block_crc = br_read(mut br, 32)?
+        let randomized = br_read(mut br, 1)?
+        if randomized != 0 {
+            fail chef_err("randomized bzip2 blocks are unsupported")
+        }
+        let orig_ptr = br_read(mut br, 24)?
+
+        // Symbol mapping
+        let in_use_16 = br_read(mut br, 16)?
+        let seq_to_unseq: Vec<u8> = []
+        for i in 0..16u64 {
+            if (in_use_16 & (1u64 << (15 - i))) != 0 {
+                let bm = br_read(mut br, 16)?
+                for j in 0..16u64 {
+                    if (bm & (1u64 << (15 - j))) != 0 {
+                        seq_to_unseq.push((i * 16 + j).to_u8())
+                    }
+                }
+            }
+        }
+        if seq_to_unseq.len() == 0 {
+            fail chef_err("bzip2 block has empty symbol map")
+        }
+        let alpha_size = seq_to_unseq.len() + 2
+        let eob = seq_to_unseq.len() + 1
+
+        let n_groups = br_read(mut br, 3)?
+        if n_groups < 2 || n_groups > 6 {
+            fail chef_err("invalid bzip2 Huffman group count $n_groups")
+        }
+        let n_selectors = br_read(mut br, 15)?
+        if n_selectors == 0 {
+            fail chef_err("invalid bzip2 selector count 0")
+        }
+
+        let sel_mtf: Vec<u8> = []
+        for i in 0..n_groups { sel_mtf.push(i.to_u8()) }
+        let selectors: Vec<u8> = Vec.with_capacity(n_selectors)
+        for _ in 0..n_selectors {
+            let j: u64 = 0
+            while br_read(mut br, 1)? == 1 {
+                j += 1
+                if j >= n_groups {
+                    fail chef_err("invalid bzip2 selector MTF index")
+                }
+            }
+            let tmp = sel_mtf[j]
+            while j > 0 {
+                sel_mtf[j] = sel_mtf[j - 1]
+                j -= 1
+            }
+            sel_mtf[0] = tmp
+            selectors.push(tmp)
+        }
+
+        let tables: Vec<BzHuff> = []
+        for _ in 0..n_groups {
+            let curr = br_read(mut br, 5)?
+            let lens: [u8; 258] = [0; 258]
+            for i in 0..alpha_size {
+                while true {
+                    if curr < 1 || curr > 20 {
+                        fail chef_err("bzip2 Huffman code length out of range")
+                    }
+                    if br_read(mut br, 1)? == 0 {
+                        break
+                    }
+                    if br_read(mut br, 1)? == 0 {
+                        curr += 1
+                    } else {
+                        curr -= 1
+                    }
+                }
+                lens[i] = curr.to_u8()
+            }
+            tables.push(bz_build_huff(lens, alpha_size)?)
+        }
+
+        // Decode Huffman + MTF + RLE2 into BWT buffer `tt_byte`
+        let mtf: Vec<u8> = []
+        for i in 0..seq_to_unseq.len() { mtf.push(seq_to_unseq[i]) }
+        let tt_byte: Vec<u8> = []
+        let cftab: [u64; 257] = [0; 257]
+
+        let group_pos: u64 = 0
+        let selector_idx: u64 = 0
+        let cur_group: u64 = selectors[0].to_u64()
+        let run_acc: u64 = 0
+        let run_pow: u64 = 1
+
+        while true {
+            if group_pos == 50 {
+                selector_idx += 1
+                if selector_idx >= selectors.len() {
+                    fail chef_err("bzip2 ran out of Huffman selectors")
+                }
+                cur_group = selectors[selector_idx].to_u64()
+                group_pos = 0
+            }
+            group_pos += 1
+            let sym = bz_decode_sym(mut br, tables[cur_group])?
+
+            if sym == 0 || sym == 1 {
+                run_acc += (if sym == 0 { 1 } else { 2 }) * run_pow
+                run_pow <<= 1
+                if tt_byte.len() + run_acc > block_max {
+                    fail chef_err("bzip2 block exceeds declared block size")
+                }
+                continue
+            }
+            if run_acc > 0 {
+                let ch = mtf[0]
+                cftab[ch.to_u64() + 1] += run_acc
+                for _ in 0..run_acc {
+                    tt_byte.push(ch)
+                }
+                run_acc = 0
+                run_pow = 1
+            }
+            if sym == eob {
+                break
+            }
+            let mtf_idx = sym - 1
+            if mtf_idx >= mtf.len() {
+                fail chef_err("corrupt bzip2 MTF symbol")
+            }
+            let ch = mtf[mtf_idx]
+            let j = mtf_idx
+            while j > 0 {
+                mtf[j] = mtf[j - 1]
+                j -= 1
+            }
+            mtf[0] = ch
+            if tt_byte.len() >= block_max {
+                fail chef_err("bzip2 block exceeds declared block size")
+            }
+            cftab[ch.to_u64() + 1] += 1
+            tt_byte.push(ch)
+        }
+
+        let nblock = tt_byte.len()
+        if nblock == 0 {
+            continue
+        }
+        if orig_ptr >= nblock {
+            fail chef_err("bzip2 orig_ptr out of bounds")
+        }
+
+        // Cumulative counts & inverse BWT link array `tt`
+        for i in 1..257u64 {
+            cftab[i] += cftab[i - 1]
+        }
+        let pos_tab = cftab
+        let tt: Vec<u32> = Vec.with_capacity(nblock)
+        for _ in 0..nblock { tt.push(0) }
+        for i in 0..nblock {
+            let b = tt_byte[i].to_u64()
+            let dst = pos_tab[b]
+            pos_tab[b] = dst + 1
+            tt[dst] = i.to_u32()
+        }
+
+        // Walk inverse BWT while decoding RLE1 (4 identical bytes + repeat count byte).
+        let t_pos = tt[orig_ptr].to_u64()
+        let prev_b: u8 = 0
+        let same_run: u64 = 0
+        let need_count = false
+        for _ in 0..nblock {
+            let b = tt_byte[t_pos]
+            t_pos = tt[t_pos].to_u64()
+            if need_count {
+                let extra = b.to_u64()
+                if out.len() + extra > BZIP2_MAX_OUTPUT {
+                    fail chef_err("bzip2 output exceeds 64 MiB safety limit")
+                }
+                for _ in 0..extra {
+                    out.push_byte(prev_b)
+                }
+                same_run = 0
+                need_count = false
+                continue
+            }
+            if out.len() + 1 > BZIP2_MAX_OUTPUT {
+                fail chef_err("bzip2 output exceeds 64 MiB safety limit")
+            }
+            out.push_byte(b)
+            if same_run > 0 && b == prev_b {
+                same_run += 1
+                if same_run == 4 {
+                    need_count = true
+                }
+            } else {
+                prev_b = b
+                same_run = 1
+            }
+        }
+    }
+
+    out.into_vec()
+}

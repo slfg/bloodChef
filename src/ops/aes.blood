@@ -6,6 +6,7 @@ pub struct AesOptions {
     pub key_format: KeyFormat = .Hex
     pub iv_hex: Option<str> = .None
     pub aad: str = ""
+    pub mode: str = "gcm"
 }
 
 priv fn decode_aes_key(key_str: str, fmt: KeyFormat) -> Vec<u8> fails { ChefError } {
@@ -40,6 +41,15 @@ priv fn aead_err_msg(e: std.crypto.AeadError) -> str {
 /// and decrypt splits the leading 12 bytes back off.
 /// With `--iv`, output/input is `ciphertext || tag` only.
 pub fn run_aes(input: [u8], opts: AesOptions) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let m = to_lower_ascii(opts.mode)
+    if m != "gcm" {
+        let key_raw = decode_key_any(opts.key, opts.key_format, "aes")?
+        let iv_raw: Vec<u8> = match opts.iv_hex {
+            .Some(iv_s) => from_hex(iv_s, HexDecodeOptions { delimiter: .Auto })?,
+            .None => [],
+        }
+        return run_aes_mode(input, key_raw, iv_raw, m, opts.decrypt)?
+    }
     let key_bytes = decode_aes_key(opts.key, opts.key_format)?
     let key = try {
         std.crypto.AesGcmKey.new(key_bytes)?

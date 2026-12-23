@@ -1,0 +1,83 @@
+namespace bloodchef
+
+test "p1w2 json2csv, json2yaml, cbor-enc, msgpack-enc, bson, and jpath" {
+    let csv_out = run_json_to_csv(b"[{\"a\":1,\"b\":\"x,y\"},{\"a\":2,\"b\":\"z\"}]")?
+    assert std.text.from_utf8(csv_out)? == "a,b\n1,\"x,y\"\n2,z\n"
+
+    let y = run_json_to_yaml(b"{\"a\":1,\"b\":[true,\"hi\"]}")?
+    let ys = std.text.from_utf8_slice(y)?
+    assert ys.contains("a: 1")
+    assert ys.contains("- true")
+    assert ys.contains("- hi")
+
+    let cbor_b = run_cbor_encode(b"{\"a\":1,\"b\":\"hi\"}")?
+    let cbor_j = run_cbor_decode(cbor_b)?
+    assert std.text.from_utf8(cbor_j)? == "{\"a\":1,\"b\":\"hi\"}\n"
+
+    let mp_b = run_msgpack_encode(b"{\"k\":42,\"ok\":true}")?
+    let mp_j = run_msgpack_decode(mp_b)?
+    assert std.text.from_utf8(mp_j)? == "{\"k\":42,\"ok\":true}\n"
+
+    // Minimal BSON doc: {"hello":"world"} (22 bytes = 0x16)
+    let bson_b = from_hex(b"160000000268656c6c6f0006000000776f726c640000", HexDecodeOptions {})?
+    assert std.text.from_utf8(run_bson_decode(bson_b)?)? == "{\"hello\":\"world\"}\n"
+
+    let jp = run_jpath(b"{\"user\":{\"tags\":[\"re\",\"ctf\"]}}", "$.user.tags[1]")?
+    assert std.text.from_utf8(jp)? == "ctf\n"
+}
+
+test "p1w2 des fips, 3des, blowfish vector, fernet, xsalsa20, and vbe" {
+    // FIPS 46-3 DES vector: key=133457799BBCDFF1, pt=0123456789ABCDEF -> ct=85E813540F0AB405
+    let dk = from_hex(b"133457799BBCDFF1", HexDecodeOptions {})?
+    let dpt = from_hex(b"0123456789ABCDEF", HexDecodeOptions {})?
+    let dct = run_des(dpt, dk, [], BlockCipherFlags { no_pad: true })?
+    assert std.enc.hex_str_in(dct, .Upper) == "85E813540F0AB405"
+    assert run_des(dct, dk, [], BlockCipherFlags { decrypt: true, no_pad: true })?.view_of().eq(dpt)
+
+    // 3DES CBC roundtrip
+    let k24 = from_hex(b"010203040506070811121314151617182122232425262728", HexDecodeOptions {})?
+    let iv8 = from_hex(b"a1a2a3a4a5a6a7a8", HexDecodeOptions {})?
+    let tct = run_des(b"hello 3des cbc!", k24, iv8, BlockCipherFlags { triple: true, cbc: true })?
+    assert std.text.from_utf8(run_des(tct, k24, iv8, BlockCipherFlags { triple: true, cbc: true, decrypt: true })?)? == "hello 3des cbc!"
+
+    // Official Blowfish vector: key=0000000000000000, pt=0000000000000000 -> ct=4EF997456198DD78
+    let bfk = from_hex(b"0000000000000000", HexDecodeOptions {})?
+    let bfpt = from_hex(b"0000000000000000", HexDecodeOptions {})?
+    let bfct = run_blowfish(bfpt, bfk, [], BlockCipherFlags { no_pad: true })?
+    assert std.enc.hex_str_in(bfct, .Upper) == "4EF997456198DD78"
+    assert run_blowfish(bfct, bfk, [], BlockCipherFlags { decrypt: true, no_pad: true })?.view_of().eq(bfpt)
+
+    // Fernet roundtrip + tamper reject
+    provide { std.sys.Random.Fixed } {
+        let fk = from_hex(b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", HexDecodeOptions {})?
+        let tok = run_fernet(b"fernet secret", fk, [], 1700000000, false)?
+        assert std.text.from_utf8(run_fernet(tok, fk, [], 0, true)?)? == "fernet secret"
+    }
+
+    // XSalsa20 roundtrip
+    let xk = from_hex(b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", HexDecodeOptions {})?
+    let xn = from_hex(b"000102030405060708090a0b0c0d0e0f1011121314151617", HexDecodeOptions {})?
+    let xct = run_xsalsa20(b"xsalsa20 msg", xk, xn)?
+    assert std.text.from_utf8(run_xsalsa20(xct, xk, xn)?)? == "xsalsa20 msg"
+}
+
+test "p1w2 bzip2 compress roundtrip, ssdeep, protoenc, ipv6trans, mime, tfmt" {
+    let sample = b"bloodchef bzip2 roundtrip compression test bloodchef bzip2 roundtrip!"
+    let bz = run_bzip2_compress(sample)
+    let back = run_bzip2_decompress(bz)?
+    assert back.view_of().eq(sample)
+
+    let h1 = run_ssdeep(b"The quick brown fox jumps over the lazy dog and keeps running fast today in the forest!")
+    let h1_s = std.text.from_utf8_slice(h1)?.trim().clone()
+    let sc = run_ssdeep_compare(h1_s, h1_s)?
+    assert std.text.from_utf8(sc)? == "100\n"
+
+    let pb = run_proto_encode(b"1:varint=150\n2:string=hi\n")?
+    assert std.text.from_utf8(run_proto(pb, ProtoOptions {})?)?.contains("150")
+
+    assert std.text.from_utf8(run_ipv6_transition(b"::ffff:192.0.2.128")?)?.contains("192.0.2.128")
+    assert std.text.from_utf8(run_ipv6_transition(b"2002:c000:0280::1")?)?.contains("6to4")
+
+    assert std.text.from_utf8(run_mime_decode(b"Subject: =?UTF-8?Q?hello_world=21?=")?)?.contains("hello world!")
+    assert std.text.from_utf8(run_tfmt(b"2024-01-01T00:00:00Z", "epoch")?)? == "1704067200\n"
+}

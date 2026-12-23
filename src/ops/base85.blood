@@ -1,0 +1,161 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum Base85Alphabet {
+    Ascii85
+    Z85
+    Rfc1924
+}
+
+@derive(Copy)
+pub struct Base85Options {
+    pub decode: bool = false
+    pub alphabet: Base85Alphabet = .Ascii85
+    pub wrap_markers: bool = false
+}
+
+const Z85_ALPHA: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+const RFC1924_ALPHA: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+
+priv fn b85_alpha(kind: Base85Alphabet) -> str {
+    match kind {
+        .Ascii85 => "",
+        .Z85 => Z85_ALPHA,
+        .Rfc1924 => RFC1924_ALPHA,
+    }
+}
+
+priv fn b85_char(kind: Base85Alphabet, digit: u64) -> u8 {
+    match kind {
+        .Ascii85 => (33 + digit).to_u8(),
+        .Z85 => Z85_ALPHA.byte(digit),
+        .Rfc1924 => RFC1924_ALPHA.byte(digit),
+    }
+}
+
+priv fn b85_val(kind: Base85Alphabet, b: u8) -> Option<u64> {
+    if kind is .Ascii85 {
+        if b >= '!' && b <= 'u' {
+            return .Some((b - '!').to_u64())
+        }
+        return .None
+    }
+    let alpha = b85_alpha(kind)
+    for i in 0..85u64 {
+        if alpha.byte(i) == b {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u64, count: u64) {
+    if count >= 1 { out.push_byte(((v >> 24) & 0xff).to_u8()) }
+    if count >= 2 { out.push_byte(((v >> 16) & 0xff).to_u8()) }
+    if count >= 3 { out.push_byte(((v >> 8) & 0xff).to_u8()) }
+    if count >= 4 { out.push_byte((v & 0xff).to_u8()) }
+}
+
+/// Ascii85, Z85, and RFC 1924 Base85 encoding and decoding.
+pub fn run_base85(input: [u8], opts: Base85Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        let out = std.bytes.Bytes.with_capacity(input.len() * 5 / 4 + 8)
+        if opts.wrap_markers && opts.alphabet is .Ascii85 {
+            out.push_str("<~")
+        }
+        let i: u64 = 0
+        while i < input.len() {
+            let rem = input.len() - i
+            let chunk = if rem >= 4 { 4 } else { rem }
+            let val: u64 = 0
+            for j in 0..4u64 {
+                let byte_val: u64 = if j < chunk { input[i + j].to_u64() } else { 0 }
+                val = (val << 8) | byte_val
+            }
+            if opts.alphabet is .Ascii85 && val == 0 && chunk == 4 {
+                out.push_byte('z')
+            } else {
+                let digits: [u8; 5] = [0; 5]
+                let n = val
+                let k: u64 = 5
+                while k > 0 {
+                    k -= 1
+                    digits[k] = b85_char(opts.alphabet, n % 85)
+                    n /= 85
+                }
+                let emit = if !(opts.alphabet is .Z85) && chunk < 4 { chunk + 1 } else { 5 }
+                for j in 0..emit {
+                    out.push_byte(digits[j])
+                }
+            }
+            i += chunk
+        }
+        if opts.wrap_markers && opts.alphabet is .Ascii85 {
+            out.push_str("~>")
+        }
+        return out.into_vec()
+    }
+
+    // Strip whitespace; strip optional Ascii85 <~ ... ~> framing.
+    let start: u64 = 0
+    let end = input.len()
+    while start < end && is_ascii_ws(input[start]) { start += 1 }
+    while end > start && is_ascii_ws(input[end - 1]) { end -= 1 }
+    if opts.alphabet is .Ascii85 && end - start >= 4 && input[start] == '<' && input[start + 1] == '~' && input[end - 2] == '~' && input[end - 1] == '>' {
+        start += 2
+        end -= 2
+    }
+
+    let out = std.bytes.Bytes.with_capacity((end - start) * 4 / 5 + 4)
+    let group: [u64; 5] = [0; 5]
+    let g_len: u64 = 0
+    let i = start
+    while i < end {
+        let b = input[i]
+        if is_ascii_ws(b) {
+            i += 1
+            continue
+        }
+        if opts.alphabet is .Ascii85 && b == 'z' {
+            if g_len != 0 {
+                fail chef_err("invalid 'z' inside Ascii85 group at byte $i")
+            }
+            out.push_bytes([0, 0, 0, 0])
+            i += 1
+            continue
+        }
+        let .Some(d) = b85_val(opts.alphabet, b) else {
+            fail chef_err("invalid base85 character at byte $i")
+        }
+        group[g_len] = d
+        g_len += 1
+        if g_len == 5 {
+            let val: u64 = 0
+            for j in 0..5u64 {
+                val = val * 85 + group[j]
+            }
+            if val > 0xffffffff {
+                fail chef_err("base85 group overflows u32 at byte $i")
+            }
+            push_u32_be(mut out, val, 4)
+            g_len = 0
+        }
+        i += 1
+    }
+
+    if g_len > 0 {
+        if g_len == 1 {
+            fail chef_err("truncated base85 input (single trailing digit)")
+        }
+        let val: u64 = 0
+        for j in 0..5u64 {
+            let d = if j < g_len { group[j] } else { 84 }
+            val = val * 85 + d
+        }
+        if val > 0xffffffff {
+            fail chef_err("trailing base85 group overflows u32")
+        }
+        push_u32_be(mut out, val, g_len - 1)
+    }
+    out.into_vec()
+}
