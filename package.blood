@@ -3,4 +3,5 @@ Package {
     version: "0.5.0"
     entry: "bloodchef.main"
     deps: [Dep { name: "regex", source: .Blood }, Dep { name: "binfmt", source: .Blood }, Dep { name: "trie", source: .Blood }]
+    toolchain: "0.0.20"
 }

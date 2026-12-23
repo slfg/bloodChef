@@ -4,8 +4,8 @@ Lock {
       name: "binfmt"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.19"
-      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
       hash: "blake3:69557fbd3a384aad9e6aa4a89b5d3795be0fe9372703dbe6218eb5dfc8d4797f"
       path: "pkg/binfmt"
     }
@@ -13,8 +13,8 @@ Lock {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.19"
-      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
       hash: "blake3:414ca27c1349d9c1661d3c61d97cf043714687144f7b5edb557e6b83f70ed44d"
       path: "pkg/regex"
     }
@@ -22,9 +22,9 @@ Lock {
       name: "trie"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.19"
-      commit: "2d107f137191b2c89b36998034017627a48fbf34"
-      hash: "blake3:18bee7d3374d4fd9675225e4f6191bdb7ae7642b16f3d6bad3bcf60989897e87"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
+      hash: "blake3:5e481da47a09b1c4e017cd2a7f4aef78ac0c0f8d1527622f1d6a2c063761e84c"
       path: "pkg/trie"
     }
   ]
