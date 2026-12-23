@@ -1,0 +1,219 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum HashAlgo {
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+    Sha3_224
+    Sha3_256
+    Sha3_512
+    Shake128
+    Shake256
+    Blake2b
+    Blake2s
+    Blake3
+    Xxh64
+    Crc32
+    Crc32c
+    Adler32
+    Fnv1a
+    Fnv1a32
+    All
+}
+
+pub struct HashOptions {
+    pub algo: HashAlgo = .Sha256
+    pub upper: bool = false
+    pub key: str = ""
+    pub key_format: KeyFormat = .Hex
+    pub out_len: u64 = 0
+    pub identify: bool = false
+}
+
+pub fn parse_hash_algo(raw: str) -> HashAlgo fails { ChefError } {
+    let s = to_lower_ascii(raw)
+    match s {
+        "md5" => .Md5,
+        "sha1" | "sha-1" => .Sha1,
+        "sha256" | "sha-256" => .Sha256,
+        "sha384" | "sha-384" => .Sha384,
+        "sha512" | "sha-512" => .Sha512,
+        "sha3-224" | "sha3_224" => .Sha3_224,
+        "sha3-256" | "sha3_256" => .Sha3_256,
+        "sha3-512" | "sha3_512" => .Sha3_512,
+        "shake128" | "shake-128" => .Shake128,
+        "shake256" | "shake-256" => .Shake256,
+        "blake2b" => .Blake2b,
+        "blake2s" => .Blake2s,
+        "blake3" | "b3" => .Blake3,
+        "xxh64" | "xxhash64" => .Xxh64,
+        "crc32" => .Crc32,
+        "crc32c" => .Crc32c,
+        "adler32" => .Adler32,
+        "fnv1a" | "fnv1a64" => .Fnv1a,
+        "fnv1a32" => .Fnv1a32,
+        "all" => .All,
+        _ => fail usage_err("unknown hash '$raw' (expected md5, sha1, sha256, sha384, sha512, sha3-224, sha3-256, sha3-512, shake128, shake256, blake2b, blake2s, blake3, xxh64, crc32, crc32c, adler32, fnv1a, fnv1a32, or all)"),
+    }
+}
+
+priv fn u32_hex(v: u32, case: std.enc.Case) -> str {
+    let b: [u8; 4] = [
+        (v >> 24).to_u8(),
+        (v >> 16).to_u8(),
+        (v >> 8).to_u8(),
+        v.to_u8(),
+    ]
+    std.enc.hex_str_in(b, case)
+}
+
+priv fn u64_hex(v: u64, case: std.enc.Case) -> str {
+    let b: [u8; 8] = [
+        (v >> 56).to_u8(),
+        (v >> 48).to_u8(),
+        (v >> 40).to_u8(),
+        (v >> 32).to_u8(),
+        (v >> 24).to_u8(),
+        (v >> 16).to_u8(),
+        (v >> 8).to_u8(),
+        v.to_u8(),
+    ]
+    std.enc.hex_str_in(b, case)
+}
+
+priv fn digest_hex(input: [u8], algo: HashAlgo, out_len: u64, case: std.enc.Case) -> str {
+    match algo {
+        .Md5 => std.enc.hex_str_in(std.crypto.md5(input), case),
+        .Sha1 => std.enc.hex_str_in(std.crypto.sha1(input), case),
+        .Sha256 => std.enc.hex_str_in(std.crypto.sha256(input), case),
+        .Sha384 => std.enc.hex_str_in(std.crypto.sha384(input), case),
+        .Sha512 => std.enc.hex_str_in(std.crypto.sha512(input), case),
+        .Sha3_224 => std.enc.hex_str_in(std.crypto.sha3_224(input), case),
+        .Sha3_256 => std.enc.hex_str_in(std.crypto.sha3_256(input), case),
+        .Sha3_512 => std.enc.hex_str_in(std.crypto.sha3_512(input), case),
+        .Shake128 => {
+            let len: u64 = if out_len > 0 { out_len } else { 32 }
+            std.enc.hex_str_in(std.crypto.shake128(input, len), case)
+        }
+        .Shake256 => {
+            let len: u64 = if out_len > 0 { out_len } else { 64 }
+            std.enc.hex_str_in(std.crypto.shake256(input, len), case)
+        }
+        .Blake2b => std.enc.hex_str_in(std.crypto.blake2b_512(input), case),
+        .Blake2s => std.enc.hex_str_in(std.crypto.blake2s_256(input), case),
+        .Blake3 => std.enc.hex_str_in(std.hash.blake3(input), case),
+        .Xxh64 => u64_hex(std.hash.xxh64(input, 0), case),
+        .Crc32 => u32_hex(std.hash.crc32(input), case),
+        .Crc32c => u32_hex(std.hash.crc32c(input), case),
+        .Adler32 => u32_hex(std.compress.deflate.adler32(input), case),
+        .Fnv1a => u64_hex(std.hash.fnv1a(input), case),
+        .Fnv1a32 => u32_hex(std.hash.fnv1a32(input), case),
+        .All => "",
+    }
+}
+
+priv fn is_all_hex(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if std.enc.hex_nibble(s.byte(i)) is .None {
+            return false
+        }
+    }
+    true
+}
+
+priv fn identify_hash(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("hash --id expects a UTF-8 hash string"),
+    }
+    let s = raw.trim()
+    let out = std.bytes.Bytes.new()
+    if s.is_empty() {
+        fail chef_err("hash --id received empty input")
+    }
+    out.push_str("length: ${s.len()} chars\n")
+
+    if s.starts_with(r"$2a$") || s.starts_with(r"$2b$") || s.starts_with(r"$2y$") {
+        out.push_str("candidates: bcrypt\n")
+    } else if s.starts_with(r"$argon2id$") || s.starts_with(r"$argon2i$") || s.starts_with(r"$argon2d$") {
+        out.push_str("candidates: Argon2\n")
+    } else if s.starts_with(r"$scrypt$") {
+        out.push_str("candidates: scrypt\n")
+    } else if s.starts_with(r"$6$") {
+        out.push_str("candidates: SHA-512 crypt (Unix $$6$$)\n")
+    } else if s.starts_with(r"$5$") {
+        out.push_str("candidates: SHA-256 crypt (Unix $$5$$)\n")
+    } else if s.starts_with(r"$1$") {
+        out.push_str("candidates: MD5 crypt (Unix $$1$$)\n")
+    } else if s.starts_with(r"$apr1$") {
+        out.push_str("candidates: Apache APR1-MD5\n")
+    } else if s.starts_with(r"sha256$") || s.starts_with(r"pbkdf2_sha256$") {
+        out.push_str("candidates: PBKDF2-SHA256 / Django hash\n")
+    } else if s.starts_with("eyJ") && s.split(".").len() == 3 {
+        out.push_str("candidates: JWT / JWS compact token (use: bloodchef jwt)\n")
+    } else if is_all_hex(s) {
+        let bits = s.len() * 4
+        out.push_str("encoding: hex ($bits bits)\n")
+        match s.len() {
+            8 => out.push_str("candidates: CRC32, CRC32C, Adler-32, FNV-1a 32\n"),
+            16 => out.push_str("candidates: XXH64, FNV-1a 64, SipHash-2-4, MySQL323, DES crypt\n"),
+            32 => out.push_str("candidates: MD5, NTLM, LM, MD4, RIPEMD-128\n"),
+            40 => out.push_str("candidates: SHA-1, RIPEMD-160, MySQL5\n"),
+            56 => out.push_str("candidates: SHA-224, SHA3-224\n"),
+            64 => out.push_str("candidates: SHA-256, SHA3-256, BLAKE3, BLAKE2s-256, Keccak-256\n"),
+            96 => out.push_str("candidates: SHA-384, SHA3-384\n"),
+            128 => out.push_str("candidates: SHA-512, SHA3-512, BLAKE2b-512, Whirlpool\n"),
+            _ => out.push_str("candidates: unknown hex digest length\n"),
+        }
+    } else {
+        out.push_str("candidates: unrecognized hash format\n")
+    }
+    let h = compute_entropy(input)
+    out.push_str("entropy: ${format_fixed(h.entropy, 4)} bits/byte\n")
+    out.into_vec()
+}
+
+/// Computes digests, checksums, HMAC-SHA*, or identifies an unknown hash string.
+/// Note: Blood's pre-alpha `std.crypto` and BLAKE3 are unaudited.
+pub fn run_hash(input: [u8], opts: HashOptions) -> Vec<u8> fails { ChefError } {
+    if opts.identify {
+        return identify_hash(input)?
+    }
+    let case: std.enc.Case = if opts.upper { .Upper } else { .Lower }
+    let out = std.bytes.Bytes.new()
+
+    if !opts.key.is_empty() {
+        let key = decode_key_any(opts.key, opts.key_format, "hash")?
+        let hex = match opts.algo {
+            .Sha1 => std.enc.hex_str_in(std.crypto.hmac_sha1(key, input), case),
+            .Sha256 => std.enc.hex_str_in(std.crypto.hmac_sha256(key, input), case),
+            .Sha384 => std.enc.hex_str_in(std.crypto.hmac_sha384(key, input), case),
+            .Sha512 => std.enc.hex_str_in(std.crypto.hmac_sha512(key, input), case),
+            _ => fail usage_err("HMAC (-k) supports sha1, sha256, sha384, or sha512"),
+        }
+        out.push_str(hex)
+        out.push_byte('\n')
+        return out.into_vec()
+    }
+
+    if opts.algo is .All {
+        out.push_str("crc32:  ${digest_hex(input, .Crc32, 0, case)}\n")
+        out.push_str("xxh64:  ${digest_hex(input, .Xxh64, 0, case)}\n")
+        out.push_str("md5:    ${digest_hex(input, .Md5, 0, case)}\n")
+        out.push_str("sha1:   ${digest_hex(input, .Sha1, 0, case)}\n")
+        out.push_str("sha256: ${digest_hex(input, .Sha256, 0, case)}\n")
+        out.push_str("sha512: ${digest_hex(input, .Sha512, 0, case)}\n")
+        out.push_str("blake3: ${digest_hex(input, .Blake3, 0, case)}\n")
+    } else {
+        out.push_str(digest_hex(input, opts.algo, opts.out_len, case))
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}

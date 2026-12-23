@@ -1,0 +1,100 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum RotMode {
+    Alpha
+    ByteAdd
+    Rol
+    Ror
+}
+
+@derive(Copy)
+pub struct RotOptions {
+    pub mode: RotMode = .Alpha
+    pub shift: i64 = 13
+    pub reverse: bool = false
+    pub all: bool = false
+}
+
+priv fn rot_alpha_byte(b: u8, shift: u64) -> u8 {
+    let s = shift % 26
+    if b >= 'a' && b <= 'z' {
+        let idx = (b - 'a').to_u64()
+        'a' + ((idx + s) % 26).to_u8()
+    } else if b >= 'A' && b <= 'Z' {
+        let idx = (b - 'A').to_u64()
+        'A' + ((idx + s) % 26).to_u8()
+    } else {
+        b
+    }
+}
+
+priv fn norm_mod(val: i64, m: i64) -> u64 {
+    let r = val % m
+    if r < 0 { (r + m).to_u64() } else { r.to_u64() }
+}
+
+priv fn apply_rot_once(input: [u8], mode: RotMode, raw_shift: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    match mode {
+        .Alpha => {
+            let s = norm_mod(raw_shift, 26)
+            for i in 0..input.len() {
+                out.push_byte(rot_alpha_byte(input[i], s))
+            }
+        }
+        .ByteAdd => {
+            let s = norm_mod(raw_shift, 256).to_u8()
+            for i in 0..input.len() {
+                out.push_byte(input[i].wrapping_add(s))
+            }
+        }
+        .Rol => {
+            let s = norm_mod(raw_shift, 8).to_u8()
+            for i in 0..input.len() {
+                out.push_byte(input[i].rotate_left(s))
+            }
+        }
+        .Ror => {
+            let s = norm_mod(raw_shift, 8).to_u8()
+            for i in 0..input.len() {
+                out.push_byte(input[i].rotate_right(s))
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn preview_rot(data: [u8]) -> str {
+    let lim: u64 = if data.len() > 100 { 100 } else { data.len() }
+    let out = std.bytes.Bytes.with_capacity(lim + 4)
+    for i in 0..lim {
+        let b = data[i]
+        if b >= 32 && b <= 126 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('.')
+        }
+    }
+    if data.len() > lim { out.push_str("...") }
+    out.into_str_lossy()
+}
+
+/// ROT/Caesar cipher, byte ADD/SUB mod 256, and per-byte bit rotate (ROL/ROR).
+pub fn run_rot(input: [u8], opts: RotOptions) -> Vec<u8> {
+    if opts.all {
+        let count: u64 = match opts.mode {
+            .Alpha => 26,
+            .ByteAdd => 256,
+            .Rol | .Ror => 8,
+        }
+        let out = std.bytes.Bytes.new()
+        for n in 0..count {
+            let dec = apply_rot_once(input, opts.mode, n.to_i64())
+            out.push_str("$n\t${preview_rot(dec)}\n")
+        }
+        return out.into_vec()
+    }
+    let eff = if opts.reverse { -opts.shift } else { opts.shift }
+    apply_rot_once(input, opts.mode, eff)
+}

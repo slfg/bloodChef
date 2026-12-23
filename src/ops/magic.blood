@@ -1,0 +1,244 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct MagicOptions {
+    pub json: bool = false
+}
+
+priv fn starts_with_bytes(data: [u8], pat: [u8]) -> bool {
+    if data.len() < pat.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_at_eq(data: [u8], off: u64, pat: [u8]) -> bool {
+    if off + pat.len() > data.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[off + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn detect_magic_label(data: [u8]) -> (str, str) {
+    if data.len() == 0 {
+        return ("empty", "application/octet-stream")
+    }
+    if starts_with_bytes(data, b"\x7fELF") {
+        let cls = if data.len() > 4 && data[4] == 2 { "ELF 64-bit" } else { "ELF 32-bit" }
+        return (cls, "application/x-elf")
+    }
+    if starts_with_bytes(data, b"\xcf\xfa\xed\xfe") { return ("Mach-O 64-bit (little-endian)", "application/x-mach-binary") }
+    if starts_with_bytes(data, b"\xfe\xed\xfa\xcf") { return ("Mach-O 64-bit (big-endian)", "application/x-mach-binary") }
+    if starts_with_bytes(data, b"\xce\xfa\xed\xfe") { return ("Mach-O 32-bit (little-endian)", "application/x-mach-binary") }
+    if starts_with_bytes(data, b"\xfe\xed\xfa\xce") { return ("Mach-O 32-bit (big-endian)", "application/x-mach-binary") }
+    if starts_with_bytes(data, b"\xca\xfe\xba\xbe") {
+        if binfmt.fat_header(data) is .Some(_) {
+            return ("Mach-O Universal (Fat) binary", "application/x-mach-binary")
+        }
+        return ("Java class file", "application/java-vm")
+    }
+    if starts_with_bytes(data, b"\xca\xfe\xba\xbf") { return ("Mach-O Universal 64 (Fat)", "application/x-mach-binary") }
+    if starts_with_bytes(data, b"MZ") { return ("PE / DOS executable (MZ)", "application/vnd.microsoft.portable-executable") }
+    if starts_with_bytes(data, b"!<arch>\n") || starts_with_bytes(data, b"!<thin>\n") { return ("ar static archive", "application/x-archive") }
+    if starts_with_bytes(data, b"\x00asm") { return ("WebAssembly module", "application/wasm") }
+    if starts_with_bytes(data, b"dex\n") { return ("Android DEX bytecode", "application/vnd.android.dex") }
+    if starts_with_bytes(data, b"%PDF-") { return ("PDF document", "application/pdf") }
+    if starts_with_bytes(data, b"PK\x03\x04") || starts_with_bytes(data, b"PK\x05\x06") { return ("ZIP archive (or DOCX/JAR/APK)", "application/zip") }
+    if starts_with_bytes(data, b"\x1f\x8b\x08") { return ("gzip compressed data", "application/gzip") }
+    if starts_with_bytes(data, b"\x78\x9c") || starts_with_bytes(data, b"\x78\x01") || starts_with_bytes(data, b"\x78\xda") {
+        return ("zlib compressed stream", "application/zlib")
+    }
+    if starts_with_bytes(data, b"BZh") { return ("bzip2 compressed data", "application/x-bzip2") }
+    if starts_with_bytes(data, b"\xfd7zXZ\x00") { return ("XZ compressed data", "application/x-xz") }
+    if starts_with_bytes(data, b"7z\xbc\xaf\x27\x1c") { return ("7-Zip archive", "application/x-7z-compressed") }
+    if starts_with_bytes(data, b"\x28\xb5\x2f\xfd") { return ("Zstandard compressed data", "application/zstd") }
+    if starts_with_bytes(data, b"Rar!\x1a\x07") { return ("RAR archive", "application/vnd.rar") }
+    if bytes_at_eq(data, 257, b"ustar") { return ("POSIX tar archive", "application/x-tar") }
+    if starts_with_bytes(data, b"\x89PNG\r\n\x1a\n") { return ("PNG image", "image/png") }
+    if starts_with_bytes(data, b"\xff\xd8\xff") { return ("JPEG image", "image/jpeg") }
+    if starts_with_bytes(data, b"GIF87a") || starts_with_bytes(data, b"GIF89a") { return ("GIF image", "image/gif") }
+    if starts_with_bytes(data, b"BM") && data.len() > 14 { return ("BMP image", "image/bmp") }
+    if starts_with_bytes(data, b"RIFF") && bytes_at_eq(data, 8, b"WEBP") { return ("WebP image", "image/webp") }
+    if starts_with_bytes(data, b"RIFF") && bytes_at_eq(data, 8, b"WAVE") { return ("WAV audio", "audio/wav") }
+    if starts_with_bytes(data, b"RIFF") && bytes_at_eq(data, 8, b"AVI ") { return ("AVI video", "video/x-msvideo") }
+    if starts_with_bytes(data, b"\x00\x00\x01\x00") { return ("ICO icon", "image/x-icon") }
+    if starts_with_bytes(data, b"fLaC") { return ("FLAC audio", "audio/flac") }
+    if starts_with_bytes(data, b"OggS") { return ("OGG media", "audio/ogg") }
+    if starts_with_bytes(data, b"ID3") { return ("MP3 audio (ID3)", "audio/mpeg") }
+    if starts_with_bytes(data, b"SQLite format 3\x00") { return ("SQLite 3 database", "application/vnd.sqlite3") }
+    if starts_with_bytes(data, b"\x0a\x0d\x0d\x0a") { return ("PCAPNG capture", "application/x-pcapng") }
+    if starts_with_bytes(data, b"\xd4\xc3\xb2\xa1") || starts_with_bytes(data, b"\xa1\xb2\xc3\xd4") {
+        return ("PCAP capture", "application/vnd.tcpdump.pcap")
+    }
+    if starts_with_bytes(data, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") { return ("OLE2 Compound File (DOC/XLS/MSI)", "application/x-ole-storage") }
+    if starts_with_bytes(data, b"{\\rtf") { return ("RTF document", "application/rtf") }
+    if starts_with_bytes(data, b"#!") { return ("script (shebang)", "text/x-script") }
+    if starts_with_bytes(data, b"\xef\xbb\xbf") { return ("UTF-8 text (BOM)", "text/plain") }
+    if starts_with_bytes(data, b"\xff\xfe") { return ("UTF-16LE text (BOM)", "text/plain") }
+    if starts_with_bytes(data, b"\xfe\xff") { return ("UTF-16BE text (BOM)", "text/plain") }
+    if std.bytes.is_valid_utf8(data) {
+        return ("UTF-8 text", "text/plain")
+    }
+    ("unknown binary data", "application/octet-stream")
+}
+
+priv fn elf_machine_name(m: u16) -> str {
+    match m {
+        3 => "x86",
+        62 => "x86-64",
+        40 => "ARM",
+        183 => "AArch64",
+        243 => "RISC-V",
+        _ => "unknown",
+    }
+}
+
+priv fn pe_machine_name(m: u16) -> str {
+    match m {
+        0x014c => "x86 (i386)",
+        0x8664 => "x86-64 (AMD64)",
+        0xaa64 => "ARM64",
+        0x01c4 => "ARMv7",
+        _ => "unknown",
+    }
+}
+
+priv fn macho_cpu_name(c: u32) -> str {
+    match c {
+        0x01000007 => "x86-64",
+        0x0100000c => "arm64",
+        0x00000007 => "x86",
+        0x0000000c => "arm",
+        _ => "unknown",
+    }
+}
+
+priv fn push_binfmt_details(data: [u8], mut out: std.bytes.Bytes) {
+    if binfmt.parse_elf64(data) is .Some(elf) {
+        out.push_str("\n[ELF64]\n")
+        out.push_str("machine:  ${elf_machine_name(elf.ehdr.e_machine)} (${elf.ehdr.e_machine.to_u64()})\n")
+        out.push_str("entry:    0x${u64_hex(elf.ehdr.e_entry, .Lower)}\n")
+        out.push_str("sections: ${elf.shdrs.len()}, segments: ${elf.phdrs.len()}\n")
+        if binfmt.interp(data, elf) is .Some(interp) {
+            out.push_str("interp:   $interp\n")
+        }
+        if binfmt.dynamic_info(data, elf) is .Some(dyn_info) {
+            if dyn_info.needed.len() > 0 {
+                let libs = std.text.join(dyn_info.needed, ", ")
+                out.push_str("needed:   $libs\n")
+            }
+        }
+        if binfmt.glibc_needs(data, elf) is .Some(gn) {
+            if !gn.max.is_empty() {
+                out.push_str("glibc:    >= ${gn.max}\n")
+            }
+        }
+        let shown: u64 = if elf.shdrs.len() > 12 { 12 } else { elf.shdrs.len() }
+        if shown > 0 {
+            out.push_str("section table (first $shown):\n")
+            for i in 0..shown {
+                let name = binfmt.section_name(data, elf, i) ?? ""
+                if !name.is_empty() {
+                    out.push_str("  $name (${elf.shdrs[i].sh_size} B)\n")
+                }
+            }
+        }
+        return
+    }
+
+    if binfmt.parse_macho64(data) is .Some(m) {
+        out.push_str("\n[Mach-O 64]\n")
+        out.push_str("cpu:      ${macho_cpu_name(m.header.cputype)}\n")
+        out.push_str("filetype: ${m.header.filetype.to_u64()}\n")
+        if m.entryoff is .Some(entry) {
+            out.push_str("entryoff: 0x${u64_hex(entry, .Lower)}\n")
+        }
+        if m.uuid is .Some(u) {
+            out.push_str("uuid:     ${std.enc.hex_str_in(u, .Lower)}\n")
+        }
+        let signed = m.code_signature is .Some(_)
+        out.push_str("signed:   $signed\n")
+        out.push_str("segments: ${m.segments.len()}, sections: ${m.sections.len()}, dylibs: ${m.dylibs.len()}\n")
+        let shown_libs: u64 = if m.dylibs.len() > 12 { 12 } else { m.dylibs.len() }
+        for i in 0..shown_libs {
+            let d = m.dylibs[i]
+            let off = d.name_off.to_u64()
+            let len = d.name_len.to_u64()
+            if off + len <= m.dylib_names.len() {
+                let slice: [u8] = m.dylib_names[off..(off + len)]
+                out.push_str("  dylib: ${std.text.from_utf8_lossy(slice)}\n")
+            }
+        }
+        return
+    }
+
+    if binfmt.parse_pe(data) is .Some(pe) {
+        let kind = if pe.header.pe32_plus { "PE32+" } else { "PE32" }
+        let ts_ns = pe.header.time_date_stamp.to_i64() * 1_000_000_000
+        let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: ts_ns })
+        out.push_str("\n[$kind]\n")
+        out.push_str("machine:  ${pe_machine_name(pe.header.machine)}\n")
+        out.push_str("entry:    0x${u32_hex(pe.header.address_of_entry_point, .Lower)}\n")
+        out.push_str("base:     0x${u64_hex(pe.header.image_base, .Lower)}\n")
+        out.push_str("built:    $ts_str\n")
+        out.push_str("checksum: 0x${u32_hex(pe.header.checksum, .Lower)} (valid=${binfmt.checksum_matches(data, pe)})\n")
+        out.push_str("sections: ${pe.sections.len()}\n")
+        for sec in pe.sections {
+            let rwx = if sec.executable() { "X" } else { "-" }
+            let rd = if sec.readable() { "R" } else { "-" }
+            out.push_str("  ${sec.name()}  $rd$rwx  raw=${sec.size_of_raw_data.to_u64()} B  vsize=${sec.virtual_size.to_u64()} B\n")
+        }
+        let imports = binfmt.parse_imports(data, pe)
+        if imports.len() > 0 {
+            out.push_str("imports (${imports.len()} DLLs):\n")
+            let shown_dlls: u64 = if imports.len() > 10 { 10 } else { imports.len() }
+            for i in 0..shown_dlls {
+                out.push_str("  ${imports[i].dll} (${imports[i].functions.len()} funcs, ${imports[i].ordinals.len()} ords)\n")
+            }
+        }
+        return
+    }
+
+    if binfmt.parse_ar(data) is .Some(ar) {
+        out.push_str("\n[ar archive]\n")
+        out.push_str("thin:     ${ar.thin}\n")
+        out.push_str("members:  ${ar.members.len()}\n")
+        let shown: u64 = if ar.members.len() > 10 { 10 } else { ar.members.len() }
+        for i in 0..shown {
+            out.push_str("  ${ar.members[i].name} (${ar.members[i].size} B)\n")
+        }
+    }
+}
+
+/// Detects file type by magic bytes, computes entropy triage, and parses ELF64/Mach-O 64/PE/ar via `pkg/binfmt`.
+pub fn run_magic(input: [u8], opts: MagicOptions) -> Vec<u8> {
+    let info = detect_magic_label(input)
+    let ent = compute_entropy(input)
+    let out = std.bytes.Bytes.new()
+
+    if opts.json {
+        out.push_str("{\"type\":")
+        push_json_str(mut out, info.0)
+        out.push_str(",\"mime\":")
+        push_json_str(mut out, info.1)
+        out.push_str(",\"size\":${input.len()},\"entropy\":${format_fixed(ent.entropy, 4)},\"sha256\":\"${std.enc.hex_str_in(std.crypto.sha256(input), .Lower)}\"}\n")
+        return out.into_vec()
+    }
+
+    out.push_str("type:     ${info.0}\n")
+    out.push_str("mime:     ${info.1}\n")
+    out.push_str("size:     ${input.len()} bytes\n")
+    out.push_str("entropy:  ${format_fixed(ent.entropy, 4)} bits/byte (${ent.classification})\n")
+    push_binfmt_details(input, mut out)
+    out.into_vec()
+}

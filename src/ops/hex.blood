@@ -1,0 +1,182 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum HexDelimiter {
+    Auto
+    None
+    Space
+    Comma
+    Semicolon
+    Colon
+    Lf
+    Crlf
+    ZeroX
+    ZeroXComma
+    BackslashX
+}
+
+@derive(Copy)
+pub struct HexEncodeOptions {
+    pub delimiter: HexDelimiter = .None
+    pub upper: bool = false
+    pub bytes_per_line: u64 = 0
+}
+
+@derive(Copy)
+pub struct HexDecodeOptions {
+    pub delimiter: HexDelimiter = .Auto
+}
+
+pub fn parse_hex_delimiter(raw: str, allow_auto: bool) -> HexDelimiter fails { ChefError } {
+    let s = to_lower_ascii(raw)
+    match s {
+        "auto" if allow_auto => .Auto,
+        "none" | "raw" | "" => .None,
+        "space" | "sp" | " " => .Space,
+        "comma" | "," => .Comma,
+        "semicolon" | "semi-colon" | "semi" | ";" => .Semicolon,
+        "colon" | ":" => .Colon,
+        "lf" | "newline" | "line-feed" | "linefeed" | "\\n" => .Lf,
+        "crlf" | "\\r\\n" => .Crlf,
+        "0x" | "zerox" => .ZeroX,
+        "0x-comma" | "0x_comma" | "0x," | "0x-with-comma" => .ZeroXComma,
+        "backslash-x" | "\\x" | "slash-x" | "esc-x" => .BackslashX,
+        _ => fail usage_err("unknown hex separator '$raw' (expected none, space, comma, semi, colon, lf, crlf, 0x, 0x,, or \\x)"),
+    }
+}
+
+priv fn hex_prefix(d: HexDelimiter) -> str {
+    match d {
+        .ZeroX | .ZeroXComma => "0x",
+        .BackslashX => "\\x",
+        _ => "",
+    }
+}
+
+priv fn hex_sep(d: HexDelimiter) -> str {
+    match d {
+        .Space | .ZeroX => " ",
+        .Comma | .ZeroXComma => ",",
+        .Semicolon => ";",
+        .Colon => ":",
+        .Lf => "\n",
+        .Crlf => "\r\n",
+        _ => "",
+    }
+}
+
+/// Encodes raw bytes as hexadecimal text.
+pub fn to_hex(input: [u8], opts: HexEncodeOptions) -> Vec<u8> {
+    let case: std.enc.Case = if opts.upper { .Upper } else { .Lower }
+    if input.len() == 0 {
+        return []
+    }
+    if opts.delimiter is .None | .Auto && opts.bytes_per_line == 0 {
+        return std.bytes.of_str(std.enc.hex_str_in(input, case))
+    }
+
+    let prefix = hex_prefix(opts.delimiter)
+    let sep = hex_sep(opts.delimiter)
+    let est = input.len() * (2 + prefix.len() + sep.len() + 1)
+    let out = std.bytes.Bytes.with_capacity(est)
+    let col: u64 = 0
+    for i in 0..input.len() {
+        let b = input[i]
+        if i > 0 {
+            if opts.bytes_per_line > 0 && col == opts.bytes_per_line {
+                out.push_byte('\n')
+                col = 0
+            } else {
+                out.push_str(sep)
+            }
+        }
+        if !prefix.is_empty() {
+            out.push_str(prefix)
+        }
+        out.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), case))
+        out.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), case))
+        col += 1
+    }
+    out.into_vec()
+}
+
+priv fn is_hex_sep_allowed(b: u8, delim: HexDelimiter) -> bool {
+    match delim {
+        .Auto => is_ascii_ws(b) || b == ',' || b == ':' || b == ';',
+        .None => false,
+        .Space => b == ' ' || b == '\t' || b == '\n' || b == '\r',
+        .Comma => b == ',' || b == ' ' || b == '\t' || b == '\n' || b == '\r',
+        .Semicolon => b == ';' || b == ' ' || b == '\t' || b == '\n' || b == '\r',
+        .Colon => b == ':' || b == ' ' || b == '\t' || b == '\n' || b == '\r',
+        .Lf => b == '\n',
+        .Crlf => b == '\r' || b == '\n',
+        .ZeroX => is_ascii_ws(b),
+        .ZeroXComma => b == ',' || is_ascii_ws(b),
+        .BackslashX => is_ascii_ws(b),
+    }
+}
+
+priv fn hex_char_desc(b: u8) -> str {
+    if b >= 32 && b <= 126 {
+        let s = std.bytes.Bytes.with_capacity(1)
+        s.push_byte(b)
+        "'${s.into_str_lossy()}'"
+    } else {
+        let s = std.bytes.Bytes.with_capacity(4)
+        s.push_str("0x")
+        s.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Lower))
+        s.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Lower))
+        s.into_str_lossy()
+    }
+}
+
+/// Decodes hexadecimal text back into raw bytes.
+pub fn from_hex(input: [u8], opts: HexDecodeOptions) -> Vec<u8> fails { ChefError } {
+    if input.len() == 0 {
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len() / 2 + 1)
+    let have_hi = false
+    let hi: u8 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    let allow_0x = opts.delimiter is .Auto | .ZeroX | .ZeroXComma
+    let allow_slash_x = opts.delimiter is .Auto | .BackslashX
+
+    while i < input.len() {
+        let b = input[i]
+        if allow_0x && !have_hi && b == '0' && i + 1 < input.len() && (input[i + 1] == 'x' || input[i + 1] == 'X') {
+            i += 2
+            continue
+        }
+        if allow_slash_x && !have_hi && b == '\\' && i + 1 < input.len() && (input[i + 1] == 'x' || input[i + 1] == 'X') {
+            i += 2
+            continue
+        }
+        if std.enc.hex_nibble(b) is .Some(n) {
+            digits += 1
+            if !have_hi {
+                hi = n
+                have_hi = true
+            } else {
+                out.push_byte((hi << 4) | n)
+                have_hi = false
+            }
+            i += 1
+            continue
+        }
+        if is_hex_sep_allowed(b, opts.delimiter) {
+            if have_hi {
+                fail chef_err("odd hex nibble before delimiter at byte $i")
+            }
+            i += 1
+            continue
+        }
+        fail chef_err("invalid hex character ${hex_char_desc(b)} at byte $i")
+    }
+
+    if have_hi {
+        fail chef_err("odd number of hex digits ($digits)")
+    }
+    out.into_vec()
+}

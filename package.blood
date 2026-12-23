@@ -1,0 +1,6 @@
+Package {
+    name: "bloodchef"
+    version: "0.1.0"
+    entry: "bloodchef.main"
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "binfmt", source: .Blood }, Dep { name: "trie", source: .Blood }]
+}

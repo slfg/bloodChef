@@ -1,0 +1,95 @@
+namespace bloodchef
+
+/// Error returned by BloodChef parsing, decoding, crypto, regex, and recipe operations.
+pub struct ChefError {
+    pub message: str
+    pub is_usage: bool = false
+}
+
+pub fn chef_err(message: str) -> ChefError {
+    ChefError { message: message.clone(), is_usage: false }
+}
+
+pub fn usage_err(message: str) -> ChefError {
+    ChefError { message: message.clone(), is_usage: true }
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_u64_arg(s: str, label: str) -> u64 fails { ChefError } {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fail usage_err("invalid $label '$s': expected unsigned integer"),
+        std.Overflow { .. } => fail usage_err("invalid $label '$s': number too large"),
+    }
+}
+
+pub fn parse_i64_arg(s: str, label: str) -> i64 fails { ChefError } {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fail usage_err("invalid $label '$s': expected integer"),
+        std.Overflow { .. } => fail usage_err("invalid $label '$s': number too large"),
+    }
+}
+
+pub fn io_err_msg(e: std.sys.IoError) -> str {
+    if e.path.is_empty() {
+        "I/O error"
+    } else {
+        "I/O error on '${e.path}'"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum KeyFormat {
+    Hex
+    Utf8
+    Base64
+}
+
+pub fn parse_key_format(raw: str) -> KeyFormat fails { ChefError } {
+    let s = to_lower_ascii(raw)
+    match s {
+        "hex" => .Hex,
+        "utf8" | "utf-8" | "raw" | "text" | "ascii" => .Utf8,
+        "b64" | "base64" => .Base64,
+        _ => fail usage_err("unknown key format '$raw' (expected hex, utf8, or b64)"),
+    }
+}
+
+pub fn decode_key_any(key_str: str, fmt: KeyFormat, op_name: str) -> Vec<u8> fails { ChefError } {
+    if key_str.is_empty() {
+        fail usage_err("$op_name requires -k KEY")
+    }
+    let raw: [u8] = key_str
+    let key = match fmt {
+        .Hex => from_hex(raw, HexDecodeOptions { delimiter: .Auto })?,
+        .Utf8 => std.bytes.of_str(key_str),
+        .Base64 => from_base64(raw, Base64Options {})?,
+    }
+    if key.len() == 0 {
+        fail usage_err("$op_name key cannot be empty")
+    }
+    key
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}

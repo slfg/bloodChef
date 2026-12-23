@@ -1,0 +1,101 @@
+namespace bloodchef
+
+const FILETIME_EPOCH_DIFF_SECS: i64 = 11_644_473_600
+
+@derive(Copy, Eq)
+pub enum TimeUnit {
+    Auto
+    Seconds
+    Millis
+    Micros
+    Nanos
+    Filetime
+}
+
+@derive(Copy)
+pub struct TimeOptions {
+    pub unit: TimeUnit = .Auto
+}
+
+pub fn parse_time_unit(raw: str) -> TimeUnit fails { ChefError } {
+    let s = to_lower_ascii(raw)
+    match s {
+        "auto" => .Auto,
+        "s" | "sec" | "secs" | "seconds" | "unix" => .Seconds,
+        "ms" | "millis" | "milliseconds" => .Millis,
+        "us" | "micros" | "microseconds" => .Micros,
+        "ns" | "nanos" | "nanoseconds" => .Nanos,
+        "filetime" | "ft" | "win" => .Filetime,
+        _ => fail usage_err("unknown time unit '$raw' (expected auto, s, ms, us, ns, or filetime)"),
+    }
+}
+
+priv fn format_epoch_ns(ns: i64, label: str) -> str {
+    let secs = ns / 1_000_000_000
+    let ms = ns / 1_000_000
+    let ts = std.time.Timestamp { ns }
+    let rfc = std.time.format_rfc3339(ts)
+    let ft = (secs + FILETIME_EPOCH_DIFF_SECS) * 10_000_000
+    "detected:  $label\nutc:       $rfc\nepoch_s:   $secs\nepoch_ms:  $ms\nfiletime:  $ft\n"
+}
+
+/// Converts UNIX timestamps (s/ms/us/ns), Windows FILETIME, or RFC 3339 / ISO dates.
+pub fn run_time(input: [u8], opts: TimeOptions) -> Vec<u8> fails { ChefError } {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("time expects valid UTF-8 timestamp or date"),
+    }
+    let s = raw.trim()
+    if s.is_empty() {
+        fail chef_err("time input is empty")
+    }
+
+    // Try RFC 3339 / ISO date string first if it contains '-' or ':' or 'T'
+    if s.contains("-") && (s.contains("T") || s.contains("t") || s.contains(" ") || s.len() == 10) {
+        if (try std.time.parse_rfc3339(s)) is .Ok(ts) {
+            return std.bytes.of_str(format_epoch_ns(ts.ns, "rfc3339"))
+        }
+        if (try std.time.parse_date(s)) is .Ok(d) {
+            let days = std.time.days_from_civil(d)
+            let ns = days * 86_400 * 1_000_000_000
+            return std.bytes.of_str(format_epoch_ns(ns, "iso-date"))
+        }
+    }
+
+    let n = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fail chef_err("invalid timestamp '$s' (expected integer epoch or RFC 3339 date)"),
+        std.Overflow { .. } => fail chef_err("timestamp '$s' overflows i64"),
+    }
+
+    let unit: TimeUnit = if opts.unit is .Auto {
+        let mag = if n < 0 { -n } else { n }
+        if mag >= 100_000_000_000_000_000 {
+            if mag >= 116_444_736_000_000_000 { TimeUnit.Filetime } else { TimeUnit.Nanos }
+        } else if mag >= 100_000_000_000_000 {
+            .Micros
+        } else if mag >= 100_000_000_000 {
+            .Millis
+        } else {
+            .Seconds
+        }
+    } else {
+        opts.unit
+    }
+
+    match unit {
+        .Seconds => std.bytes.of_str(format_epoch_ns(n * 1_000_000_000, "unix seconds")),
+        .Millis => std.bytes.of_str(format_epoch_ns(n * 1_000_000, "unix milliseconds")),
+        .Micros => std.bytes.of_str(format_epoch_ns(n * 1_000, "unix microseconds")),
+        .Nanos => std.bytes.of_str(format_epoch_ns(n, "unix nanoseconds")),
+        .Filetime => {
+            let secs = (n / 10_000_000) - FILETIME_EPOCH_DIFF_SECS
+            let rem_100ns = n % 10_000_000
+            let ns = secs * 1_000_000_000 + rem_100ns * 100
+            std.bytes.of_str(format_epoch_ns(ns, "windows FILETIME"))
+        }
+        .Auto => std.bytes.of_str(format_epoch_ns(n * 1_000_000_000, "unix seconds")),
+    }
+}

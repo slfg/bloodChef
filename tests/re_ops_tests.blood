@@ -1,0 +1,85 @@
+namespace bloodchef
+
+test "strings extracts ascii and utf16le with offsets" {
+    let data: [u8] = [0x00, 0x01, 'h', 'i', '!', 0x00, 't', 'e', 's', 't', 0x00, 0xff, 'W', 0x00, 'I', 0x00, 'D', 0x00, 'E', 0x00, 0x00, 0x00]
+    let ascii = run_strings(data, StringsOptions { min_len: 4, offsets: true })
+    assert std.text.from_utf8(ascii)? == "0x0006: test\n"
+
+    let wide = run_strings(data, StringsOptions { min_len: 4, encoding: .Utf16Le, null_terminated: true })
+    assert std.text.from_utf8(wide)? == "WIDE\n"
+
+    let both = run_strings(data, StringsOptions { min_len: 4, encoding: .All })
+    let both_s = std.text.from_utf8(both)?
+    assert both_s.contains("[ascii] test\n")
+    assert both_s.contains("[utf16le] WIDE\n")
+}
+
+test "hash matches known vectors" {
+    let sha = run_hash(b"abc", HashOptions { algo: .Sha256 })?
+    assert std.text.from_utf8(sha)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+
+    let crc = run_hash(b"123456789", HashOptions { algo: .Crc32 })?
+    assert std.text.from_utf8(crc)? == "cbf43926\n"
+
+    let md5 = run_hash(b"abc", HashOptions { algo: .Md5, upper: true })?
+    assert std.text.from_utf8(md5)? == "900150983CD24FB0D6963F7D28E17F72\n"
+
+    let all = run_hash(b"abc", HashOptions { algo: .All })?
+    let all_s = std.text.from_utf8(all)?
+    assert all_s.contains("crc32:")
+    assert all_s.contains("md5:")
+    assert all_s.contains("sha256:")
+    assert all_s.contains("blake3:")
+}
+
+test "zlib, gzip, and raw deflate roundtrip" {
+    let src = b"bloodchef reverse engineering compression test bloodchef!"
+    let z = run_zlib(src, ZlibOptions { format: .Zlib })?
+    let zp = run_zlib(z, ZlibOptions { decompress: true, format: .Zlib })?
+    assert zp.view_of().eq(src)
+
+    let g = run_zlib(src, ZlibOptions { format: .Gzip })?
+    let gp = run_zlib(g, ZlibOptions { decompress: true, format: .Gzip })?
+    assert gp.view_of().eq(src)
+
+    let r = run_zlib(src, ZlibOptions { format: .Raw })?
+    let rp = run_zlib(r, ZlibOptions { decompress: true, format: .Raw })?
+    assert rp.view_of().eq(src)
+
+    let bad = try {
+        let _ = run_zlib(b"not zlib", ZlibOptions { decompress: true, format: .Zlib })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert bad
+}
+
+test "rot caesar, byte add/sub, and bit rotate roundtrip" {
+    let r13 = run_rot(b"Hello, World!", RotOptions {})
+    assert std.text.from_utf8_slice(r13)? == "Uryyb, Jbeyq!"
+    let back = run_rot(r13, RotOptions {})
+    assert std.text.from_utf8(back)? == "Hello, World!"
+
+    let shifted = run_rot(b"abc", RotOptions { mode: .ByteAdd, shift: 5 })
+    let unshifted = run_rot(shifted, RotOptions { mode: .ByteAdd, shift: 5, reverse: true })
+    assert std.text.from_utf8(unshifted)? == "abc"
+
+    let rol = run_rot(b"\x81\x42", RotOptions { mode: .Rol, shift: 1 })
+    assert rol[0] == 0x03
+    let ror = run_rot(rol, RotOptions { mode: .Rol, shift: 1, reverse: true })
+    assert ror[0] == 0x81
+    assert ror[1] == 0x42
+}
+
+test "url and base32 roundtrip" {
+    let ue = run_url(b"a b&c=1", UrlOptions { form: true })?
+    assert std.text.from_utf8_slice(ue)? == "a+b%26c%3D1"
+    let ud = run_url(ue, UrlOptions { decode: true, form: true })?
+    assert std.text.from_utf8(ud)? == "a b&c=1"
+
+    let b32e = run_base32(b"foobar", Base32Options {})?
+    assert std.text.from_utf8_slice(b32e)? == "MZXW6YTBOI======"
+    let b32d = run_base32(b32e, Base32Options { decode: true })?
+    assert std.text.from_utf8(b32d)? == "foobar"
+}

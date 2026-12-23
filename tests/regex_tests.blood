@@ -1,0 +1,60 @@
+namespace bloodchef
+
+test "regex matches and count" {
+    let hay = b"ip=10.0.0.1 next=192.168.1.25"
+    let m = run_regex(hay, RegexOptions { pattern: "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+" })?
+    assert std.text.from_utf8(m)? == "10.0.0.1\n192.168.1.25\n"
+
+    let cnt = run_regex(hay, RegexOptions { pattern: "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+", output: .Count })?
+    assert std.text.from_utf8(cnt)? == "2\n"
+}
+
+test "regex captures and with-captures" {
+    let hay = b"user=ana role=admin; user=bob role=dev"
+    let caps = run_regex(hay, RegexOptions { pattern: "user=(?P<name>[a-z]+) role=([a-z]+)", output: .Captures })?
+    assert std.text.from_utf8(caps)? == "ana\nadmin\nbob\ndev\n"
+
+    let both = run_regex(hay, RegexOptions { pattern: "user=(?P<name>[a-z]+) role=([a-z]+)", output: .WithCaptures })?
+    assert std.text.from_utf8(both)? == "user=ana role=admin\tname=ana\t2=admin\nuser=bob role=dev\tname=bob\t2=dev\n"
+}
+
+test "regex spans, json, highlight, and ignore-case" {
+    let hay = b"Foo bar FOO"
+    let sp = run_regex(hay, RegexOptions { pattern: "foo", ignore_case: true, output: .Spans })?
+    assert std.text.from_utf8(sp)? == "0..3: Foo\n8..11: FOO\n"
+
+    let js = run_regex(hay, RegexOptions { pattern: "foo", ignore_case: true, output: .Json })?
+    assert std.text.from_utf8(js)? == "{\"pattern\":\"foo\",\"count\":2,\"matches\":[{\"start\":0,\"end\":3,\"text\":\"Foo\",\"groups\":[]},{\"start\":8,\"end\":11,\"text\":\"FOO\",\"groups\":[]}]}\n"
+
+    let hl = run_regex(b"hi abc!", RegexOptions { pattern: "abc", output: .Highlight })?
+    let hl_s = std.text.from_utf8(hl)?
+    assert hl_s.contains("[1;31mabc")
+    assert hl_s.contains("[0m!")
+}
+
+test "regex bytes mode handles invalid utf8" {
+    let bin: [u8] = [0xff, 'A', 'B', 'C', 0xfe, '1', '2']
+    let out = run_regex(bin, RegexOptions { pattern: "[A-Z]+", unicode: false, output: .Matches })?
+    assert std.text.from_utf8(out)? == "ABC\n"
+}
+
+test "regex invalid utf8 in unicode mode fails" {
+    let bin: [u8] = [0xff, 'a']
+    let failed = try {
+        let _ = run_regex(bin, RegexOptions { pattern: "a" })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert failed
+}
+
+test "regex invalid pattern fails" {
+    let failed = try {
+        let _ = run_regex(b"abc", RegexOptions { pattern: "[unclosed" })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert failed
+}

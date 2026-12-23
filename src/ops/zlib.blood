@@ -1,0 +1,66 @@
+namespace bloodchef
+
+const MAX_DECOMP_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq)
+pub enum CompressFormat {
+    Zlib
+    Gzip
+    Raw
+}
+
+@derive(Copy)
+pub struct ZlibOptions {
+    pub decompress: bool = false
+    pub format: CompressFormat = .Zlib
+}
+
+pub fn parse_compress_format(raw: str) -> CompressFormat fails { ChefError } {
+    let s = to_lower_ascii(raw)
+    match s {
+        "zlib" => .Zlib,
+        "gzip" | "gz" => .Gzip,
+        "raw" | "deflate" => .Raw,
+        _ => fail usage_err("unknown zlib format '$raw' (expected zlib, gzip, or raw)"),
+    }
+}
+
+priv fn deflate_err_msg(e: std.compress.deflate.Error) -> str {
+    match e {
+        .Malformed => "malformed compressed stream",
+        .Truncated => "truncated compressed stream",
+        .OutputTooLarge => "decompressed output exceeds 64 MiB limit",
+        .ChecksumMismatch => "checksum mismatch in compressed stream",
+        .BlockLimit => "compressed stream exceeded block limit",
+        .UnsupportedDictionary => "compressed stream requires an unsupported preset dictionary",
+    }
+}
+
+/// Compresses or decompresses zlib, gzip, or raw DEFLATE streams.
+pub fn run_zlib(input: [u8], opts: ZlibOptions) -> Vec<u8> fails { ChefError } {
+    if !opts.decompress {
+        return match opts.format {
+            .Zlib => std.compress.deflate.deflate_zlib(input),
+            .Gzip => std.compress.gzip.compress(input),
+            .Raw => std.compress.deflate.deflate(input),
+        }
+    }
+    match opts.format {
+        .Zlib => try {
+            let dec_opts = std.compress.deflate.Options { max_out: MAX_DECOMP_BYTES }
+            std.compress.deflate.inflate_zlib(input, dec_opts)?
+        } catch {
+            e => fail chef_err(deflate_err_msg(e)),
+        },
+        .Gzip => try {
+            std.compress.gzip.decompress(input, MAX_DECOMP_BYTES)?
+        } catch {
+            e => fail chef_err("gzip decompression failed ($e)"),
+        },
+        .Raw => try {
+            std.compress.deflate.inflate_raw(input, MAX_DECOMP_BYTES)?
+        } catch {
+            e => fail chef_err(deflate_err_msg(e)),
+        },
+    }
+}

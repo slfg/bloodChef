@@ -1,0 +1,69 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct JwtOptions {
+    pub json: bool = false
+}
+
+priv fn push_jwt_claim_time(mut out: std.bytes.Bytes, payload_bytes: [u8], field: str) {
+    let cur = std.json.Cursor.new(payload_bytes)
+    let val = try {
+        cur.field(field)?.as_i64()?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    let ts_ns = val * 1_000_000_000
+    let formatted = std.time.format_rfc3339(std.time.Timestamp { ns: ts_ns })
+    out.push_str("  $field: $val ($formatted)\n")
+}
+
+/// Decodes a JWT/JWS header and payload without verifying the signature.
+pub fn run_jwt(input: [u8], opts: JwtOptions) -> Vec<u8> fails { ChefError } {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("jwt expects valid UTF-8 token"),
+    }
+    let token = raw.trim()
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        fail chef_err("invalid JWT: expected 3 dot-separated segments, got ${parts.len()}")
+    }
+    let h_raw = from_base64(parts[0], Base64Options { alphabet: .UrlNoPad })?
+    let p_raw = from_base64(parts[1], Base64Options { alphabet: .UrlNoPad })?
+    let sig_len: u64 = if parts[2].is_empty() {
+        0
+    } else {
+        (from_base64(parts[2], Base64Options { alphabet: .UrlNoPad }) ?? []).len()
+    }
+
+    let h_str = try {
+        std.text.from_utf8_slice(h_raw)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("JWT header is not valid UTF-8"),
+    }
+    let p_str = try {
+        std.text.from_utf8_slice(p_raw)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("JWT payload is not valid UTF-8"),
+    }
+
+    let out = std.bytes.Bytes.new()
+    if opts.json {
+        out.push_str("{\"header\":")
+        out.push_str(h_str)
+        out.push_str(",\"payload\":")
+        out.push_str(p_str)
+        out.push_str(",\"signature_bytes\":$sig_len,\"verified\":false}\n")
+        return out.into_vec()
+    }
+
+    let h_pretty = std.json.format_pretty(h_str) ?? h_str
+    let p_pretty = std.json.format_pretty(p_str) ?? p_str
+    out.push_str("Header:\n$h_pretty\n\nPayload:\n$p_pretty\n")
+    push_jwt_claim_time(mut out, p_raw, "iat")
+    push_jwt_claim_time(mut out, p_raw, "nbf")
+    push_jwt_claim_time(mut out, p_raw, "exp")
+    out.push_str("\nSignature: $sig_len bytes (unverified — decode only)\n")
+    out.into_vec()
+}

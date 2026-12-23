@@ -1,0 +1,99 @@
+namespace bloodchef
+
+pub struct AesOptions {
+    pub decrypt: bool = false
+    pub key: str = ""
+    pub key_format: KeyFormat = .Hex
+    pub iv_hex: Option<str> = .None
+    pub aad: str = ""
+}
+
+priv fn decode_aes_key(key_str: str, fmt: KeyFormat) -> Vec<u8> fails { ChefError } {
+    let key = decode_key_any(key_str, fmt, "aes")?
+    let n = key.len()
+    if n != std.crypto.AES128_KEY_LEN && n != std.crypto.AES256_KEY_LEN {
+        fail chef_err("invalid AES key length ($n bytes; expected 16 bytes for AES-128-GCM or 32 bytes for AES-256-GCM)")
+    }
+    key
+}
+
+priv fn decode_nonce(iv_hex: str) -> Vec<u8> fails { ChefError } {
+    let raw: [u8] = iv_hex
+    let nonce = from_hex(raw, HexDecodeOptions { delimiter: .Auto })?
+    if nonce.len() != std.crypto.AEAD_NONCE_LEN {
+        fail chef_err("invalid AES-GCM IV length (${nonce.len()} bytes; expected 12 bytes / 24 hex chars)")
+    }
+    nonce
+}
+
+priv fn aead_err_msg(e: std.crypto.AeadError) -> str {
+    match e {
+        .BadTag => "authentication failed (wrong key, wrong IV/AAD, corrupted, or truncated ciphertext)",
+        .InvalidKeyLength => "invalid AES key length (expected 16 or 32 bytes)",
+        .InvalidNonceLength => "invalid AES-GCM IV length (expected 12 bytes)",
+        .InputTooLong => "input exceeds AES-GCM maximum length",
+    }
+}
+
+/// AES-128-GCM / AES-256-GCM encrypt or decrypt using Blood's pre-alpha `std.crypto` (unaudited).
+/// Without `--iv`, encrypt prepends a random 12-byte nonce (`nonce || ciphertext || tag`)
+/// and decrypt splits the leading 12 bytes back off.
+/// With `--iv`, output/input is `ciphertext || tag` only.
+pub fn run_aes(input: [u8], opts: AesOptions) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let key_bytes = decode_aes_key(opts.key, opts.key_format)?
+    let key = try {
+        std.crypto.AesGcmKey.new(key_bytes)?
+    } catch {
+        e => fail chef_err(aead_err_msg(e)),
+    }
+    defer key.wipe()
+
+    let aad_bytes: [u8] = opts.aad
+    if opts.decrypt {
+        let out = std.bytes.Bytes.new()
+        if opts.iv_hex is .Some(iv) {
+            let nonce = decode_nonce(iv)?
+            try {
+                key.open(nonce, aad_bytes, input, mut out)?
+            } catch {
+                e => fail chef_err(aead_err_msg(e)),
+            }
+            return out.into_vec()
+        }
+        let n_len = std.crypto.AEAD_NONCE_LEN
+        if input.len() < n_len + std.crypto.AEAD_TAG_LEN {
+            fail chef_err("ciphertext too short (${input.len()} bytes; need at least ${n_len + std.crypto.AEAD_TAG_LEN} bytes for nonce + tag)")
+        }
+        let nonce: [u8] = input[0..n_len]
+        let sealed: [u8] = input[n_len..input.len()]
+        try {
+            key.open(nonce, aad_bytes, sealed, mut out)?
+        } catch {
+            e => fail chef_err(aead_err_msg(e)),
+        }
+        return out.into_vec()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(std.crypto.AEAD_NONCE_LEN + input.len() + std.crypto.AEAD_TAG_LEN)
+    if opts.iv_hex is .Some(iv) {
+        let nonce = decode_nonce(iv)?
+        try {
+            key.seal(nonce, aad_bytes, input, mut out)?
+        } catch {
+            e => fail chef_err(aead_err_msg(e)),
+        }
+        return out.into_vec()
+    }
+    let nonce = try {
+        std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
+    } catch {
+        std.os.Errno { code } => fail chef_err("failed to generate random nonce (errno $code)"),
+    }
+    out.push_bytes(nonce)
+    try {
+        key.seal(nonce, aad_bytes, input, mut out)?
+    } catch {
+        e => fail chef_err(aead_err_msg(e)),
+    }
+    out.into_vec()
+}

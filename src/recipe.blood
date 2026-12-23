@@ -1,0 +1,169 @@
+namespace bloodchef
+
+pub enum Op {
+    ToHex { opts: HexEncodeOptions }
+    FromHex { opts: HexDecodeOptions }
+    ToBase64 { opts: Base64Options }
+    FromBase64 { opts: Base64Options }
+    Base32 { opts: Base32Options }
+    Url { opts: UrlOptions }
+    Defang { opts: DefangOptions }
+    Ip { opts: IpOptions }
+    Jwt { opts: JwtOptions }
+    Xor { opts: XorOptions }
+    Rot { opts: RotOptions }
+    Aes { opts: AesOptions }
+    Zlib { opts: ZlibOptions }
+    Strings { opts: StringsOptions }
+    Hexdump { opts: HexdumpOptions }
+    Magic { opts: MagicOptions }
+    Time { opts: TimeOptions }
+    Hash { opts: HashOptions }
+    Regex { opts: RegexOptions }
+    Entropy { opts: EntropyOptions }
+}
+
+pub struct RecipeStep {
+    pub name: str
+    pub op: Op
+}
+
+pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    match op {
+        .ToHex(opts) => to_hex(input, opts),
+        .FromHex(opts) => from_hex(input, opts)?,
+        .ToBase64(opts) => to_base64(input, opts),
+        .FromBase64(opts) => from_base64(input, opts)?,
+        .Base32(opts) => run_base32(input, opts)?,
+        .Url(opts) => run_url(input, opts)?,
+        .Defang(opts) => run_defang(input, opts)?,
+        .Ip(opts) => run_ip(input, opts)?,
+        .Jwt(opts) => run_jwt(input, opts)?,
+        .Xor(opts) => run_xor(input, opts)?,
+        .Rot(opts) => run_rot(input, opts),
+        .Aes(opts) => run_aes(input, opts)?,
+        .Zlib(opts) => run_zlib(input, opts)?,
+        .Strings(opts) => run_strings(input, opts),
+        .Hexdump(opts) => run_hexdump(input, opts)?,
+        .Magic(opts) => run_magic(input, opts),
+        .Time(opts) => run_time(input, opts)?,
+        .Hash(opts) => run_hash(input, opts)?,
+        .Regex(opts) => run_regex(input, opts)?,
+        .Entropy(opts) => run_entropy(input, opts),
+    }
+}
+
+priv fn flush_token(mut cur: std.bytes.Bytes, mut has_tok: bool, mut tokens: Vec<str>) {
+    if has_tok {
+        tokens.push(std.text.from_utf8_lossy(cur))
+        cur.clear()
+        has_tok = false
+    }
+}
+
+/// Tokenizes a recipe string into stages split on unquoted `|` or `;`.
+pub fn parse_recipe(recipe: str) -> Vec<RecipeStep> fails { ChefError } {
+    let stages: Vec<Vec<str>> = []
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_tok = false
+    let quote: u8 = 0
+    let i: u64 = 0
+
+    while i < recipe.len() {
+        let b = recipe.byte(i)
+        if quote == '\'' {
+            if b == '\'' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+            i += 1
+            continue
+        }
+        if quote == '"' {
+            if b == '"' {
+                quote = 0
+                i += 1
+                continue
+            }
+            if b == '\\' && i + 1 < recipe.len() {
+                let n = recipe.byte(i + 1)
+                match n {
+                    '"' | '\\' => { cur.push_byte(n); i += 2 }
+                    'n' => { cur.push_byte('\n'); i += 2 }
+                    'r' => { cur.push_byte('\r'); i += 2 }
+                    't' => { cur.push_byte('\t'); i += 2 }
+                    _ => { cur.push_byte(b); i += 1 }
+                }
+                continue
+            }
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+
+        if b == '\'' || b == '"' {
+            quote = b
+            has_tok = true
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < recipe.len() {
+            cur.push_byte(recipe.byte(i + 1))
+            has_tok = true
+            i += 2
+            continue
+        }
+        if is_ascii_ws(b) {
+            flush_token(mut cur, mut has_tok, mut tokens)
+            i += 1
+            continue
+        }
+        if b == '|' || b == ';' {
+            flush_token(mut cur, mut has_tok, mut tokens)
+            if tokens.len() > 0 {
+                stages.push(move tokens)
+                tokens = []
+            }
+            i += 1
+            continue
+        }
+        cur.push_byte(b)
+        has_tok = true
+        i += 1
+    }
+
+    if quote != 0 {
+        fail usage_err("unterminated quote in recipe")
+    }
+    flush_token(mut cur, mut has_tok, mut tokens)
+    if tokens.len() > 0 {
+        stages.push(move tokens)
+    }
+    if stages.len() == 0 {
+        fail usage_err("recipe is empty")
+    }
+
+    let steps: Vec<RecipeStep> = []
+    for stage in stages {
+        let raw_name = stage[0]
+        let name = canonical_op_name(raw_name)
+        let rest: Vec<str> = []
+        for j in 1..stage.len() {
+            rest.push(stage[j].clone())
+        }
+        let op = parse_op(raw_name, rest)?
+        steps.push(RecipeStep { name, op })
+    }
+    steps
+}
+
+/// Executes a parsed pipeline step by step.
+pub fn bake_steps(steps: [RecipeStep], move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let data = move input
+    for step in steps {
+        data = apply_op(step.op, data)?
+    }
+    data
+}

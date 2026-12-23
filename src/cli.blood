@@ -1,0 +1,907 @@
+namespace bloodchef
+
+pub const VERSION: str = "0.4.0"
+
+pub struct IoConfig {
+    pub inline_input: Option<str> = .None
+    pub input_file: Option<str> = .None
+    pub output_file: Option<str> = .None
+    pub trace: bool = false
+    pub show_help: bool = false
+    pub show_version: bool = false
+}
+
+pub struct ParsedCli {
+    pub is_recipe: bool = false
+    pub command: str = ""
+    pub recipe: str = ""
+    pub op_args: Vec<str> = []
+    pub io: IoConfig = IoConfig {}
+}
+
+pub fn canonical_op_name(name: str) -> str {
+    let lower = to_lower_ascii(name)
+    match lower {
+        "hex" | "to-hex" | "from-hex" => lower,
+        "b64" | "base64" => "b64",
+        "to-base64" | "to-b64" => "to-base64",
+        "from-base64" | "from-b64" => "from-base64",
+        "b32" | "base32" => "b32",
+        "url" | "urlencode" | "percent" => "url",
+        "defang" | "refang" => lower,
+        "ip" | "cidr" | "ipinfo" => "ip",
+        "jwt" => "jwt",
+        "aes" | "aes-enc" | "aes-dec" => lower,
+        "xor" => "xor",
+        "rot" | "rot13" | "caesar" => "rot",
+        "zlib" | "inflate" | "deflate" | "gzip" => lower,
+        "strings" | "str" => "strings",
+        "hexdump" | "hd" | "xxd" => "hexdump",
+        "magic" | "file" | "bininfo" => "magic",
+        "time" | "ts" | "epoch" => "time",
+        "hash" | "digest" | "sum" | "hmac" => "hash",
+        "regex" | "rgx" => "regex",
+        "entropy" | "ent" => "entropy",
+        _ => lower,
+    }
+}
+
+pub fn help_text() -> str {
+    """
+    bloodchef $VERSION — Reverse-engineering, networking & forensics CLI in Blood
+
+    Usage:
+      bloodchef <op> [flags] [-i TEXT | -f FILE] [-o FILE]
+      bloodchef "<op> | <op> ..." [-i TEXT | -f FILE] [-o FILE] [-v]
+
+    Encoding & Crypto:
+      hex      [-d] [-s SEP] [-u] [-w N] [--strict]
+      b64      [-d] [--url] [--no-pad] [-w N] [--strict]
+      b32      [-d] [--hex] [--no-pad]
+      xor      -k KEY [--kf hex|utf8|b64] [--null]
+               -B [--key-len N] [--top N] [--crib STR] [--raw | --json]
+      rot      [-d] [-n N] [--byte | --rol | --ror] [--all]
+      aes      [-d] -k KEY [--kf hex|utf8|b64] [--iv HEX] [--aad TEXT]
+      zlib     [-d] [-m zlib|gzip|raw]
+
+    Hashing:
+      hash     [ALGO | all] [-u] [-k KEY [--kf fmt]] [--len N] [--id]
+
+    Networking:
+      url      [-d] [--form] [--parse | --puny] [--json]
+      defang   [-d]
+      ip       [--contains IP] [--json]
+      jwt      [--json]
+
+    Forensics & Analysis:
+      magic    [--json]   (file type, entropy & ELF64/Mach-O/PE/ar inspection)
+      hexdump  [-d] [-w N] [-n LEN] [--skip OFF]
+      strings  [-n MIN] [--enc ascii|utf16le|utf16be|all] [--offsets] [--null]
+      time     [-u auto|s|ms|us|ns|filetime]
+      regex    <PAT> [--icase] [-m] [--dotall] [-w] [--bytes] [--sep S]
+               [--caps | --both | --spans | --count | --hl | --json]
+      entropy  [-r | --json | --table] [-H] [-b N] [-p N]
+
+    I/O:
+      -i TEXT  Inline input (default: stdin)
+      -f FILE  Read input from file ('-' for stdin)
+      -o FILE  Write output to file (default: stdout)
+      -v       Trace recipe steps on stderr
+      -h       Show help (per op: bloodchef <op> -h)
+      -V       Show version
+
+    Note: std.crypto (AES-GCM, digests, HMAC) and BLAKE3 are pre-alpha and unaudited.
+
+    Examples:
+      bloodchef magic -f ./bloodchef
+      bloodchef "hex -d | xor -B --top 3" -i "1b37373331363f78151b7f2b783431333d78397828372d363c78373e783a393b3736"
+      bloodchef ip --contains 10.42.0.5 -i "10.0.0.0/8"
+      bloodchef defang -i "https://evil.example/a?x=1"
+      bloodchef hash sha256 -k secret --kf utf8 -i "payload"
+    """
+}
+
+pub fn op_help(raw_op: str) -> str {
+    let op = canonical_op_name(raw_op)
+    match op {
+        "hex" | "to-hex" | "from-hex" =>
+            """
+            bloodchef hex [-d] [-s SEP] [-u] [-w N] [--strict]
+
+              -d       Decode hex to bytes (default: encode)
+              -s SEP   none, space, comma, semi, colon, lf, crlf, 0x, 0x,, \\x
+                       (default: none on encode, auto on decode)
+              -u       Uppercase digits (encode)
+              -w N     Wrap every N bytes (encode)
+              --strict Reject whitespace/prefixes (decode)
+            """,
+        "b64" | "to-base64" | "from-base64" =>
+            """
+            bloodchef b64 [-d] [--url] [--no-pad] [-w N] [--strict]
+
+              -d       Decode Base64 to bytes (default: encode)
+              --url    URL-safe alphabet (- and _)
+              --no-pad Omit '=' padding
+              -w N     Wrap every N chars (encode)
+              --strict Enforce RFC 4648 rules and reject whitespace (decode)
+            """,
+        "aes" | "aes-enc" | "aes-dec" =>
+            """
+            bloodchef aes [-d] -k KEY [--kf hex|utf8|b64] [--iv HEX] [--aad TEXT]
+
+              -d          Decrypt (default: encrypt)
+              -k KEY      16- or 32-byte key (AES-128/256-GCM)
+              --kf FMT    Key format: hex (default), utf8, b64
+              --iv HEX    12-byte nonce in hex (24 chars); omitted = random nonce prepended
+              --aad TEXT  Optional associated authenticated data
+
+            Note: uses Blood's pre-alpha std.crypto (unaudited; not for production).
+            """,
+        "regex" =>
+            """
+            bloodchef regex <PAT> [flags]
+
+              -p PAT    Pattern (if not passed positionally)
+              --icase   Case-insensitive
+              -m        Multiline (^ and $ match lines)
+              --dotall  '.' matches newlines
+              -w        Whole-word boundaries
+              --longest Leftmost-longest match
+              --bytes   Raw byte mode (non-UTF-8 safe)
+              --sep S   Join separator (default: \\n; supports \\n \\r \\t \\0)
+              --caps    Capture groups only
+              --both    Matches with capture groups
+              --spans   Byte offsets (lo..hi: match)
+              --count   Match count
+              --hl      ANSI highlight matches
+              --json    JSON output
+            """,
+        "b32" =>
+            """
+            bloodchef b32 [-d] [--hex] [--no-pad]
+
+              -d        Decode Base32 to bytes (default: encode)
+              --hex     Use Base32hex alphabet (RFC 4648)
+              --no-pad  Omit '=' padding
+            """,
+        "url" =>
+            """
+            bloodchef url [-d] [--form] [--parse | --puny] [--json]
+
+              -d       Decode percent-encoding (or punycode with --puny)
+              --form   Map spaces to '+' (application/x-www-form-urlencoded)
+              --parse  Parse URL into scheme, host, port, path, query params, origin
+              --puny   Convert IDN/punycode domain (ASCII <-> Unicode)
+              --json   JSON output (with --parse)
+            """,
+        "defang" | "refang" =>
+            """
+            bloodchef defang [-d]
+
+              -d  Refang URLs, domains, and IPv4 addresses (hxxp[://], [.], [@])
+            """,
+        "ip" =>
+            """
+            bloodchef ip [--contains IP] [--json]
+
+              --contains IP  Check if CIDR input contains IP (prints true/false)
+              --json         JSON output
+            """,
+        "jwt" =>
+            """
+            bloodchef jwt [--json]
+
+              --json  JSON output (decode-only; does not verify signature)
+            """,
+        "magic" =>
+            """
+            bloodchef magic [--json]
+
+              --json  Summary JSON (default prints ELF64/Mach-O 64/PE/ar headers via binfmt)
+            """,
+        "hexdump" =>
+            """
+            bloodchef hexdump [-d] [-w N] [-n LEN] [--skip OFF]
+
+              -d          Reverse hexdump back into raw bytes
+              -w N        Bytes per line (default: 16)
+              -n LEN      Max bytes to dump
+              --skip OFF  Start offset in bytes
+            """,
+        "time" =>
+            """
+            bloodchef time [-u auto|s|ms|us|ns|filetime]
+
+              -u UNIT  Force epoch unit (default: auto; also accepts RFC 3339 / ISO dates)
+            """,
+        "xor" =>
+            """
+            bloodchef xor -k KEY [--kf hex|utf8|b64] [--null]
+            bloodchef xor -B [--key-len N] [--top N] [--crib STR] [--null] [--raw | --json]
+
+              -k KEY       Repeating XOR key
+              --kf FMT     Key format: hex (default), utf8, b64
+              --null       Null-preserving XOR (leave 0x00 and byte == key unchanged)
+              -B, --brute  Brute-force XOR using English frequency scoring
+              --key-len N  Recover fixed repeating key of length N (default: 1)
+              --top N      Show top N single-byte candidates (default: 5; 0 = all)
+              --crib STR   Keep only candidates containing STR
+              --raw        Output raw bytes of best candidate (for piping)
+              --json       Output candidates as JSON
+            """,
+        "rot" =>
+            """
+            bloodchef rot [-d] [-n N] [--byte | --rol | --ror] [--all]
+
+              -d       Reverse shift/rotation
+              -n N     Shift amount (default: 13 for alpha; 1 for --rol/--ror)
+              --byte   Wrapping byte ADD/SUB mod 256
+              --rol    Bit-rotate each byte left
+              --ror    Bit-rotate each byte right
+              --all    Print every shift (26 alpha, 256 byte, 8 bit)
+            """,
+        "zlib" | "inflate" | "deflate" | "gzip" =>
+            """
+            bloodchef zlib [-d] [-m zlib|gzip|raw]
+
+              -d      Decompress (default: compress; 64 MiB safety cap)
+              -m FMT  Stream format: zlib (default), gzip, raw (DEFLATE)
+            """,
+        "strings" =>
+            """
+            bloodchef strings [-n MIN] [--enc ascii|utf16le|utf16be|all] [--offsets] [--null]
+
+              -n MIN     Minimum string length (default: 4)
+              --enc ENC  ascii (default), utf16le, utf16be, all
+              --offsets  Prefix each string with hex byte offset
+              --null     Require null terminator
+            """,
+        "hash" =>
+            """
+            bloodchef hash [ALGO | all] [-u] [-k KEY [--kf fmt]] [--len N] [--id]
+
+              ALGO     md5, sha1, sha256 (default), sha384, sha512, sha3-224, sha3-256,
+                       sha3-512, shake128, shake256, blake2b, blake2s, blake3, xxh64,
+                       crc32, crc32c, adler32, fnv1a, fnv1a32, all
+              -u       Uppercase hex output
+              -k KEY   Compute HMAC-SHA{1,256,384,512}
+              --kf FMT Key format: hex (default), utf8, b64
+              --len N  Output byte length for shake128/shake256
+              --id     Identify an unknown hash string (Analyse Hash)
+
+            Note: Blood's pre-alpha std.crypto and BLAKE3 are unaudited.
+            """,
+        "entropy" =>
+            """
+            bloodchef entropy [-r | --json | --table] [-H] [-b N] [-p N]
+
+              -r       Raw entropy number only
+              --json   JSON output
+              --table  TSV table output
+              -H       Byte frequency histogram
+              -b N     Per-block entropy scan (N bytes/block)
+              -p N     Decimal places (0..=9, default: 6)
+            """,
+        _ => help_text(),
+    }
+}
+
+priv fn need_val(args: [str], i: u64, flag: str) -> str fails { ChefError } {
+    if i + 1 >= args.len() {
+        fail usage_err("flag '$flag' requires a value")
+    }
+    args[i + 1].clone()
+}
+
+priv fn unescape_sep(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            match n {
+                'n' => { out.push_byte('\n'); i += 2 }
+                'r' => { out.push_byte('\r'); i += 2 }
+                't' => { out.push_byte('\t'); i += 2 }
+                '0' => { out.push_byte(0); i += 2 }
+                '\\' => { out.push_byte('\\'); i += 2 }
+                _ => { out.push_byte(b); i += 1 }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_hex_op(args: [str], force_decode: bool) -> Op fails { ChefError } {
+    let decode = force_decode
+    let has_sep = false
+    let sep_raw = ""
+    let upper = false
+    let wrap: u64 = 0
+    let strict = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "-s" | "--sep" | "--delimiter" => {
+                sep_raw = need_val(args, i, a)?
+                has_sep = true
+                i += 2
+            }
+            "-u" | "--upper" => { upper = true; i += 1 }
+            "-w" | "--wrap" | "--bytes-per-line" => {
+                wrap = parse_u64_arg(need_val(args, i, a)?, "wrap")?
+                i += 2
+            }
+            "--strict" => { strict = true; i += 1 }
+            _ => fail usage_err("unknown hex option '$a'"),
+        }
+    }
+    if decode {
+        let delimiter: HexDelimiter = if strict {
+            .None
+        } else if has_sep {
+            parse_hex_delimiter(sep_raw, true)?
+        } else {
+            .Auto
+        }
+        return .FromHex(HexDecodeOptions { delimiter })
+    }
+    let delimiter: HexDelimiter = if has_sep {
+        parse_hex_delimiter(sep_raw, false)?
+    } else {
+        .None
+    }
+    .ToHex(HexEncodeOptions { delimiter, upper, bytes_per_line: wrap })
+}
+
+priv fn parse_b64_op(args: [str], force_decode: bool) -> Op fails { ChefError } {
+    let decode = force_decode
+    let url = false
+    let no_pad = false
+    let strict = false
+    let wrap: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--url" => { url = true; i += 1 }
+            "--no-pad" | "--nopad" => { no_pad = true; i += 1 }
+            "-w" | "--wrap" => {
+                wrap = parse_u64_arg(need_val(args, i, a)?, "wrap")?
+                i += 2
+            }
+            "--strict" => { strict = true; i += 1 }
+            "--lenient" => { strict = false; i += 1 }
+            _ => fail usage_err("unknown b64 option '$a'"),
+        }
+    }
+    let alphabet: std.enc.Base64 = if url {
+        if no_pad { .UrlNoPad } else { .Url }
+    } else {
+        if no_pad { .StandardNoPad } else { .Standard }
+    }
+    if decode {
+        return .FromBase64(Base64Options { alphabet, strict, wrap: 0 })
+    }
+    .ToBase64(Base64Options { alphabet, strict: false, wrap })
+}
+
+priv fn parse_aes_op(args: [str], force_decrypt: bool) -> Op fails { ChefError } {
+    let decrypt = force_decrypt
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let iv_hex: Option<str> = .None
+    let aad = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decrypt" | "--decode" => { decrypt = true; i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" | "--key-format" => {
+                key_format = parse_key_format(need_val(args, i, a)?)?
+                i += 2
+            }
+            "--iv" | "--nonce" => { iv_hex = .Some(need_val(args, i, a)?); i += 2 }
+            "--aad" => { aad = need_val(args, i, a)?; i += 2 }
+            _ => fail usage_err("unknown aes option '$a'"),
+        }
+    }
+    if key.is_empty() {
+        fail usage_err("aes requires -k KEY (16 or 32 bytes for AES-128/256-GCM)")
+    }
+    .Aes(AesOptions { decrypt, key, key_format, iv_hex, aad })
+}
+
+priv fn parse_regex_op(args: [str]) -> Op fails { ChefError } {
+    let pattern = ""
+    let has_pattern = false
+    let ignore_case = false
+    let multiline = false
+    let dotall = false
+    let unicode = true
+    let word = false
+    let longest = false
+    let output: RegexOutput = .Matches
+    let delimiter = "\n"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-p" | "--pattern" => {
+                pattern = need_val(args, i, a)?
+                has_pattern = true
+                i += 2
+            }
+            "--icase" => { ignore_case = true; i += 1 }
+            "-m" | "--multiline" => { multiline = true; i += 1 }
+            "--dotall" => { dotall = true; i += 1 }
+            "-w" | "--word" => { word = true; i += 1 }
+            "--longest" => { longest = true; i += 1 }
+            "--bytes" => { unicode = false; i += 1 }
+            "--sep" => { delimiter = unescape_sep(need_val(args, i, a)?); i += 2 }
+            "--caps" => { output = .Captures; i += 1 }
+            "--both" => { output = .WithCaptures; i += 1 }
+            "--spans" => { output = .Spans; i += 1 }
+            "--count" => { output = .Count; i += 1 }
+            "--hl" => { output = .Highlight; i += 1 }
+            "--json" => { output = .Json; i += 1 }
+            _ if a.starts_with("-") => fail usage_err("unknown regex option '$a'"),
+            _ if !has_pattern => {
+                pattern = a.clone()
+                has_pattern = true
+                i += 1
+            }
+            _ => fail usage_err("unexpected regex argument '$a'"),
+        }
+    }
+    if !has_pattern || pattern.is_empty() {
+        fail usage_err("regex requires a pattern")
+    }
+    .Regex(RegexOptions {
+        pattern,
+        ignore_case,
+        multiline,
+        dotall,
+        unicode,
+        word,
+        longest,
+        output,
+        delimiter,
+    })
+}
+
+priv fn parse_entropy_op(args: [str]) -> Op fails { ChefError } {
+    let format: EntropyFormat = .Text
+    let histogram = false
+    let block_size: u64 = 0
+    let precision: u64 = 6
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-r" | "--raw" => { format = .Raw; i += 1 }
+            "--json" => { format = .Json; i += 1 }
+            "--table" => { format = .Table; i += 1 }
+            "-H" | "--hist" | "--histogram" => { histogram = true; i += 1 }
+            "-b" | "--block" | "--block-size" => {
+                block_size = parse_u64_arg(need_val(args, i, a)?, "block size")?
+                if block_size == 0 {
+                    fail usage_err("block size must be greater than 0")
+                }
+                i += 2
+            }
+            "-p" | "--prec" | "--precision" => {
+                precision = parse_u64_arg(need_val(args, i, a)?, "precision")?
+                if precision > 9 {
+                    fail usage_err("precision must be between 0 and 9")
+                }
+                i += 2
+            }
+            _ => fail usage_err("unknown entropy option '$a'"),
+        }
+    }
+    .Entropy(EntropyOptions { format, histogram, block_size, precision })
+}
+
+priv fn parse_b32_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let hex_alpha = false
+    let no_pad = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--hex" => { hex_alpha = true; i += 1 }
+            "--no-pad" | "--nopad" => { no_pad = true; i += 1 }
+            _ => fail usage_err("unknown b32 option '$a'"),
+        }
+    }
+    let alphabet: std.enc.Base32 = if hex_alpha {
+        if no_pad { .HexNoPad } else { .Hex }
+    } else {
+        if no_pad { .StandardNoPad } else { .Standard }
+    }
+    .Base32(Base32Options { decode, alphabet })
+}
+
+priv fn parse_url_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let form = false
+    let parse = false
+    let puny = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "--form" => { form = true; i += 1 }
+            "--parse" => { parse = true; i += 1 }
+            "--puny" => { puny = true; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown url option '$a'"),
+        }
+    }
+    .Url(UrlOptions { decode, form, parse, puny, json })
+}
+
+priv fn parse_defang_op(args: [str], force_refang: bool) -> Op fails { ChefError } {
+    let refang = force_refang
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" | "--refang" => { refang = true; i += 1 }
+            _ => fail usage_err("unknown defang option '$a'"),
+        }
+    }
+    .Defang(DefangOptions { refang })
+}
+
+priv fn parse_ip_op(args: [str]) -> Op fails { ChefError } {
+    let contains: Option<str> = .None
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--contains" => { contains = .Some(need_val(args, i, a)?); i += 2 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown ip option '$a'"),
+        }
+    }
+    .Ip(IpOptions { contains, json })
+}
+
+priv fn parse_jwt_op(args: [str]) -> Op fails { ChefError } {
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown jwt option '$a'"),
+        }
+    }
+    .Jwt(JwtOptions { json })
+}
+
+priv fn parse_magic_op(args: [str]) -> Op fails { ChefError } {
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown magic option '$a'"),
+        }
+    }
+    .Magic(MagicOptions { json })
+}
+
+priv fn parse_hexdump_op(args: [str]) -> Op fails { ChefError } {
+    let decode = false
+    let width: u64 = 16
+    let limit: u64 = 0
+    let skip: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { decode = true; i += 1 }
+            "-w" | "--width" => {
+                width = parse_u64_arg(need_val(args, i, a)?, "width")?
+                if width == 0 {
+                    fail usage_err("width must be greater than 0")
+                }
+                i += 2
+            }
+            "-n" | "--len" | "--length" => {
+                limit = parse_u64_arg(need_val(args, i, a)?, "length")?
+                i += 2
+            }
+            "--skip" => {
+                skip = parse_u64_arg(need_val(args, i, a)?, "skip offset")?
+                i += 2
+            }
+            _ => fail usage_err("unknown hexdump option '$a'"),
+        }
+    }
+    .Hexdump(HexdumpOptions { decode, width, limit, skip })
+}
+
+priv fn parse_time_op(args: [str]) -> Op fails { ChefError } {
+    let unit: TimeUnit = .Auto
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-u" | "--unit" => {
+                unit = parse_time_unit(need_val(args, i, a)?)?
+                i += 2
+            }
+            _ => fail usage_err("unknown time option '$a'"),
+        }
+    }
+    .Time(TimeOptions { unit })
+}
+
+priv fn parse_xor_op(args: [str]) -> Op fails { ChefError } {
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let null_preserve = false
+    let brute = false
+    let key_len: u64 = 1
+    let top: u64 = 5
+    let crib = ""
+    let raw_best = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" | "--key-format" => {
+                key_format = parse_key_format(need_val(args, i, a)?)?
+                i += 2
+            }
+            "--null" => { null_preserve = true; i += 1 }
+            "-B" | "--brute" => { brute = true; i += 1 }
+            "--key-len" => {
+                key_len = parse_u64_arg(need_val(args, i, a)?, "key-len")?
+                if key_len == 0 {
+                    fail usage_err("key-len must be greater than 0")
+                }
+                i += 2
+            }
+            "--top" => { top = parse_u64_arg(need_val(args, i, a)?, "top")?; i += 2 }
+            "--crib" => { crib = need_val(args, i, a)?; i += 2 }
+            "--raw" => { raw_best = true; i += 1 }
+            "--json" => { json = true; i += 1 }
+            _ => fail usage_err("unknown xor option '$a'"),
+        }
+    }
+    if !brute && key.is_empty() {
+        fail usage_err("xor requires -k KEY or -B (brute force)")
+    }
+    .Xor(XorOptions { key, key_format, null_preserve, brute, key_len, top, crib, raw_best, json })
+}
+
+priv fn parse_rot_op(args: [str]) -> Op fails { ChefError } {
+    let mode: RotMode = .Alpha
+    let has_shift = false
+    let shift: i64 = 13
+    let reverse = false
+    let all = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" => { reverse = true; i += 1 }
+            "-n" | "--shift" => {
+                shift = parse_i64_arg(need_val(args, i, a)?, "shift")?
+                has_shift = true
+                i += 2
+            }
+            "--byte" => { mode = .ByteAdd; i += 1 }
+            "--rol" => { mode = .Rol; i += 1 }
+            "--ror" => { mode = .Ror; i += 1 }
+            "--all" => { all = true; i += 1 }
+            _ => fail usage_err("unknown rot option '$a'"),
+        }
+    }
+    if !has_shift && (mode is .Rol | .Ror) {
+        shift = 1
+    }
+    .Rot(RotOptions { mode, shift, reverse, all })
+}
+
+priv fn parse_zlib_op(args: [str], default_decompress: bool, default_fmt: CompressFormat) -> Op fails { ChefError } {
+    let decompress = default_decompress
+    let format = default_fmt
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-d" | "--decode" | "--decompress" => { decompress = true; i += 1 }
+            "-m" | "--mode" | "--format" => {
+                format = parse_compress_format(need_val(args, i, a)?)?
+                i += 2
+            }
+            _ => fail usage_err("unknown zlib option '$a'"),
+        }
+    }
+    .Zlib(ZlibOptions { decompress, format })
+}
+
+priv fn parse_strings_op(args: [str]) -> Op fails { ChefError } {
+    let min_len: u64 = 4
+    let encoding: StringsEncoding = .Ascii
+    let offsets = false
+    let null_terminated = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-n" | "--min" => {
+                min_len = parse_u64_arg(need_val(args, i, a)?, "min length")?
+                if min_len == 0 {
+                    fail usage_err("min length must be greater than 0")
+                }
+                i += 2
+            }
+            "--enc" | "--encoding" => {
+                encoding = parse_strings_encoding(need_val(args, i, a)?)?
+                i += 2
+            }
+            "--offsets" | "-t" => { offsets = true; i += 1 }
+            "--null" => { null_terminated = true; i += 1 }
+            _ => fail usage_err("unknown strings option '$a'"),
+        }
+    }
+    .Strings(StringsOptions { min_len, encoding, offsets, null_terminated })
+}
+
+priv fn parse_hash_op(args: [str]) -> Op fails { ChefError } {
+    let algo: HashAlgo = .Sha256
+    let has_algo = false
+    let upper = false
+    let key = ""
+    let key_format: KeyFormat = .Hex
+    let out_len: u64 = 0
+    let identify = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-u" | "--upper" => { upper = true; i += 1 }
+            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
+            "--kf" | "--key-format" => {
+                key_format = parse_key_format(need_val(args, i, a)?)?
+                i += 2
+            }
+            "--len" => {
+                out_len = parse_u64_arg(need_val(args, i, a)?, "output length")?
+                i += 2
+            }
+            "--id" | "--analyze" | "--analyse" => { identify = true; i += 1 }
+            _ if a.starts_with("-") => fail usage_err("unknown hash option '$a'"),
+            _ if !has_algo => {
+                algo = parse_hash_algo(a)?
+                has_algo = true
+                i += 1
+            }
+            _ => fail usage_err("unexpected hash argument '$a'"),
+        }
+    }
+    .Hash(HashOptions { algo, upper, key, key_format, out_len, identify })
+}
+
+/// Parses operation flags into a typed `Op`. Reused by direct CLI and pipeline recipes.
+pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
+    let name = canonical_op_name(raw_name)
+    match name {
+        "hex" | "to-hex" => parse_hex_op(args, false)?,
+        "from-hex" => parse_hex_op(args, true)?,
+        "b64" | "to-base64" => parse_b64_op(args, false)?,
+        "from-base64" => parse_b64_op(args, true)?,
+        "b32" => parse_b32_op(args)?,
+        "url" => parse_url_op(args)?,
+        "defang" => parse_defang_op(args, false)?,
+        "refang" => parse_defang_op(args, true)?,
+        "ip" => parse_ip_op(args)?,
+        "jwt" => parse_jwt_op(args)?,
+        "aes" | "aes-enc" => parse_aes_op(args, false)?,
+        "aes-dec" => parse_aes_op(args, true)?,
+        "xor" => parse_xor_op(args)?,
+        "rot" => parse_rot_op(args)?,
+        "zlib" => parse_zlib_op(args, false, .Zlib)?,
+        "inflate" => parse_zlib_op(args, true, .Zlib)?,
+        "deflate" => parse_zlib_op(args, false, .Raw)?,
+        "gzip" => parse_zlib_op(args, false, .Gzip)?,
+        "strings" => parse_strings_op(args)?,
+        "hexdump" => parse_hexdump_op(args)?,
+        "magic" => parse_magic_op(args)?,
+        "time" => parse_time_op(args)?,
+        "hash" => parse_hash_op(args)?,
+        "regex" => parse_regex_op(args)?,
+        "entropy" => parse_entropy_op(args)?,
+        _ => fail usage_err("unknown operation '$raw_name' (see: bloodchef -h)"),
+    }
+}
+
+priv fn looks_like_recipe(first: str) -> bool {
+    first.contains("|") || first.contains(";") || first.contains(" ")
+}
+
+/// Parses top-level CLI arguments into either a single op or a piped recipe string.
+pub fn parse_cli_args(args: [str]) -> ParsedCli fails { ChefError } {
+    if args.len() == 0 {
+        return ParsedCli { io: IoConfig { show_help: true } }
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        let cmd = if first == "help" && args.len() > 1 { args[1].clone() } else { "help" }
+        return ParsedCli { command: cmd, io: IoConfig { show_help: true } }
+    }
+    if first == "-V" || first == "--version" || first == "version" {
+        return ParsedCli { io: IoConfig { show_version: true } }
+    }
+
+    let is_recipe = looks_like_recipe(first)
+    let command = if is_recipe { "recipe" } else { canonical_op_name(first) }
+    let recipe = if is_recipe { first.clone() } else { "" }
+    let io = IoConfig {}
+    let op_args: Vec<str> = []
+    let i: u64 = 1
+
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-h" | "--help" => {
+                io.show_help = true
+                i += 1
+            }
+            "-i" | "--input" => {
+                io.inline_input = .Some(need_val(args, i, a)?)
+                i += 2
+            }
+            "-f" | "--file" => {
+                io.input_file = .Some(need_val(args, i, a)?)
+                i += 2
+            }
+            "-o" | "--output" => {
+                io.output_file = .Some(need_val(args, i, a)?)
+                i += 2
+            }
+            "-v" | "--verbose" | "--trace" => {
+                io.trace = true
+                i += 1
+            }
+            "--" => {
+                for j in (i + 1)..args.len() {
+                    op_args.push(args[j].clone())
+                }
+                break
+            }
+            _ => {
+                op_args.push(a.clone())
+                i += 1
+            }
+        }
+    }
+
+    if io.inline_input is .Some(_) && io.input_file is .Some(_) {
+        fail usage_err("cannot specify both -i and -f")
+    }
+    ParsedCli { is_recipe, command, recipe, op_args, io }
+}

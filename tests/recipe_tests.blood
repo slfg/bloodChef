@@ -1,0 +1,64 @@
+namespace bloodchef
+
+priv fn run_recipe(recipe: str, move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random } fails { ChefError } {
+    let steps = parse_recipe(recipe)?
+    bake_steps(steps, move input)?
+}
+
+test "recipe chains hex and base64 roundtrip" {
+    provide { std.sys.Random.Fixed } {
+        let enc = run_recipe("hex -u | b64 --url --no-pad", b"cyberchef")?
+        let dec = run_recipe("b64 -d --url --no-pad | hex -d", move enc)?
+        assert std.text.from_utf8(dec)? == "cyberchef"
+    }
+}
+
+test "recipe chains aes and base64 roundtrip" {
+    provide { std.sys.Random.Fixed } {
+        let enc = run_recipe("aes -k 000102030405060708090a0b0c0d0e0f | b64", b"top secret")?
+        let dec = run_recipe("b64 -d | aes -d -k 000102030405060708090a0b0c0d0e0f", move enc)?
+        assert std.text.from_utf8(dec)? == "top secret"
+    }
+}
+
+test "recipe respects quoted pipes in regex" {
+    provide { std.sys.Random.Fixed } {
+        let res = run_recipe("hex -d -s space | regex 'cat|dog' --count", b"63 61 74 20 62 69 72 64 20 64 6f 67")?
+        assert std.text.from_utf8(res)? == "2\n"
+    }
+}
+
+test "recipe semicolon separator and entropy" {
+    provide { std.sys.Random.Fixed } {
+        let res = run_recipe("b64 ; b64 -d ; entropy -r", b"abababab")?
+        assert std.text.from_utf8(res)? == "1.000000\n"
+    }
+}
+
+test "recipe rejects empty, unterminated quote, and unknown op" {
+    provide { std.sys.Random.Fixed } {
+        let empty_err = try {
+            let _ = run_recipe("   |  ", b"hi")?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert empty_err
+
+        let quote_err = try {
+            let _ = run_recipe("regex 'abc", b"abc")?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert quote_err
+
+        let unknown_err = try {
+            let _ = run_recipe("bogusop", b"abc")?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert unknown_err
+    }
+}

@@ -1,0 +1,74 @@
+namespace bloodchef
+
+test "to_hex default lowercase" {
+    let out = to_hex(b"hello", HexEncodeOptions {})
+    assert std.text.from_utf8(out)? == "68656c6c6f"
+}
+
+test "to_hex delimiters and uppercase" {
+    let sp = to_hex(b"hi!", HexEncodeOptions { delimiter: .Space, upper: true })
+    assert std.text.from_utf8(sp)? == "68 69 21"
+
+    let col = to_hex(b"\xde\xad\xbe\xef", HexEncodeOptions { delimiter: .Colon })
+    assert std.text.from_utf8(col)? == "de:ad:be:ef"
+
+    let zx = to_hex(b"\x0a\xff", HexEncodeOptions { delimiter: .ZeroX })
+    assert std.text.from_utf8(zx)? == "0x0a 0xff"
+
+    let zxc = to_hex(b"\x0a\xff", HexEncodeOptions { delimiter: .ZeroXComma })
+    assert std.text.from_utf8(zxc)? == "0x0a,0xff"
+
+    let bx = to_hex(b"\x0a\xff", HexEncodeOptions { delimiter: .BackslashX })
+    assert std.text.from_utf8(bx)? == "\\x0a\\xff"
+
+    let wrapped = to_hex(b"abcd", HexEncodeOptions { delimiter: .Space, bytes_per_line: 2 })
+    assert std.text.from_utf8(wrapped)? == "61 62\n63 64"
+}
+
+test "to_hex empty input" {
+    let out = to_hex(b"", HexEncodeOptions {})
+    assert out.len() == 0
+}
+
+test "from_hex auto decodes common formats" {
+    let raw = from_hex(b"68656c6c6f", HexDecodeOptions {})?
+    assert std.text.from_utf8(raw)? == "hello"
+
+    let sp = from_hex(b"68 65 6C 6C 6F\n", HexDecodeOptions {})?
+    assert std.text.from_utf8(sp)? == "hello"
+
+    let col = from_hex(b"68:65:6c:6c:6f", HexDecodeOptions {})?
+    assert std.text.from_utf8(col)? == "hello"
+
+    let zx = from_hex(b"0x68, 0x65, 0x6C, 0x6c, 0x6f", HexDecodeOptions {})?
+    assert std.text.from_utf8(zx)? == "hello"
+
+    let bx = from_hex(b"\\x68\\x65\\x6c\\x6c\\x6f", HexDecodeOptions {})?
+    assert std.text.from_utf8(bx)? == "hello"
+}
+
+test "from_hex rejects invalid and odd inputs" {
+    let bad = try {
+        let _ = from_hex(b"68zz", HexDecodeOptions {})?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert bad
+
+    let odd = try {
+        let _ = from_hex(b"abc", HexDecodeOptions {})?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert odd
+
+    let strict_ws = try {
+        let _ = from_hex(b"68 65", HexDecodeOptions { delimiter: .None })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert strict_ws
+}

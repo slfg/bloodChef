@@ -1,0 +1,274 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct DefangOptions {
+    pub refang: bool = false
+}
+
+priv fn is_domain_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn eq_ascii_icase(s: str, from: u64, lit: str) -> bool {
+    if from + lit.len() > s.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        let a = s.byte(from + i)
+        let b = lit.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn refang_text(s: str) -> str {
+    let tmp = s.replace("[.]", ".").replace("(.)", ".").replace("{.}", ".")
+    let tmp2 = tmp.replace("[://]", "://").replace("[:]", ":").replace("[@]", "@").replace("(at)", "@")
+    let out = std.bytes.Bytes.with_capacity(tmp2.len())
+    let i: u64 = 0
+    while i < tmp2.len() {
+        if eq_ascii_icase(tmp2, i, "hxxps://") {
+            out.push_str("https://")
+            i += 8
+        } else if eq_ascii_icase(tmp2, i, "hxxp://") {
+            out.push_str("http://")
+            i += 7
+        } else if eq_ascii_icase(tmp2, i, "fxp://") {
+            out.push_str("ftp://")
+            i += 6
+        } else {
+            out.push_byte(tmp2.byte(i))
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn defang_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 32)
+    let in_url_host = false
+    let in_url_tail = false
+    let i: u64 = 0
+    while i < s.len() {
+        if eq_ascii_icase(s, i, "https://") {
+            out.push_str("hxxps[://]")
+            in_url_host = true
+            in_url_tail = false
+            i += 8
+            continue
+        }
+        if eq_ascii_icase(s, i, "http://") {
+            out.push_str("hxxp[://]")
+            in_url_host = true
+            in_url_tail = false
+            i += 7
+            continue
+        }
+        if eq_ascii_icase(s, i, "ftp://") {
+            out.push_str("fxp[://]")
+            in_url_host = true
+            in_url_tail = false
+            i += 6
+            continue
+        }
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            in_url_host = false
+            in_url_tail = false
+        } else if in_url_host && (b == '/' || b == '?' || b == '#') {
+            in_url_host = false
+            in_url_tail = true
+        }
+        if b == '.' {
+            let prev_ok = i > 0 && is_domain_char(s.byte(i - 1))
+            let next_ok = i + 1 < s.len() && is_domain_char(s.byte(i + 1))
+            if in_url_host || (!in_url_tail && prev_ok && next_ok) {
+                out.push_str("[.]")
+                i += 1
+                continue
+            }
+        }
+        if b == '@' && in_url_host {
+            out.push_str("[@]")
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Defangs or refangs URLs, domains, and IPv4 addresses for safe IOC sharing.
+pub fn run_defang(input: [u8], opts: DefangOptions) -> Vec<u8> fails { ChefError } {
+    let text = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at } => fail chef_err("defang expects valid UTF-8 (byte $at)"),
+    }
+    let res = if opts.refang { refang_text(text) } else { defang_text(text) }
+    std.bytes.of_str(res)
+}
+
+pub struct IpOptions {
+    pub contains: Option<str> = .None
+    pub json: bool = false
+}
+
+priv fn classify_ipv4(bits: u32) -> str {
+    let o0 = (bits >> 24) & 0xff
+    let o1 = (bits >> 16) & 0xff
+    let o2 = (bits >> 8) & 0xff
+    if o0 == 10 {
+        "private (RFC 1918)"
+    } else if o0 == 172 && o1 >= 16 && o1 <= 31 {
+        "private (RFC 1918)"
+    } else if o0 == 192 && o1 == 168 {
+        "private (RFC 1918)"
+    } else if o0 == 127 {
+        "loopback"
+    } else if o0 == 169 && o1 == 254 {
+        "link-local"
+    } else if o0 == 100 && o1 >= 64 && o1 <= 127 {
+        "carrier-grade NAT (RFC 6598)"
+    } else if o0 >= 224 && o0 <= 239 {
+        "multicast"
+    } else if o0 == 0 {
+        "unspecified / current network"
+    } else if (o0 == 192 && o1 == 0 && o2 == 2) || (o0 == 198 && o1 == 51 && o2 == 100) || (o0 == 203 && o1 == 0 && o2 == 113) {
+        "documentation (RFC 5737)"
+    } else if bits == 0xffffffff {
+        "limited broadcast"
+    } else {
+        "public / global"
+    }
+}
+
+priv fn classify_ipv6(ip: std.sys.Ipv6Addr) -> str {
+    let b = ip.octets()
+    if ip.hi == 0 && ip.lo == 0 {
+        "unspecified (::)"
+    } else if ip.hi == 0 && ip.lo == 1 {
+        "loopback (::1)"
+    } else if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 {
+        "link-local (fe80::/10)"
+    } else if (b[0] & 0xfe) == 0xfc {
+        "unique local (fc00::/7)"
+    } else if b[0] == 0xff {
+        "multicast (ff00::/8)"
+    } else if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 {
+        "documentation (2001:db8::/32)"
+    } else {
+        "global / other"
+    }
+}
+
+priv fn format_ipv4_net(net: trie.Ipv4Net, as_json: bool) -> str {
+    let addr = net.addr()
+    let prefix = net.prefix_len()
+    let mask_bits = net.mask()
+    let wildcard_bits = mask_bits ^ 0xffffffff
+    let bcast = net.broadcast()
+    let total: u64 = 1u64 << (32 - prefix.to_u64())
+    let first_bits = if prefix <= 30 { addr.bits() + 1 } else { addr.bits() }
+    let last_bits = if prefix <= 30 { bcast.bits() - 1 } else { bcast.bits() }
+    let usable: u64 = if prefix <= 30 { total - 2 } else { total }
+    let mask_ip = std.sys.Ipv4Addr.from_bits(mask_bits)
+    let wild_ip = std.sys.Ipv4Addr.from_bits(wildcard_bits)
+    let first_ip = std.sys.Ipv4Addr.from_bits(first_bits)
+    let last_ip = std.sys.Ipv4Addr.from_bits(last_bits)
+    let scope = classify_ipv4(addr.bits())
+
+    if as_json {
+        return "{\"family\":\"ipv4\",\"cidr\":\"${net.text()}\",\"network\":\"${addr.text()}\",\"netmask\":\"${mask_ip.text()}\",\"wildcard\":\"${wild_ip.text()}\",\"broadcast\":\"${bcast.text()}\",\"first_host\":\"${first_ip.text()}\",\"last_host\":\"${last_ip.text()}\",\"total\":$total,\"usable\":$usable,\"scope\":\"$scope\"}\n"
+    }
+    "cidr:      ${net.text()}\nnetwork:   ${addr.text()}\nnetmask:   ${mask_ip.text()} (/$prefix)\nwildcard:  ${wild_ip.text()}\nbroadcast: ${bcast.text()}\nhosts:     ${first_ip.text()} - ${last_ip.text()} ($usable usable / $total total)\nscope:     $scope\n"
+}
+
+priv fn format_ipv6_net(net: trie.Ipv6Net, as_json: bool) -> str {
+    let addr = net.addr()
+    let last = net.last_addr()
+    let scope = classify_ipv6(addr)
+    if as_json {
+        return "{\"family\":\"ipv6\",\"cidr\":\"${net.text()}\",\"network\":\"${addr.text()}\",\"last\":\"${last.text()}\",\"prefix_len\":${net.prefix_len().to_u64()},\"scope\":\"$scope\"}\n"
+    }
+    "cidr:      ${net.text()}\nnetwork:   ${addr.text()}\nlast:      ${last.text()}\nprefix:    /${net.prefix_len().to_u64()}\nscope:     $scope\n"
+}
+
+/// Parses IPv4/IPv6 addresses and CIDR ranges using `std.sys.Ip*` and `pkg/trie`.
+pub fn run_ip(input: [u8], opts: IpOptions) -> Vec<u8> fails { ChefError } {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("ip expects valid UTF-8 IP or CIDR"),
+    }
+    let s = raw.trim()
+    if s.is_empty() {
+        fail chef_err("ip input is empty")
+    }
+
+    if s.contains("/") {
+        if opts.contains is .Some(target_s) {
+            let net = try {
+                trie.IpNet.parse(s)?
+            } catch {
+                e => fail chef_err("invalid CIDR '$s': $e"),
+            }
+            let target = try {
+                std.sys.IpAddr.parse(target_s.trim())?
+            } catch {
+                std.Malformed { .. } => fail chef_err("invalid IP address '$target_s'"),
+            }
+            let hit = net.contains(target)
+            return std.bytes.of_str(if hit { "true\n" } else { "false\n" })
+        }
+        if !s.contains(":") {
+            let v4net = try {
+                trie.Ipv4Net.parse(s)?
+            } catch {
+                e => fail chef_err("invalid IPv4 CIDR '$s': $e"),
+            }
+            return std.bytes.of_str(format_ipv4_net(v4net, opts.json))
+        }
+        let v6net = try {
+            trie.Ipv6Net.parse(s)?
+        } catch {
+            e => fail chef_err("invalid IPv6 CIDR '$s': $e"),
+        }
+        return std.bytes.of_str(format_ipv6_net(v6net, opts.json))
+    }
+
+    if !s.contains(":") {
+        let v4 = try {
+            std.sys.Ipv4Addr.parse(s)?
+        } catch {
+            std.Malformed { .. } => fail chef_err("invalid IPv4 address '$s'"),
+        }
+        let bits = v4.bits()
+        let hex = u32_hex(bits, .Lower)
+        let scope = classify_ipv4(bits)
+        let txt = if opts.json {
+            "{\"family\":\"ipv4\",\"ip\":\"${v4.text()}\",\"decimal\":${bits.to_u64()},\"hex\":\"0x$hex\",\"scope\":\"$scope\"}\n"
+        } else {
+            "family:    IPv4\nip:        ${v4.text()}\ndecimal:   ${bits.to_u64()}\nhex:       0x$hex\nscope:     $scope\n"
+        }
+        return std.bytes.of_str(txt)
+    }
+
+    let v6 = try {
+        std.sys.Ipv6Addr.parse(s)?
+    } catch {
+        std.Malformed { .. } => fail chef_err("invalid IPv6 address '$s'"),
+    }
+    let scope = classify_ipv6(v6)
+    let txt = if opts.json {
+        "{\"family\":\"ipv6\",\"ip\":\"${v6.text()}\",\"scope\":\"$scope\"}\n"
+    } else {
+        "family:    IPv6\nip:        ${v6.text()}\nscope:     $scope\n"
+    }
+    std.bytes.of_str(txt)
+}

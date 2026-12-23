@@ -1,0 +1,55 @@
+namespace bloodchef
+
+test "base64 standard roundtrip" {
+    let enc = to_base64(b"hello world", Base64Options {})
+    assert std.text.from_utf8_slice(enc)? == "aGVsbG8gd29ybGQ="
+    let dec = from_base64(enc, Base64Options {})?
+    assert std.text.from_utf8(dec)? == "hello world"
+}
+
+test "base64 url-safe and nopad" {
+    let data: [u8] = [0xfb, 0xef, 0xff, 0xfe]
+    let enc = to_base64(data, Base64Options { alphabet: .UrlNoPad })
+    assert std.text.from_utf8_slice(enc)? == "--___g"
+    let dec = from_base64(enc, Base64Options { alphabet: .UrlNoPad })?
+    assert dec.view_of().eq(data)
+}
+
+test "base64 wrapping and lenient whitespace" {
+    let enc = to_base64(b"hello world!", Base64Options { wrap: 4 })
+    assert std.text.from_utf8_slice(enc)? == "aGVs\nbG8g\nd29y\nbGQh"
+
+    let dec = from_base64(enc, Base64Options {})?
+    assert std.text.from_utf8(dec)? == "hello world!"
+
+    let strict_fail = try {
+        let _ = from_base64(enc, Base64Options { strict: true })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert strict_fail
+}
+
+test "base64 strict rejects unpadded" {
+    let failed = try {
+        let _ = from_base64(b"aGVsbG8gd29ybGQ", Base64Options { strict: true })?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert failed
+
+    let ok = from_base64(b"aGVsbG8gd29ybGQ", Base64Options { strict: false })?
+    assert std.text.from_utf8(ok)? == "hello world"
+}
+
+test "base64 invalid character fails" {
+    let failed = try {
+        let _ = from_base64(b"!!!!", Base64Options {})?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert failed
+}

@@ -1,0 +1,127 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum StringsEncoding {
+    Ascii
+    Utf16Le
+    Utf16Be
+    All
+}
+
+@derive(Copy)
+pub struct StringsOptions {
+    pub min_len: u64 = 4
+    pub encoding: StringsEncoding = .Ascii
+    pub offsets: bool = false
+    pub null_terminated: bool = false
+}
+
+pub fn parse_strings_encoding(raw: str) -> StringsEncoding fails { ChefError } {
+    let s = to_lower_ascii(raw)
+    match s {
+        "ascii" => .Ascii,
+        "utf16le" | "utf-16le" | "le" | "wide" => .Utf16Le,
+        "utf16be" | "utf-16be" | "be" => .Utf16Be,
+        "all" | "both" => .All,
+        _ => fail usage_err("unknown strings encoding '$raw' (expected ascii, utf16le, utf16be, or all)"),
+    }
+}
+
+priv fn is_printable_str_byte(b: u8) -> bool {
+    (b >= 32 && b <= 126) || b == '\t'
+}
+
+priv fn push_hex_offset(mut out: std.bytes.Bytes, off: u64) {
+    out.push_str("0x")
+    let started = false
+    for shift in 0..16u64 {
+        let sh = (15 - shift) * 4
+        let nib = (off >> sh) & 0x0f
+        if nib != 0 || started || shift >= 12 {
+            started = true
+            out.push_byte(std.enc.hex_digit_in(nib, .Lower))
+        }
+    }
+    out.push_str(": ")
+}
+
+priv fn emit_string_run(mut out: std.bytes.Bytes, run: [u8], off: u64, tag: str, opts: StringsOptions) {
+    if opts.offsets {
+        push_hex_offset(mut out, off)
+    }
+    if !tag.is_empty() {
+        out.push_str(tag)
+        out.push_byte(' ')
+    }
+    out.push_bytes(run)
+    out.push_byte('\n')
+}
+
+priv fn extract_ascii(input: [u8], opts: StringsOptions, tag: str, mut out: std.bytes.Bytes) {
+    let run = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for i in 0..input.len() {
+        let b = input[i]
+        if is_printable_str_byte(b) {
+            if run.is_empty() {
+                start = i
+            }
+            run.push_byte(b)
+        } else {
+            if run.len() >= opts.min_len && (!opts.null_terminated || b == 0) {
+                emit_string_run(mut out, run, start, tag, opts)
+            }
+            run.clear()
+        }
+    }
+    if run.len() >= opts.min_len && !opts.null_terminated {
+        emit_string_run(mut out, run, start, tag, opts)
+    }
+}
+
+priv fn extract_utf16(input: [u8], big_endian: bool, opts: StringsOptions, tag: str, mut out: std.bytes.Bytes) {
+    let run = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < input.len() {
+        let lo = if big_endian { input[i + 1] } else { input[i] }
+        let hi = if big_endian { input[i] } else { input[i + 1] }
+        if hi == 0 && is_printable_str_byte(lo) {
+            if run.is_empty() {
+                start = i
+            }
+            run.push_byte(lo)
+            i += 2
+        } else {
+            if !run.is_empty() {
+                let is_null = hi == 0 && lo == 0
+                if run.len() >= opts.min_len && (!opts.null_terminated || is_null) {
+                    emit_string_run(mut out, run, start, tag, opts)
+                }
+                run.clear()
+                i += if is_null { 2 } else { 1 }
+            } else {
+                i += 1
+            }
+        }
+    }
+    if run.len() >= opts.min_len && !opts.null_terminated {
+        emit_string_run(mut out, run, start, tag, opts)
+    }
+}
+
+/// Extracts printable ASCII and/or UTF-16LE/BE strings from binary input.
+pub fn run_strings(input: [u8], opts: StringsOptions) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match opts.encoding {
+        .Ascii => extract_ascii(input, opts, "", mut out),
+        .Utf16Le => extract_utf16(input, false, opts, "", mut out),
+        .Utf16Be => extract_utf16(input, true, opts, "", mut out),
+        .All => {
+            extract_ascii(input, opts, "[ascii]", mut out)
+            extract_utf16(input, false, opts, "[utf16le]", mut out)
+            extract_utf16(input, true, opts, "[utf16be]", mut out)
+        }
+    }
+    out.into_vec()
+}

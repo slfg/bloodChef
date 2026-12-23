@@ -1,0 +1,117 @@
+namespace bloodchef
+
+test "hmac-sha256 matches RFC 4231 test case 2" {
+    let mac = run_hash(b"what do ya want for nothing?", HashOptions {
+        algo: .Sha256,
+        key: "Jefe",
+        key_format: .Utf8,
+    })?
+    assert std.text.from_utf8(mac)? == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843\n"
+}
+
+test "hash identify detects md5, sha256, bcrypt, and jwt" {
+    let md5_id = run_hash(b"900150983cd24fb0d6963f7d28e17f72", HashOptions { identify: true })?
+    assert std.text.from_utf8(md5_id)?.contains("MD5")
+
+    let bc_id = run_hash(b"$2b$12$abcdefghijklmnopqrstuv", HashOptions { identify: true })?
+    assert std.text.from_utf8(bc_id)?.contains("bcrypt")
+
+    let sha_id = run_hash(b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", HashOptions { identify: true })?
+    assert std.text.from_utf8(sha_id)?.contains("SHA-256")
+}
+
+test "hash supports sha3-224, shake, and xxh64" {
+    let s3 = run_hash(b"abc", HashOptions { algo: .Sha3_224 })?
+    assert std.text.from_utf8(s3)? == "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf\n"
+
+    let sh = run_hash(b"abc", HashOptions { algo: .Shake128, out_len: 16 })?
+    assert sh.len() == 33
+
+    let xx = run_hash(b"abc", HashOptions { algo: .Xxh64 })?
+    assert xx.len() == 17
+}
+
+test "defang and refang roundtrip urls and ips" {
+    let d = run_defang(b"https://evil.example/path?a=1.2 192.168.1.5", DefangOptions {})?
+    let ds = std.text.from_utf8_slice(d)?
+    assert ds == "hxxps[://]evil[.]example/path?a=1.2 192[.]168[.]1[.]5"
+
+    let r = run_defang(d, DefangOptions { refang: true })?
+    assert std.text.from_utf8(r)? == "https://evil.example/path?a=1.2 192.168.1.5"
+}
+
+test "url parse and punycode conversion" {
+    let parsed = run_url(b"https://xn--bcher-kva.example:8443/search?q=hi&n=2#top", UrlOptions { parse: true })?
+    let ps = std.text.from_utf8(parsed)?
+    assert ps.contains("scheme:   https")
+    assert ps.contains("port:     8443")
+    assert ps.contains("q = hi")
+    assert ps.contains("fragment: top")
+
+    let uni = run_url(b"xn--bcher-kva.example", UrlOptions { puny: true, decode: true })?
+    assert std.text.from_utf8(uni)?.contains("bücher.example")
+}
+
+test "ip parses ipv4, ipv6, and trie cidr containment" {
+    let v4 = run_ip(b"192.168.1.10", IpOptions {})?
+    let v4s = std.text.from_utf8(v4)?
+    assert v4s.contains("private (RFC 1918)")
+    assert v4s.contains("0xc0a8010a")
+
+    let cidr = run_ip(b"10.0.0.0/24", IpOptions {})?
+    let cs = std.text.from_utf8(cidr)?
+    assert cs.contains("broadcast: 10.0.0.255")
+    assert cs.contains("254 usable / 256 total")
+
+    let hit = run_ip(b"10.0.0.0/8", IpOptions { contains: .Some("10.42.0.5") })?
+    assert std.text.from_utf8(hit)? == "true\n"
+
+    let miss = run_ip(b"10.0.0.0/8", IpOptions { contains: .Some("192.168.1.1") })?
+    assert std.text.from_utf8(miss)? == "false\n"
+
+    let v6 = run_ip(b"2001:db8::/32", IpOptions {})?
+    assert std.text.from_utf8(v6)?.contains("documentation")
+}
+
+test "jwt decodes header, payload, and timestamps" {
+    let tok = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbmEiLCJleHAiOjE3MDAwMDAwMDB9.AAAA"
+    let out = run_jwt(tok, JwtOptions {})?
+    let s = std.text.from_utf8(out)?
+    assert s.contains("\"alg\": \"HS256\"")
+    assert s.contains("\"sub\": \"ana\"")
+    assert s.contains("2023-11-14T22:13:20")
+    assert s.contains("unverified")
+}
+
+test "hexdump encodes and reverses cleanly" {
+    let src = b"MZ\x90\x00hello world!123456"
+    let dump = run_hexdump(src, HexdumpOptions {})?
+    let ds = std.text.from_utf8_slice(dump)?
+    assert ds.contains("00000000  4d 5a 90 00")
+    assert ds.contains("|MZ..hello world!")
+
+    let rev = run_hexdump(dump, HexdumpOptions { decode: true })?
+    assert rev.view_of().eq(src)
+}
+
+test "magic detects common formats" {
+    let png = run_magic(b"\x89PNG\r\n\x1a\n\x00\x00", MagicOptions {})
+    assert std.text.from_utf8(png)?.contains("PNG image")
+
+    let pdf = run_magic(b"%PDF-1.7\n", MagicOptions {})
+    assert std.text.from_utf8(pdf)?.contains("PDF document")
+
+    let elf = run_magic(b"\x7fELF\x02\x01\x01\x00", MagicOptions {})
+    assert std.text.from_utf8(elf)?.contains("ELF 64-bit")
+}
+
+test "time converts unix epoch, filetime, and rfc3339" {
+    let sec = run_time(b"1700000000", TimeOptions {})?
+    assert std.text.from_utf8(sec)?.contains("2023-11-14T22:13:20Z")
+
+    let ft = run_time(b"133444736000000000", TimeOptions { unit: .Filetime })?
+    assert std.text.from_utf8(ft)?.contains("2023-11-14T22:13:20Z")
+
+    let iso = run_time(b"2023-11-14T22:13:20Z", TimeOptions {})?
+    assert std.text.from_utf8(iso)?.contains("epoch_s:   1700000000")
+}

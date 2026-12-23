@@ -1,0 +1,161 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct UrlOptions {
+    pub decode: bool = false
+    pub form: bool = false
+    pub parse: bool = false
+    pub puny: bool = false
+    pub json: bool = false
+}
+
+priv fn parse_url_info(input: [u8], as_json: bool) -> Vec<u8> fails { ChefError } {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("url --parse expects valid UTF-8"),
+    }
+    let text = raw.trim()
+    let u = try {
+        std.url.parse(text)?
+    } catch {
+        std.Malformed { at } => fail chef_err("invalid URL at byte $at"),
+    }
+    let unicode_host = if u.host.contains("xn--") {
+        std.url.domain_to_unicode(u.host) ?? u.host.clone()
+    } else {
+        u.host.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_str("{\"scheme\":")
+        push_json_str(mut out, u.scheme)
+        out.push_str(",\"host\":")
+        push_json_str(mut out, u.host)
+        if unicode_host != u.host {
+            out.push_str(",\"host_unicode\":")
+            push_json_str(mut out, unicode_host)
+        }
+        if u.port is .Some(p) {
+            out.push_str(",\"port\":${p.to_u64()}")
+        }
+        out.push_str(",\"path\":")
+        push_json_str(mut out, u.path)
+        if !u.userinfo.is_empty() {
+            out.push_str(",\"userinfo\":")
+            push_json_str(mut out, u.userinfo)
+        }
+        out.push_str(",\"origin\":")
+        push_json_str(mut out, u.origin())
+        out.push_str(",\"params\":[")
+        if u.query is .Some(q) {
+            let at: u64 = 0
+            let first = true
+            loop {
+                let param = try {
+                    std.url.next_param(q, mut at)?
+                } catch {
+                    NotFound { .. } => break,
+                    std.Malformed { .. } => break,
+                }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"key\":")
+                push_json_str(mut out, param.key)
+                out.push_str(",\"value\":")
+                push_json_str(mut out, param.value)
+                out.push_byte('}')
+            }
+        }
+        out.push_byte(']')
+        if u.fragment is .Some(frag) {
+            out.push_str(",\"fragment\":")
+            push_json_str(mut out, frag)
+        }
+        out.push_str("}\n")
+        return out.into_vec()
+    }
+
+    out.push_str("scheme:   ${u.scheme}\n")
+    if !u.userinfo.is_empty() {
+        out.push_str("userinfo: ${u.userinfo}\n")
+    }
+    out.push_str("host:     ${u.host}\n")
+    if unicode_host != u.host {
+        out.push_str("idn:      $unicode_host\n")
+    }
+    if u.port is .Some(p) {
+        out.push_str("port:     ${p.to_u64()}\n")
+    }
+    out.push_str("path:     ${u.path}\n")
+    out.push_str("origin:   ${u.origin()}\n")
+    if u.query is .Some(q) {
+        out.push_str("query:    $q\n")
+        let at: u64 = 0
+        loop {
+            let param = try {
+                std.url.next_param(q, mut at)?
+            } catch {
+                NotFound { .. } => break,
+                std.Malformed { .. } => break,
+            }
+            out.push_str("  ${param.key} = ${param.value}\n")
+        }
+    }
+    if u.fragment is .Some(frag) {
+        out.push_str("fragment: $frag\n")
+    }
+    out.into_vec()
+}
+
+priv fn run_punycode(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at: _ } => fail chef_err("url --puny expects valid UTF-8 domain"),
+    }
+    let domain = raw.trim()
+    let converted = if decode {
+        try {
+            std.url.domain_to_unicode(domain)?
+        } catch {
+            std.Malformed { at } => fail chef_err("invalid IDNA/punycode domain at byte $at"),
+        }
+    } else {
+        try {
+            std.url.domain_to_ascii(domain)?
+        } catch {
+            std.Malformed { at } => fail chef_err("invalid domain for IDNA encoding at byte $at"),
+        }
+    }
+    std.bytes.of_str("$converted\n")
+}
+
+/// URL percent encode/decode, RFC URL parsing (`std.url.parse`), and IDNA/punycode conversion.
+pub fn run_url(input: [u8], opts: UrlOptions) -> Vec<u8> fails { ChefError } {
+    if opts.parse {
+        return parse_url_info(input, opts.json)?
+    }
+    if opts.puny {
+        return run_punycode(input, opts.decode)?
+    }
+    if opts.decode {
+        return if opts.form {
+            try {
+                std.enc.percent_decode_form_bytes(input)?
+            } catch {
+                std.Malformed { at } => fail chef_err("invalid percent encoding at byte $at"),
+            }
+        } else {
+            try {
+                std.enc.percent_decode_bytes(input)?
+            } catch {
+                std.Malformed { at } => fail chef_err("invalid percent encoding at byte $at"),
+            }
+        }
+    }
+    let out = ""
+    let set: std.enc.PercentSet = if opts.form { .Form } else { .Component }
+    std.enc.push_percent_bytes(mut out, input, set)
+    std.bytes.of_str(out)
+}

@@ -1,0 +1,99 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct HexdumpOptions {
+    pub decode: bool = false
+    pub width: u64 = 16
+    pub limit: u64 = 0
+    pub skip: u64 = 0
+}
+
+priv fn push_hex_offset8(mut out: std.bytes.Bytes, off: u64) {
+    for shift in 0..8u64 {
+        let sh = (7 - shift) * 4
+        let nib = (off >> sh) & 0x0f
+        out.push_byte(std.enc.hex_digit_in(nib, .Lower))
+    }
+}
+
+priv fn hexdump_encode(input: [u8], opts: HexdumpOptions) -> Vec<u8> {
+    if opts.skip >= input.len() {
+        return []
+    }
+    let width: u64 = if opts.width == 0 { 16 } else { opts.width }
+    let avail = input.len() - opts.skip
+    let total = if opts.limit > 0 && opts.limit < avail { opts.limit } else { avail }
+    let end = opts.skip + total
+    let out = std.bytes.Bytes.new()
+    let off = opts.skip
+    while off < end {
+        push_hex_offset8(mut out, off)
+        out.push_str("  ")
+        let row_len = if (end - off) < width { end - off } else { width }
+        for i in 0..width {
+            if width >= 16 && i == width / 2 {
+                out.push_byte(' ')
+            }
+            if i < row_len {
+                let b = input[off + i]
+                out.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Lower))
+                out.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Lower))
+                out.push_byte(' ')
+            } else {
+                out.push_str("   ")
+            }
+        }
+        out.push_str(" |")
+        for i in 0..row_len {
+            let b = input[off + i]
+            if b >= 32 && b <= 126 {
+                out.push_byte(b)
+            } else {
+                out.push_byte('.')
+            }
+        }
+        out.push_str("|\n")
+        off += row_len
+    }
+    out.into_vec()
+}
+
+priv fn hexdump_decode(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let text = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at } => fail chef_err("hexdump -d expects UTF-8 text (byte $at)"),
+    }
+    let out = std.bytes.Bytes.new()
+    let lines = text.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        // Strip trailing ASCII gutter starting at `|`
+        let hex_part: view str = match (try trimmed.find("|")) {
+            .Ok(pos) => trimmed[0..pos],
+            .Err(_) => trimmed[0..trimmed.len()],
+        }
+        // Strip leading hex offset before double-space or colon
+        let after_off: view str = match (try hex_part.find("  ")) {
+            .Ok(pos) if pos >= 4 && pos <= 16 => hex_part[(pos + 2)..hex_part.len()],
+            _ => match (try hex_part.find(":")) {
+                .Ok(pos) if pos >= 4 && pos <= 16 => hex_part[(pos + 1)..hex_part.len()],
+                _ => hex_part[0..hex_part.len()],
+            },
+        }
+        let chunk = from_hex(after_off, HexDecodeOptions { delimiter: .Space })?
+        out.push_bytes(chunk)
+    }
+    out.into_vec()
+}
+
+/// Canonical hexdump formatting (`hexdump`) and reverse decoding (`hexdump -d`).
+pub fn run_hexdump(input: [u8], opts: HexdumpOptions) -> Vec<u8> fails { ChefError } {
+    if opts.decode {
+        return hexdump_decode(input)?
+    }
+    hexdump_encode(input, opts)
+}

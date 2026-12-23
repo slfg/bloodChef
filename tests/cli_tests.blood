@@ -1,0 +1,53 @@
+namespace bloodchef
+
+test "cli detects piped recipe without bake subcommand" {
+    let p = parse_cli_args(["b64 -d | hex -d", "-i", "NjE2MjYxNjI=", "-v"])?
+    assert p.is_recipe
+    assert p.recipe == "b64 -d | hex -d"
+    assert p.io.trace
+    assert p.io.inline_input is .Some("NjE2MjYxNjI=")
+}
+
+test "cli parses single op and rejects both -i and -f" {
+    let p = parse_cli_args(["aes", "-d", "-k", "00", "-f", "in.bin", "-o", "out.bin"])?
+    assert !p.is_recipe
+    assert p.command == "aes"
+    assert p.io.input_file is .Some("in.bin")
+    assert p.io.output_file is .Some("out.bin")
+    assert p.op_args.len() == 3
+
+    let conflict = try {
+        let _ = parse_cli_args(["hex", "-i", "hi", "-f", "in.txt"])?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert conflict
+}
+
+test "cli keeps -d symmetry across hex, b64, and aes" {
+    let hex_enc = parse_op("hex", ["-s", "space", "-u"])?
+    assert hex_enc is .ToHex(_)
+    let hex_dec = parse_op("hex", ["-d"])?
+    assert hex_dec is .FromHex(_)
+
+    let b64_enc = parse_op("b64", ["--url", "--no-pad"])?
+    assert b64_enc is .ToBase64(_)
+    let b64_dec = parse_op("b64", ["-d"])?
+    assert b64_dec is .FromBase64(_)
+
+    let aes_enc = parse_op("aes", ["-k", "000102030405060708090a0b0c0d0e0f"])?
+    assert aes_enc is .Aes(_)
+    let aes_dec = parse_op("aes", ["-d", "-k", "000102030405060708090a0b0c0d0e0f"])?
+    assert aes_dec is .Aes(_)
+}
+
+test "cli rejects missing aes key" {
+    let failed = try {
+        let _ = parse_op("aes", [])?
+        false
+    } catch {
+        ChefError { .. } => true
+    }
+    assert failed
+}

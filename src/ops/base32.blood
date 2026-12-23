@@ -1,0 +1,33 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct Base32Options {
+    pub decode: bool = false
+    pub alphabet: std.enc.Base32 = .Standard
+}
+
+/// RFC 4648 Base32 and Base32hex encoding and decoding.
+pub fn run_base32(input: [u8], opts: Base32Options) -> Vec<u8> fails { ChefError } {
+    if !opts.decode {
+        return std.bytes.of_str(std.enc.base32_str(input, opts.alphabet))
+    }
+    if !has_ascii_ws(input) {
+        return try {
+            std.enc.base32_decode_vec(input, opts.alphabet)?
+        } catch {
+            std.Malformed { at } => fail chef_err("invalid base32 input at byte $at"),
+        }
+    }
+    let cleaned = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if !is_ascii_ws(b) {
+            cleaned.push_byte(b)
+        }
+    }
+    try {
+        std.enc.base32_decode_vec(cleaned, opts.alphabet)?
+    } catch {
+        std.Malformed { at } => fail chef_err("invalid base32 input at byte $at (after stripping whitespace)"),
+    }
+}

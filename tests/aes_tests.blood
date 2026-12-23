@@ -1,0 +1,106 @@
+namespace bloodchef
+
+const TEST_KEY_128: str = "000102030405060708090a0b0c0d0e0f"
+const TEST_KEY_256: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+const TEST_IV: str = "0102030405060708090a0b0c"
+
+test "aes-128-gcm auto-nonce roundtrip" {
+    provide { std.sys.Random.Fixed } {
+        let ct = run_aes(b"hello bloodchef", AesOptions { key: TEST_KEY_128 })?
+        assert ct.len() == 12 + 15 + 16
+        let pt = run_aes(ct, AesOptions { decrypt: true, key: TEST_KEY_128 })?
+        assert std.text.from_utf8(pt)? == "hello bloodchef"
+    }
+}
+
+test "aes-256-gcm explicit iv and aad" {
+    provide { std.sys.Random.Fixed } {
+        let ct = run_aes(b"secret payload", AesOptions {
+            key: TEST_KEY_256,
+            iv_hex: .Some(TEST_IV),
+            aad: "header-v1",
+        })?
+        assert ct.len() == 14 + 16
+
+        let pt = run_aes(ct, AesOptions {
+            decrypt: true,
+            key: TEST_KEY_256,
+            iv_hex: .Some(TEST_IV),
+            aad: "header-v1",
+        })?
+        assert std.text.from_utf8(pt)? == "secret payload"
+
+        let bad_aad = try {
+            let _ = run_aes(ct, AesOptions {
+                decrypt: true,
+                key: TEST_KEY_256,
+                iv_hex: .Some(TEST_IV),
+                aad: "wrong",
+            })?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert bad_aad
+    }
+}
+
+test "aes empty plaintext and tampered tag rejection" {
+    provide { std.sys.Random.Fixed } {
+        let ct = run_aes(b"", AesOptions { key: TEST_KEY_128, iv_hex: .Some(TEST_IV) })?
+        assert ct.len() == 16
+        let pt = run_aes(ct, AesOptions { decrypt: true, key: TEST_KEY_128, iv_hex: .Some(TEST_IV) })?
+        assert pt.len() == 0
+
+        let bad = ct
+        bad[0] = bad[0] ^ 1
+        let failed = try {
+            let _ = run_aes(bad, AesOptions { decrypt: true, key: TEST_KEY_128, iv_hex: .Some(TEST_IV) })?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "aes key formats utf8 and base64" {
+    provide { std.sys.Random.Fixed } {
+        let ct_u = run_aes(b"abc", AesOptions { key: "0123456789abcdef", key_format: .Utf8 })?
+        let pt_u = run_aes(ct_u, AesOptions { decrypt: true, key: "0123456789abcdef", key_format: .Utf8 })?
+        assert std.text.from_utf8(pt_u)? == "abc"
+
+        let b64_key = "AAECAwQFBgcICQoLDA0ODw=="
+        let ct_b = run_aes(b"xyz", AesOptions { key: b64_key.clone(), key_format: .Base64 })?
+        let pt_b = run_aes(ct_b, AesOptions { decrypt: true, key: b64_key, key_format: .Base64 })?
+        assert std.text.from_utf8(pt_b)? == "xyz"
+    }
+}
+
+test "aes rejects bad key length, bad iv, and truncated ciphertext" {
+    provide { std.sys.Random.Fixed } {
+        let bad_key = try {
+            let _ = run_aes(b"hi", AesOptions { key: "aabbcc" })?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert bad_key
+
+        let bad_iv = try {
+            let _ = run_aes(b"hi", AesOptions { key: TEST_KEY_128, iv_hex: .Some("0102") })?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert bad_iv
+
+        let short_ct = try {
+            let _ = run_aes(b"short", AesOptions { decrypt: true, key: TEST_KEY_128 })?
+            false
+        } catch {
+            ChefError { .. } => true
+        }
+        assert short_ct
+    }
+}

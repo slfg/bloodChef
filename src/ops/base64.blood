@@ -1,0 +1,72 @@
+namespace bloodchef
+
+@derive(Copy)
+pub struct Base64Options {
+    pub alphabet: std.enc.Base64 = .Standard
+    pub strict: bool = false
+    pub wrap: u64 = 0
+}
+
+/// Encodes raw bytes into Base64 text.
+pub fn to_base64(input: [u8], opts: Base64Options) -> Vec<u8> {
+    let encoded = std.enc.base64_str(input, opts.alphabet)
+    if opts.wrap == 0 || encoded.len() <= opts.wrap {
+        return std.bytes.of_str(encoded)
+    }
+    let lines = (encoded.len() - 1) / opts.wrap
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + lines)
+    let i: u64 = 0
+    while i < encoded.len() {
+        let rem = encoded.len() - i
+        let chunk = if rem < opts.wrap { rem } else { opts.wrap }
+        if i > 0 {
+            out.push_byte('\n')
+        }
+        let seg: view str = encoded[i..(i + chunk)]
+        out.push_str(seg)
+        i += chunk
+    }
+    out.into_vec()
+}
+
+priv fn has_ascii_ws(input: [u8]) -> bool {
+    for i in 0..input.len() {
+        if is_ascii_ws(input[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes Base64 text back into raw bytes.
+/// In default lenient mode, ASCII whitespace is stripped and padding/trailing bits are relaxed.
+pub fn from_base64(input: [u8], opts: Base64Options) -> Vec<u8> fails { ChefError } {
+    if opts.strict {
+        return try {
+            std.enc.base64_decode_vec_with(input, opts.alphabet, .Strict)?
+        } catch {
+            std.Malformed { at } => fail chef_err("invalid base64 input at byte $at"),
+        }
+    }
+
+    if !has_ascii_ws(input) {
+        return try {
+            std.enc.base64_decode_vec_with(input, opts.alphabet, .Lenient)?
+        } catch {
+            std.Malformed { at } => fail chef_err("invalid base64 input at byte $at"),
+        }
+    }
+
+    let cleaned = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if !is_ascii_ws(b) {
+            cleaned.push_byte(b)
+        }
+    }
+    try {
+        std.enc.base64_decode_vec_with(cleaned, opts.alphabet, .Lenient)?
+    } catch {
+        std.Malformed { at } => fail chef_err("invalid base64 input at byte $at (after stripping whitespace)"),
+    }
+}

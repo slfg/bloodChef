@@ -1,0 +1,98 @@
+namespace bloodchef
+
+priv fn read_input(io: IoConfig) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { ChefError } {
+    if io.inline_input is .Some(text) {
+        return std.bytes.of_str(text)
+    }
+    if io.input_file is .Some(path) {
+        if path != "-" {
+            return try {
+                std.sys.Fs.read(path)?
+            } catch {
+                e => fail chef_err(io_err_msg(e)),
+            }
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch {
+        e => fail chef_err(io_err_msg(e)),
+    }
+    buf.into_vec()
+}
+
+priv fn write_output(io: IoConfig, move data: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { ChefError } {
+    if io.output_file is .Some(path) {
+        if path != "-" {
+            try {
+                std.sys.Fs.write(path, data)?
+            } catch {
+                e => fail chef_err(io_err_msg(e)),
+            }
+            return
+        }
+    }
+    try {
+        let _ok = std.sys.Stdio.write_out_or_broken_pipe(data)?
+    } catch {
+        e => fail chef_err(io_err_msg(e)),
+    }
+}
+
+priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { ChefError } {
+    let parsed = parse_cli_args(args)?
+    if parsed.io.show_version {
+        write_output(parsed.io, std.bytes.of_str("bloodchef $VERSION\n"))?
+        return
+    }
+    if parsed.io.show_help {
+        let text = if parsed.command == "help" || parsed.is_recipe {
+            help_text()
+        } else {
+            op_help(parsed.command)
+        }
+        write_output(parsed.io, std.bytes.of_str("$text\n"))?
+        return
+    }
+
+    if parsed.is_recipe {
+        if parsed.op_args.len() > 0 {
+            fail usage_err("unexpected argument '${parsed.op_args[0]}' after recipe")
+        }
+        let steps = parse_recipe(parsed.recipe)?
+        let data = read_input(parsed.io)?
+        let out: Vec<u8> = if parsed.io.trace {
+            let total_steps = steps.len()
+            let cur = move data
+            for i in 0..total_steps {
+                let before = cur.len()
+                cur = apply_op(steps[i].op, cur)?
+                std.sys.Stdio.eprintln("[${i + 1}/$total_steps] ${steps[i].name}: $before B -> ${cur.len()} B")
+            }
+            cur
+        } else {
+            bake_steps(steps, move data)?
+        }
+        write_output(parsed.io, move out)?
+        return
+    }
+
+    let op = parse_op(parsed.command, parsed.op_args)?
+    let input = read_input(parsed.io)?
+    let output = apply_op(op, input)?
+    write_output(parsed.io, move output)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let args = std.os.args()
+    try {
+        run_cli(args)?
+        0
+    } catch {
+        ChefError { message, is_usage } => {
+            std.sys.Stdio.eprintln("bloodchef: $message")
+            if is_usage { 2 } else { 1 }
+        }
+    }
+}

@@ -1,0 +1,309 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum RegexOutput {
+    Matches
+    Captures
+    WithCaptures
+    Spans
+    Count
+    Highlight
+    Json
+}
+
+pub struct RegexOptions {
+    pub pattern: str = ""
+    pub ignore_case: bool = false
+    pub multiline: bool = false
+    pub dotall: bool = false
+    pub unicode: bool = true
+    pub word: bool = false
+    pub longest: bool = false
+    pub output: RegexOutput = .Matches
+    pub delimiter: str = "\n"
+}
+
+priv fn effective_pattern(opts: RegexOptions) -> str {
+    if !opts.ignore_case && !opts.multiline && !opts.dotall {
+        return opts.pattern.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(opts.pattern.len() + 8)
+    out.push_str("(?")
+    if opts.ignore_case { out.push_byte('i') }
+    if opts.multiline { out.push_byte('m') }
+    if opts.dotall { out.push_byte('s') }
+    out.push_byte(')')
+    out.push_str(opts.pattern)
+    out.into_str_lossy()
+}
+
+priv fn decode_span_text(hay: [u8], span: regex.Span, unicode: bool) -> str {
+    let slice: [u8] = hay[span.lo..span.hi]
+    if unicode {
+        std.text.from_utf8_slice(slice) ?? std.text.from_utf8_lossy(slice)
+    } else {
+        std.text.from_utf8_lossy(slice)
+    }
+}
+
+priv fn push_span_bytes(mut out: std.bytes.Bytes, hay: [u8], span: regex.Span) {
+    let slice: [u8] = hay[span.lo..span.hi]
+    out.push_bytes(slice)
+}
+
+priv fn push_group_label(mut out: std.bytes.Bytes, names: [str], idx: u64) {
+    if idx >= 1 && (idx - 1) < names.len() && !names[idx - 1].is_empty() {
+        out.push_str(names[idx - 1])
+    } else {
+        out.push_u64(idx)
+    }
+}
+
+priv fn run_regex_bytes_mode(matcher: regex.Matcher, input: [u8], opts: RegexOptions) -> Vec<u8> fails { ChefError } {
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    matcher.find_all_bytes_into(input, mut spans)
+    let n = std.buf.len(spans)
+    let out = std.bytes.Bytes.new()
+
+    match opts.output {
+        .Count => {
+            out.push_u64(n)
+            out.push_byte('\n')
+        }
+        .Matches => {
+            for i in 0..n {
+                if i > 0 {
+                    out.push_str(opts.delimiter)
+                }
+                push_span_bytes(mut out, input, std.buf.get(spans, i))
+            }
+            if n > 0 && opts.delimiter == "\n" {
+                out.push_byte('\n')
+            }
+        }
+        .Spans => {
+            for i in 0..n {
+                let sp = std.buf.get(spans, i)
+                out.push_u64(sp.lo)
+                out.push_str("..")
+                out.push_u64(sp.hi)
+                out.push_str(": ")
+                out.push_str(decode_span_text(input, sp, false))
+                out.push_byte('\n')
+            }
+        }
+        .Highlight => {
+            let cursor: u64 = 0
+            for i in 0..n {
+                let sp = std.buf.get(spans, i)
+                if sp.lo > cursor {
+                    let pre: [u8] = input[cursor..sp.lo]
+                    out.push_bytes(pre)
+                }
+                out.push_byte(27)
+                out.push_str("[1;31m")
+                push_span_bytes(mut out, input, sp)
+                out.push_byte(27)
+                out.push_str("[0m")
+                cursor = sp.hi
+            }
+            if cursor < input.len() {
+                let tail: [u8] = input[cursor..input.len()]
+                out.push_bytes(tail)
+            }
+        }
+        .Json => {
+            out.push_str("{\"pattern\":")
+            push_json_str(mut out, opts.pattern)
+            out.push_str(",\"count\":")
+            out.push_u64(n)
+            out.push_str(",\"matches\":[")
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                let sp = std.buf.get(spans, i)
+                out.push_str("{\"start\":")
+                out.push_u64(sp.lo)
+                out.push_str(",\"end\":")
+                out.push_u64(sp.hi)
+                out.push_str(",\"text\":")
+                push_json_str(mut out, decode_span_text(input, sp, false))
+                out.push_str(",\"groups\":[]}")
+            }
+            out.push_str("]}\n")
+        }
+        .Captures | .WithCaptures => {
+            fail chef_err("capture groups require valid UTF-8 input (omit --bytes or use --spans/--count/--hl/--json)")
+        }
+    }
+    out.into_vec()
+}
+
+priv fn run_regex_utf8(matcher: regex.Matcher, hay: str, opts: RegexOptions) -> Vec<u8> {
+    let raw: [u8] = hay
+    let caps = matcher.captures_all(hay)
+    let names = matcher.capture_names()
+    let n = caps.len()
+    let out = std.bytes.Bytes.new()
+
+    match opts.output {
+        .Count => {
+            out.push_u64(n)
+            out.push_byte('\n')
+        }
+        .Matches => {
+            for i in 0..n {
+                if i > 0 {
+                    out.push_str(opts.delimiter)
+                }
+                if caps[i].get(0) is .Some(sp) {
+                    push_span_bytes(mut out, raw, sp)
+                }
+            }
+            if n > 0 && opts.delimiter == "\n" {
+                out.push_byte('\n')
+            }
+        }
+        .Captures => {
+            let emitted: u64 = 0
+            for i in 0..n {
+                let c_len = caps[i].len()
+                for g in 1..c_len {
+                    if caps[i].text(hay, g) is .Some(text) {
+                        if emitted > 0 {
+                            out.push_str(opts.delimiter)
+                        }
+                        out.push_str(text)
+                        emitted += 1
+                    }
+                }
+            }
+            if emitted > 0 && opts.delimiter == "\n" {
+                out.push_byte('\n')
+            }
+        }
+        .WithCaptures => {
+            for i in 0..n {
+                if i > 0 {
+                    out.push_str(opts.delimiter)
+                }
+                if caps[i].text(hay, 0) is .Some(full) {
+                    out.push_str(full)
+                }
+                let c_len = caps[i].len()
+                for g in 1..c_len {
+                    if caps[i].text(hay, g) is .Some(text) {
+                        out.push_byte('\t')
+                        push_group_label(mut out, names, g)
+                        out.push_byte('=')
+                        out.push_str(text)
+                    }
+                }
+            }
+            if n > 0 && opts.delimiter == "\n" {
+                out.push_byte('\n')
+            }
+        }
+        .Spans => {
+            for i in 0..n {
+                if caps[i].get(0) is .Some(sp) {
+                    out.push_u64(sp.lo)
+                    out.push_str("..")
+                    out.push_u64(sp.hi)
+                    out.push_str(": ")
+                    push_span_bytes(mut out, raw, sp)
+                    out.push_byte('\n')
+                }
+            }
+        }
+        .Highlight => {
+            let cursor: u64 = 0
+            for i in 0..n {
+                if caps[i].get(0) is .Some(sp) {
+                    if sp.lo > cursor {
+                        let pre: [u8] = raw[cursor..sp.lo]
+                        out.push_bytes(pre)
+                    }
+                    out.push_byte(27)
+                    out.push_str("[1;31m")
+                    push_span_bytes(mut out, raw, sp)
+                    out.push_byte(27)
+                    out.push_str("[0m")
+                    cursor = sp.hi
+                }
+            }
+            if cursor < raw.len() {
+                let tail: [u8] = raw[cursor..raw.len()]
+                out.push_bytes(tail)
+            }
+        }
+        .Json => {
+            out.push_str("{\"pattern\":")
+            push_json_str(mut out, opts.pattern)
+            out.push_str(",\"count\":")
+            out.push_u64(n)
+            out.push_str(",\"matches\":[")
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                let sp = caps[i].get(0) ?? regex.Span { lo: 0, hi: 0 }
+                out.push_str("{\"start\":")
+                out.push_u64(sp.lo)
+                out.push_str(",\"end\":")
+                out.push_u64(sp.hi)
+                out.push_str(",\"text\":")
+                push_json_str(mut out, caps[i].text(hay, 0) ?? "")
+                out.push_str(",\"groups\":[")
+                let c_len = caps[i].len()
+                for g in 1..c_len {
+                    if g > 1 { out.push_byte(',') }
+                    if caps[i].text(hay, g) is .Some(gtext) {
+                        push_json_str(mut out, gtext)
+                    } else {
+                        out.push_str("null")
+                    }
+                }
+                out.push_str("]}")
+            }
+            out.push_str("]}\n")
+        }
+    }
+    out.into_vec()
+}
+
+/// Searches input using Blood's linear-time `pkg/regex`.
+pub fn run_regex(input: [u8], opts: RegexOptions) -> Vec<u8> fails { ChefError } {
+    if opts.pattern.is_empty() {
+        fail usage_err("regex requires a pattern")
+    }
+    let pat = effective_pattern(opts)
+    let compile_opts = regex.CompileOptions {
+        unicode: opts.unicode,
+        word: opts.word,
+        longest: opts.longest,
+        budget: .Runtime,
+    }
+    let matcher = try {
+        regex.Matcher.compile(pat, compile_opts)?
+    } catch {
+        regex.Refused { from, to, why } => fail chef_err("invalid regex at bytes $from..$to: $why"),
+    }
+
+    if !opts.unicode {
+        let needs_caps = opts.output is .Captures | .WithCaptures | .Json
+        if !needs_caps {
+            return run_regex_bytes_mode(matcher, input, opts)?
+        }
+        let utf8 = try {
+            std.text.from_utf8_slice(input)?
+        } catch {
+            std.Malformed { at: _ } => return run_regex_bytes_mode(matcher, input, opts)?,
+        }
+        return run_regex_utf8(matcher, utf8, opts)
+    }
+
+    let hay = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { at } => fail chef_err("input is not valid UTF-8 at byte $at (pass --bytes to scan raw bytes)"),
+    }
+    run_regex_utf8(matcher, hay, opts)
+}

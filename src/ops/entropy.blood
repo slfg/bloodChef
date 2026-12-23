@@ -1,0 +1,331 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub enum EntropyFormat {
+    Text
+    Raw
+    Json
+    Table
+}
+
+@derive(Copy)
+pub struct EntropyOptions {
+    pub format: EntropyFormat = .Text
+    pub histogram: bool = false
+    pub block_size: u64 = 0
+    pub precision: u64 = 6
+}
+
+@derive(Copy)
+pub struct EntropyBlock {
+    pub offset: u64
+    pub length: u64
+    pub entropy: f64
+}
+
+@derive(Copy)
+pub struct ByteFreq {
+    pub byte: u8
+    pub count: u64
+    pub pct: f64
+}
+
+pub struct EntropyReport {
+    pub total_bytes: u64
+    pub unique_bytes: u64
+    pub entropy: f64
+    pub max_entropy: f64
+    pub normalized: f64
+    pub classification: str
+    pub counts: [u64; 256]
+}
+
+pub fn classify_entropy(h: f64, total: u64) -> str {
+    if total == 0 {
+        return "empty"
+    }
+    if h < 1.0 {
+        "very low (highly repetitive)"
+    } else if h < 3.5 {
+        "low (structured / sparse)"
+    } else if h < 5.0 {
+        "moderate (typical English / source text)"
+    } else if h < 6.5 {
+        "elevated (dense text / executable code)"
+    } else if h < 7.5 {
+        "high (possibly compressed or encoded)"
+    } else {
+        "very high (likely compressed, encrypted, or random)"
+    }
+}
+
+/// Computes Shannon entropy in bits per byte (range 0.0..=8.0) over `input`.
+pub fn compute_entropy(input: [u8]) -> EntropyReport {
+    let counts: [u64; 256] = [0; 256]
+    let total = input.len()
+    for i in 0..total {
+        counts[input[i].to_u64()] += 1
+    }
+    let unique: u64 = 0
+    let h: f64 = 0.0
+    if total > 0 {
+        let total_f = total.to_f64()
+        for i in 0..256u64 {
+            let c = counts[i]
+            if c > 0 {
+                unique += 1
+                let p = c.to_f64() / total_f
+                h -= p * std.f64.log2(p)
+            }
+        }
+    }
+    if h <= 0.0 { h = 0.0 }
+    if h > 8.0 { h = 8.0 }
+    let max_h: f64 = 8.0
+    EntropyReport {
+        total_bytes: total,
+        unique_bytes: unique,
+        entropy: h,
+        max_entropy: max_h,
+        normalized: h / max_h,
+        classification: classify_entropy(h, total),
+        counts,
+    }
+}
+
+/// Formats a finite `f64` with fixed decimal precision (0..=9).
+pub fn format_fixed(val: f64, precision: u64) -> str {
+    if std.f64.is_nan(val) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(val) {
+        return if val < 0.0 { "-inf" } else { "inf" }
+    }
+    let prec: u64 = if precision > 9 { 9 } else { precision }
+    let neg = val < 0.0
+    let mag = if neg { -val } else { val }
+    let scale: u64 = 1
+    for _ in 0..prec {
+        scale *= 10
+    }
+    let scaled: u64 = std.f64.round(mag * scale.to_f64()).to_u64()
+    let int_part = scaled / scale
+    let frac_part = scaled % scale
+
+    let out = std.bytes.Bytes.new()
+    if neg && scaled > 0 {
+        out.push_byte('-')
+    }
+    out.push_u64(int_part)
+    if prec > 0 {
+        out.push_byte('.')
+        let div = scale / 10
+        while div > 0 {
+            let digit = ((frac_part / div) % 10).to_u8()
+            out.push_byte('0' + digit)
+            div /= 10
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_scale_bar(mut out: std.bytes.Bytes, h: f64) {
+    let width: u64 = 32
+    let filled = std.f64.round((h / 8.0) * width.to_f64()).to_u64()
+    if filled > width {
+        filled = width
+    }
+    out.push_byte('[')
+    for i in 0..width {
+        if i < filled {
+            out.push_byte('#')
+        } else {
+            out.push_byte('.')
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn collect_sorted_freqs(report: EntropyReport) -> Vec<ByteFreq> {
+    let freqs: Vec<ByteFreq> = []
+    if report.total_bytes == 0 {
+        return freqs
+    }
+    let total_f = report.total_bytes.to_f64()
+    for i in 0..256u64 {
+        let c = report.counts[i]
+        if c > 0 {
+            freqs.push(ByteFreq {
+                byte: i.to_u8(),
+                count: c,
+                pct: (c.to_f64() / total_f) * 100.0,
+            })
+        }
+    }
+    freqs.sort_by { a, b =>
+        if a.count > b.count {
+            Ordering.Less
+        } else if a.count < b.count {
+            Ordering.Greater
+        } else {
+            a.byte.cmp(b.byte)
+        }
+    }
+    freqs
+}
+
+priv fn push_byte_label(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("0x")
+    out.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), .Lower))
+    out.push_byte(std.enc.hex_digit_in((b & 0x0f).to_u64(), .Lower))
+    if b >= 32 && b <= 126 {
+        out.push_str(" '")
+        out.push_byte(b)
+        out.push_byte('\'')
+    } else if b == '\n' {
+        out.push_str(" \\n")
+    } else if b == '\r' {
+        out.push_str(" \\r")
+    } else if b == '\t' {
+        out.push_str(" \\t")
+    } else {
+        out.push_str(" .")
+    }
+}
+
+priv fn compute_blocks(input: [u8], block_size: u64) -> Vec<EntropyBlock> {
+    let blocks: Vec<EntropyBlock> = []
+    if block_size == 0 || input.len() == 0 {
+        return blocks
+    }
+    let off: u64 = 0
+    while off < input.len() {
+        let rem = input.len() - off
+        let len = if rem < block_size { rem } else { block_size }
+        let chunk: [u8] = input[off..(off + len)]
+        let r = compute_entropy(chunk)
+        blocks.push(EntropyBlock { offset: off, length: len, entropy: r.entropy })
+        off += len
+    }
+    blocks
+}
+
+/// Computes and formats Shannon entropy and optional histogram/block scan.
+pub fn run_entropy(input: [u8], opts: EntropyOptions) -> Vec<u8> {
+    let report = compute_entropy(input)
+    let blocks = compute_blocks(input, opts.block_size)
+    let out = std.bytes.Bytes.new()
+
+    match opts.format {
+        .Raw => {
+            if opts.block_size > 0 && blocks.len() > 0 {
+                for b in blocks {
+                    out.push_str(format_fixed(b.entropy, opts.precision))
+                    out.push_byte('\n')
+                }
+            } else {
+                out.push_str(format_fixed(report.entropy, opts.precision))
+                out.push_byte('\n')
+            }
+        }
+        .Json => {
+            out.push_str("{\"entropy\":")
+            out.push_str(format_fixed(report.entropy, opts.precision))
+            out.push_str(",\"max_entropy\":")
+            out.push_str(format_fixed(report.max_entropy, opts.precision))
+            out.push_str(",\"normalized\":")
+            out.push_str(format_fixed(report.normalized, opts.precision))
+            out.push_str(",\"total_bytes\":")
+            out.push_u64(report.total_bytes)
+            out.push_str(",\"unique_bytes\":")
+            out.push_u64(report.unique_bytes)
+            out.push_str(",\"classification\":")
+            push_json_str(mut out, report.classification)
+            if opts.block_size > 0 {
+                out.push_str(",\"block_size\":")
+                out.push_u64(opts.block_size)
+                out.push_str(",\"blocks\":[")
+                for i in 0..blocks.len() {
+                    if i > 0 { out.push_byte(',') }
+                    let b = blocks[i]
+                    out.push_str("{\"offset\":")
+                    out.push_u64(b.offset)
+                    out.push_str(",\"length\":")
+                    out.push_u64(b.length)
+                    out.push_str(",\"entropy\":")
+                    out.push_str(format_fixed(b.entropy, opts.precision))
+                    out.push_byte('}')
+                }
+                out.push_byte(']')
+            }
+            if opts.histogram {
+                let freqs = collect_sorted_freqs(report)
+                out.push_str(",\"histogram\":[")
+                for i in 0..freqs.len() {
+                    if i > 0 { out.push_byte(',') }
+                    let f = freqs[i]
+                    out.push_str("{\"byte\":")
+                    out.push_u64(f.byte.to_u64())
+                    out.push_str(",\"count\":")
+                    out.push_u64(f.count)
+                    out.push_str(",\"pct\":")
+                    out.push_str(format_fixed(f.pct, 2))
+                    out.push_byte('}')
+                }
+                out.push_byte(']')
+            }
+            out.push_str("}\n")
+        }
+        .Table => {
+            out.push_str("metric\tvalue\n")
+            out.push_str("entropy\t${format_fixed(report.entropy, opts.precision)}\n")
+            out.push_str("max_entropy\t${format_fixed(report.max_entropy, opts.precision)}\n")
+            out.push_str("normalized_pct\t${format_fixed(report.normalized * 100.0, 2)}\n")
+            out.push_str("total_bytes\t${report.total_bytes}\n")
+            out.push_str("unique_bytes\t${report.unique_bytes}\n")
+            out.push_str("classification\t${report.classification}\n")
+            if blocks.len() > 0 {
+                out.push_str("\noffset\tlength\tentropy\n")
+                for b in blocks {
+                    out.push_str("${b.offset}\t${b.length}\t${format_fixed(b.entropy, opts.precision)}\n")
+                }
+            }
+            if opts.histogram {
+                let freqs = collect_sorted_freqs(report)
+                out.push_str("\nbyte\tcount\tpct\n")
+                for f in freqs {
+                    push_byte_label(mut out, f.byte)
+                    out.push_str("\t${f.count}\t${format_fixed(f.pct, 2)}%\n")
+                }
+            }
+        }
+        .Text => {
+            out.push_str("Shannon entropy: ${format_fixed(report.entropy, opts.precision)} bits/byte (max ${format_fixed(report.max_entropy, opts.precision)}, ${format_fixed(report.normalized * 100.0, 2)}%)\n")
+            out.push_str("Assessment: ${report.classification}\n")
+            out.push_str("Bytes: ${report.total_bytes} total, ${report.unique_bytes} unique\n")
+            out.push_str("Scale: ")
+            push_scale_bar(mut out, report.entropy)
+            out.push_str(" ${format_fixed(report.entropy, 2)}/8.00\n")
+            if blocks.len() > 0 {
+                out.push_str("\nBlocks (size ${opts.block_size}):\n")
+                for b in blocks {
+                    out.push_str("  @${b.offset} (${b.length} B): ")
+                    push_scale_bar(mut out, b.entropy)
+                    out.push_str(" ${format_fixed(b.entropy, opts.precision)}\n")
+                }
+            }
+            if opts.histogram {
+                let freqs = collect_sorted_freqs(report)
+                let shown: u64 = if freqs.len() > 32 { 32 } else { freqs.len() }
+                out.push_str("\nByte frequency (top $shown of ${freqs.len()}):\n")
+                for i in 0..shown {
+                    let f = freqs[i]
+                    out.push_str("  ")
+                    push_byte_label(mut out, f.byte)
+                    out.push_str("\t${f.count}\t${format_fixed(f.pct, 2)}%\n")
+                }
+            }
+        }
+    }
+    out.into_vec()
+}

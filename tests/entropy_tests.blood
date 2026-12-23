@@ -1,0 +1,57 @@
+namespace bloodchef
+
+test "entropy empty and uniform single byte" {
+    let empty = compute_entropy(b"")
+    assert empty.total_bytes == 0
+    assert empty.unique_bytes == 0
+    assert empty.entropy == 0.0
+    assert empty.classification == "empty"
+
+    let ones = compute_entropy(b"AAAAAAAA")
+    assert ones.total_bytes == 8
+    assert ones.unique_bytes == 1
+    assert ones.entropy == 0.0
+    assert format_fixed(ones.entropy, 6) == "0.000000"
+}
+
+test "entropy known exact values" {
+    let two = compute_entropy(b"abababab")
+    assert format_fixed(two.entropy, 6) == "1.000000"
+
+    let all: Vec<u8> = []
+    for i in 0..256u64 {
+        all.push(i.to_u8())
+    }
+    let max_r = compute_entropy(all)
+    assert max_r.unique_bytes == 256
+    assert format_fixed(max_r.entropy, 6) == "8.000000"
+    assert format_fixed(max_r.normalized, 6) == "1.000000"
+}
+
+test "format_fixed handles rounding carry" {
+    assert format_fixed(3.9999999, 6) == "4.000000"
+    assert format_fixed(0.0, 2) == "0.00"
+    assert format_fixed(2.5, 4) == "2.5000"
+    assert format_fixed(7.25, 0) == "7"
+}
+
+test "run_entropy formats raw, json, table, and blocks" {
+    let raw = run_entropy(b"abab", EntropyOptions { format: .Raw })
+    assert std.text.from_utf8(raw)? == "1.000000\n"
+
+    let js = run_entropy(b"aaaaBBBB", EntropyOptions { format: .Json, block_size: 4, histogram: true })
+    let js_s = std.text.from_utf8(js)?
+    assert js_s.contains("\"entropy\":1.000000")
+    assert js_s.contains("\"blocks\":[")
+    assert js_s.contains("\"histogram\":[")
+
+    let tbl = run_entropy(b"ab", EntropyOptions { format: .Table })
+    let tbl_s = std.text.from_utf8(tbl)?
+    assert tbl_s.contains("entropy\t1.000000")
+
+    let txt = run_entropy(b"hello", EntropyOptions { format: .Text, histogram: true })
+    let txt_s = std.text.from_utf8(txt)?
+    assert txt_s.contains("Shannon entropy:")
+    assert txt_s.contains("Scale: [")
+    assert txt_s.contains("Byte frequency")
+}
