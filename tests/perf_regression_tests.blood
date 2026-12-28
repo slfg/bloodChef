@@ -293,3 +293,61 @@ test "rot all-shifts previews stay bounded at 100 bytes across all modes" {
         if m is .Alpha { assert blines[0].starts_with("0\t.aaa") }
     }
 }
+
+test "elf hidden symbol counting myers diff bigint base1e9 sieve and all-casings" {
+    // Task 7: Myers diff handles > 250,000 line pairs (800x800) and keeps deletion-before-insertion order
+    let d1 = std.text.from_utf8(run_diff(b"a\nb\nc\nd", "a\nx\ny\nc\nd")?)?
+    assert d1 == "  a\n- b\n+ x\n+ y\n  c\n  d\n"
+    let d_eq = std.text.from_utf8(run_diff(b"one\ntwo", "one\ntwo")?)?
+    assert d_eq == "  one\n  two\n"
+    let lb = std.bytes.Bytes.new()
+    let rb = std.bytes.Bytes.new()
+    for i in 0..800u64 {
+        lb.push_str("line-$i\n")
+        if i == 100 { rb.push_str("line-100-edited\n") }
+        else if i == 400 { rb.push_str("inserted\nline-400\n") }
+        else if i == 700 { continue }
+        else { rb.push_str("line-$i\n") }
+    }
+    let big_d = std.text.from_utf8(run_diff(lb.view_of(), rb.into_str_lossy())?)?
+    assert big_d.contains("- line-100\n+ line-100-edited\n")
+    assert big_d.contains("+ inserted\n  line-400\n")
+    assert big_d.contains("- line-700\n")
+
+    // Task 8: packed bytes, base-10^9 decimal (zero-padded middle chunks), rem_u32, prime table & sieve
+    assert big_is_zero(big_from_be_bytes([])) && big_is_zero(big_from_le_bytes([]))
+    let b5: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x05]
+    assert big_to_hex(big_from_be_bytes(b5)) == "0102030405"
+    assert big_to_hex(big_from_le_bytes(b5)) == "0504030201"
+    let dec_z = "1000000000000000001000000009000000000000000042"
+    assert big_to_dec(big_from_dec(dec_z)?)? == dec_z
+    assert big_to_dec(big_from_dec("0")?)? == "0"
+    assert big_to_dec(big_from_dec("123456789")?)? == "123456789"
+    assert big_to_dec(big_from_dec("1000000007")?)? == "1000000007"
+    let big_n = big_from_dec(dec_z)?
+    assert big_rem_u32(big_n, 1999) == big_div_u32(big_n, 1999)?.1
+
+    provide { std.sys.Random.Fixed } {
+        assert !big_is_probable_prime(big_from_u64(0), 7)?
+        assert !big_is_probable_prime(big_from_u64(1), 7)?
+        assert big_is_probable_prime(big_from_u64(2), 7)?
+        assert big_is_probable_prime(big_from_u64(1999), 7)?
+        assert !big_is_probable_prime(big_from_u64(2000), 7)?
+        assert !big_is_probable_prime(big_from_u64(1999 * 1999), 7)?
+        assert !big_is_probable_prime(big_from_u64(1999 * 2003), 7)?
+        assert !big_is_probable_prime(big_from_u64(2003 * 2003), 7)?
+        let p8 = big_random_prime(8)?
+        assert big_bit_len(p8) == 8 && big_is_probable_prime(p8, 12)?
+        let p64 = big_random_prime(64)?
+        assert big_bit_len(p64) == 64 && big_is_probable_prime(p64, 12)?
+    }
+
+    // Task 9: reusable-buffer all-casings
+    assert std.text.from_utf8(run_all_casings(b"", 10)?)? == "\n"
+    assert std.text.from_utf8(run_all_casings(b"123", 10)?)? == "123\n"
+    assert std.text.from_utf8(run_all_casings(b"a-b", 10)?)? == "a-b\na-B\nA-b\nA-B\n"
+    assert std.text.from_utf8(run_all_casings(b"abc", 5)?)? == "abc\nabC\naBc\naBC\nAbc\n"
+    let long64 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let ac = std.text.from_utf8(run_all_casings(long64, 4096)?)?
+    assert ac.lines().len() == 4096
+}

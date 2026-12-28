@@ -265,35 +265,40 @@ pub fn run_swapcase(input: [u8]) -> Vec<u8> {
 pub fn run_all_casings(input: [u8], max_out: u64) -> Vec<u8> fails { ChefError } {
     let text = (try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("all-casings expects UTF-8") }).trim()
     let cap = if max_out == 0 { 4096 } else { max_out }
-    let results: Vec<str> = [""]
+    let buf: Vec<u8> = Vec.with_capacity(text.len())
+    let pos: Vec<u64> = []
     for i in 0..text.len() {
         let b = text.byte(i)
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
-            let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-            let hi = low - 32
-            let next: Vec<str> = []
-            for r in results {
-                let s1 = std.bytes.Bytes.with_capacity(r.len() + 1)
-                s1.push_str(r); s1.push_byte(low)
-                next.push(s1.into_str_lossy())
-                if next.len() >= cap { break }
-                let s2 = std.bytes.Bytes.with_capacity(r.len() + 1)
-                s2.push_str(r); s2.push_byte(hi)
-                next.push(s2.into_str_lossy())
-                if next.len() >= cap { break }
-            }
-            results = next
+        if b >= 'a' && b <= 'z' {
+            pos.push(i)
+            buf.push(b)
+        } else if b >= 'A' && b <= 'Z' {
+            pos.push(i)
+            buf.push(b + 32)
         } else {
-            let next: Vec<str> = []
-            for r in results {
-                let s1 = std.bytes.Bytes.with_capacity(r.len() + 1)
-                s1.push_str(r); s1.push_byte(b)
-                next.push(s1.into_str_lossy())
-            }
-            results = next
+            buf.push(b)
         }
     }
-    std.bytes.of_str("${std.text.join(results, "\n")}\n")
+    let k = pos.len()
+    let count: u64 = 1
+    let active: u64 = 0
+    for _ in 0..k {
+        if count >= cap { count = cap; break }
+        active += 1
+        if count > cap / 2 { count = cap; break }
+        count *= 2
+    }
+    let out = std.bytes.Bytes.with_capacity(count * (text.len() + 1))
+    for n in 0..count {
+        for j in 0..active {
+            let idx = pos[k - 1 - j]
+            let low = buf[idx] | 0x20
+            buf[idx] = if ((n >> j) & 1) != 0 { low - 32 } else { low }
+        }
+        out.push_bytes(buf)
+        out.push_byte('\n')
+    }
+    out.into_vec()
 }
 
 /// Expands shorthand character ranges like `a-f`, `A-Z`, `0-9`, `a-z0-9`.

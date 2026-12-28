@@ -481,16 +481,17 @@ priv fn elf_sym_shndx(idx: u64) -> str {
     match idx { 0 => "UND", 0xfff1 => "ABS", 0xfff2 => "COM", _ => "$idx" }
 }
 
-priv fn elf_collect_syms(input: [u8], is64: bool, le: bool, e_shoff: u64, e_shentsize: u64, e_shnum: u64, sec_off: u64, sec_sz: u64, sec_link: u64, sec_entsz: u64) -> Vec<str> {
-    let syms: Vec<str> = []
+priv fn elf_collect_syms(input: [u8], is64: bool, le: bool, e_shoff: u64, e_shentsize: u64, e_shnum: u64, sec_off: u64, sec_sz: u64, sec_link: u64, sec_entsz: u64, show_syms: bool, mut out: Vec<str>) -> u64 {
+    let count: u64 = 0
     let esz = if sec_entsz > 0 { sec_entsz } else if is64 { 24u64 } else { 16u64 }
     let min_esz: u64 = if is64 { 24 } else { 16 }
-    if esz < min_esz || sec_off + sec_sz > input.len() || sec_link >= e_shnum { return syms }
+    if esz < min_esz || sec_off + sec_sz > input.len() || sec_link >= e_shnum { return 0 }
     let lso = e_shoff + sec_link * e_shentsize
-    if lso + e_shentsize > input.len() { return syms }
+    if lso + e_shentsize > input.len() { return 0 }
     let str_off = if is64 { elf_u64(input, lso + 24, le) } else { elf_u32(input, lso + 16, le) }
     let str_sz = if is64 { elf_u64(input, lso + 32, le) } else { elf_u32(input, lso + 20, le) }
-    if str_off + str_sz > input.len() { return syms }
+    if str_off + str_sz > input.len() { return 0 }
+    let val_w: u64 = if is64 { 16 } else { 8 }
     let p = sec_off
     while p + esz <= sec_off + sec_sz {
         let st_name = elf_u32(input, p, le)
@@ -500,13 +501,14 @@ priv fn elf_collect_syms(input: [u8], is64: bool, le: bool, e_shoff: u64, e_shen
             (input[p + 12].to_u64(), elf_u16(input, p + 14, le), elf_u32(input, p + 4, le), elf_u32(input, p + 8, le))
         }
         p += esz
-        if st_name == 0 || st_name >= str_sz { continue }
-        let name = read_cstr(input, str_off + st_name)
-        if name.is_empty() { continue }
-        let val_w: u64 = if is64 { 16 } else { 8 }
-        syms.push("  0x${u64_hex_width(st_val, val_w, .Lower)}  ${st_size}\t${elf_sym_bind(st_info >> 4)}\t${elf_sym_type(st_info & 0x0f)}\t${elf_sym_shndx(st_shndx)}\t$name")
+        if st_name == 0 || st_name >= str_sz || input[str_off + st_name] == 0 { continue }
+        count += 1
+        if show_syms {
+            let name = read_cstr(input, str_off + st_name)
+            out.push("  0x${u64_hex_width(st_val, val_w, .Lower)}  ${st_size}\t${elf_sym_bind(st_info >> 4)}\t${elf_sym_type(st_info & 0x0f)}\t${elf_sym_shndx(st_shndx)}\t$name")
+        }
     }
-    syms
+    count
 }
 
 /// Deep ELF32/ELF64 inspector with NX, PIE, RELRO, stack canary, INTERP, DT_NEEDED, and optional full `.dynsym` / `.symtab` listing.
@@ -557,6 +559,8 @@ pub fn run_elf_info_opts(input: [u8], show_syms: bool) -> Vec<u8> fails { ChefEr
         }
     }
     let has_canary = false
+    let dynsym_count: u64 = 0
+    let symtab_count: u64 = 0
     let dynsyms: Vec<str> = []
     let symtabs: Vec<str> = []
     for i in 0..e_shnum {
@@ -578,9 +582,9 @@ pub fn run_elf_info_opts(input: [u8], show_syms: bool) -> Vec<u8> fails { ChefEr
             }
         }
         if s_type == 11 {
-            for s in elf_collect_syms(input, is64, le, e_shoff, e_shentsize, e_shnum, s_off, s_sz, s_link, s_entsz) { dynsyms.push(s.clone()) }
+            dynsym_count += elf_collect_syms(input, is64, le, e_shoff, e_shentsize, e_shnum, s_off, s_sz, s_link, s_entsz, show_syms, mut dynsyms)
         } else if s_type == 2 {
-            for s in elf_collect_syms(input, is64, le, e_shoff, e_shentsize, e_shnum, s_off, s_sz, s_link, s_entsz) { symtabs.push(s.clone()) }
+            symtab_count += elf_collect_syms(input, is64, le, e_shoff, e_shentsize, e_shnum, s_off, s_sz, s_link, s_entsz, show_syms, mut symtabs)
         }
     }
 
@@ -615,8 +619,8 @@ pub fn run_elf_info_opts(input: [u8], show_syms: bool) -> Vec<u8> fails { ChefEr
     out.push_str("canary:   ${if has_canary { "found" } else { "not found" }}\n")
     if !interp.is_empty() { out.push_str("interp:   $interp\n") }
     if needed.len() > 0 { out.push_str("needed:   ${std.text.join(needed, ", ")}\n") }
-    if dynsyms.len() > 0 || symtabs.len() > 0 {
-        out.push_str("symbols:  ${dynsyms.len()} (.dynsym), ${symtabs.len()} (.symtab)\n")
+    if dynsym_count > 0 || symtab_count > 0 {
+        out.push_str("symbols:  $dynsym_count (.dynsym), $symtab_count (.symtab)\n")
     }
     if show_syms {
         if dynsyms.len() > 0 {
