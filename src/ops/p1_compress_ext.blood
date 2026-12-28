@@ -128,6 +128,143 @@ pub fn run_xpress_decompress(input: [u8]) -> Vec<u8> fails { ChefError } {
     out.into_vec()
 }
 
+/// Windows XPRESS LZ77+Huffman decompressor ([MS-XCA] section 2.2).
+/// When `declared_size > 0`, stops at exact `declared_size` bytes on symbol 256 (WOF/WIM style).
+pub fn run_xpress_huff_decompress(input: [u8], declared_size: u64) -> Vec<u8> fails { ChefError } {
+    if declared_size > P1_COMP_MAX { fail chef_err("XPRESS Huffman declared size exceeds 64 MiB cap") }
+    if input.len() < 256 { fail chef_err("truncated XPRESS Huffman table (< 256 bytes)") }
+
+    let lens: Vec<u8> = Vec.filled(512, 0)
+    for l in 0..256u64 {
+        lens[l * 2] = input[l] & 0x0f
+        lens[l * 2 + 1] = input[l] >> 4
+    }
+    // Canonical MSB-first decode table (15-bit lookup).
+    let tbl: Vec<u16> = Vec.filled(32768, 0)
+    let e: u64 = 0
+    for bl in 1..16u64 {
+        for sym in 0..512u64 {
+            if lens[sym].to_u64() == bl {
+                let n = 1u64 << (15 - bl)
+                if e + n > 32768 { fail chef_err("invalid XPRESS Huffman code lengths (overflow)") }
+                let sv = sym.to_u16()
+                for k in 0..n { tbl[e + k] = sv }
+                e += n
+            }
+        }
+    }
+    if e != 32768 { fail chef_err("invalid XPRESS Huffman code lengths (incomplete tree)") }
+
+    let bits: u64 = 0
+    let nbits: u64 = 0
+    let pos: u64 = 256
+    while nbits < 32 {
+        if pos + 2 > input.len() { fail chef_err("truncated XPRESS Huffman bit stream") }
+        let w = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+        pos += 2
+        bits |= w << (48 - nbits)
+        nbits += 16
+    }
+
+    let out = std.bytes.Bytes.new()
+    if declared_size > 0 { out.reserve(declared_size) }
+    while true {
+        while nbits < 15 && pos + 2 <= input.len() {
+            let w = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+            pos += 2
+            bits |= w << (48 - nbits)
+            nbits += 16
+        }
+        if nbits < 15 && pos + 2 > input.len() && nbits == 0 {
+            break
+        }
+        let sym = tbl[bits >> 49].to_u64()
+        let clen = lens[sym].to_u64()
+        if clen == 0 || clen > nbits { fail chef_err("invalid or truncated XPRESS Huffman symbol") }
+        bits <<= clen
+        nbits -= clen
+
+        if sym < 256 {
+            out.push_byte(sym.to_u8())
+            if declared_size > 0 && out.len() > declared_size {
+                fail chef_err("XPRESS Huffman output exceeds declared size")
+            }
+            if out.len() > P1_COMP_MAX { fail chef_err("XPRESS Huffman output exceeds 64 MiB cap") }
+            continue
+        }
+        if sym == 256 {
+            let is_eof = if declared_size > 0 {
+                out.len() == declared_size
+            } else {
+                pos >= input.len() && (bits == 0 || nbits <= 16)
+            }
+            if is_eof { break }
+            if out.len() == 0 || (declared_size > 0 && declared_size - out.len() < 3) {
+                fail chef_err("corrupt XPRESS Huffman end-of-data marker")
+            }
+            if out.len() + 3 > P1_COMP_MAX { fail chef_err("XPRESS Huffman output exceeds 64 MiB cap") }
+            for _ in 0..3u64 {
+                let b = out.view_of()[out.len() - 1]
+                out.push_byte(b)
+            }
+            continue
+        }
+
+        let m = sym - 256
+        let hb = m >> 4
+        let raw_len = m & 15
+        let mlen: u64 = if raw_len == 15 {
+            if pos >= input.len() { fail chef_err("truncated XPRESS Huffman raw length") }
+            let v = input[pos].to_u64()
+            pos += 1
+            if v == 255 {
+                if pos + 2 > input.len() { fail chef_err("truncated XPRESS Huffman ext16 length") }
+                v = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+                pos += 2
+                if v == 0 {
+                    if pos + 4 > input.len() { fail chef_err("truncated XPRESS Huffman ext32 length") }
+                    v = rd_u32_le_u64(input, pos)
+                    pos += 4
+                }
+                v + 3
+            } else {
+                v + 18
+            }
+        } else {
+            raw_len + 3
+        }
+
+        while nbits < hb && pos + 2 <= input.len() {
+            let w = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+            pos += 2
+            bits |= w << (48 - nbits)
+            nbits += 16
+        }
+        if nbits < hb { fail chef_err("truncated XPRESS Huffman offset bits") }
+        let moff: u64 = if hb > 0 {
+            let lo = bits >> (64 - hb)
+            bits <<= hb
+            nbits -= hb
+            (1u64 << hb) + lo
+        } else {
+            1
+        }
+        if moff > out.len() { fail chef_err("invalid XPRESS Huffman match offset $moff") }
+        if out.len() + mlen > P1_COMP_MAX { fail chef_err("XPRESS Huffman output exceeds 64 MiB cap") }
+        if declared_size > 0 && out.len() + mlen > declared_size {
+            fail chef_err("XPRESS Huffman output exceeds declared size")
+        }
+        for _ in 0..mlen {
+            let b = out.view_of()[out.len() - moff]
+            out.push_byte(b)
+        }
+    }
+    if declared_size > 0 && out.len() != declared_size {
+        fail chef_err("XPRESS Huffman output size ${out.len()} != declared $declared_size")
+    }
+    out.into_vec()
+}
+
 struct LzsReader {
     units: Vec<u32>
     val: u32
@@ -166,13 +303,10 @@ pub fn run_lzstring_decompress(input: [u8], b64_mode: bool) -> Vec<u8> fails { C
     let key_str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
     let code_units: Vec<u32> = []
     if b64_mode {
+        let rev_b64 = build_rev_alpha(key_str)
         for i in 0..text.len() {
-            let b = text.byte(i)
-            let found: u32 = 0
-            for j in 0..key_str.len() {
-                if key_str.byte(j) == b { found = j.to_u32(); break }
-            }
-            code_units.push(found)
+            let v = rev_b64[text.byte(i).to_u64()]
+            code_units.push(if v == 0xffu8 { 0 } else { v.to_u32() })
         }
     } else {
         let cpos: u64 = 0

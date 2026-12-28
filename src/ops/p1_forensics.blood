@@ -389,18 +389,45 @@ priv fn php_parse_val(s: str, mut pos: u64, mut out: std.bytes.Bytes) fails { Ch
     }
 }
 
-/// Runs a sub-recipe independently on each input line (CyberChef Fork/Merge).
-pub fn run_fork(input: [u8], sub_recipe: str, delim: str) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
-    let steps = parse_recipe(sub_recipe)?
+/// Runs a sub-recipe independently on pre-parsed steps (reusing one regex cache across all chunks).
+pub fn run_fork_parsed(input: [u8], steps: [RecipeStep], delim: str) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
     let text = std.text.from_utf8_lossy(input)
     let parts = if delim == "\n" { text.lines() } else { text.split(delim) }
+    let cache = new_exec_cache(steps.len())
     let out = std.bytes.Bytes.new()
     for i in 0..parts.len() {
         let piece = parts[i]
         if i > 0 { out.push_str(delim) }
-        let res = bake_steps(steps, std.bytes.of_str(piece))?
+        let res = bake_steps_cached(steps, mut cache, std.bytes.of_str(piece))?
         out.push_bytes(res)
     }
+    out.into_vec()
+}
+
+/// Runs a sub-recipe independently on each input line (CyberChef Fork/Merge).
+pub fn run_fork(input: [u8], sub_recipe: str, delim: str) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
+    let steps = parse_recipe(sub_recipe)?
+    run_fork_parsed(input, steps, delim)?
+}
+
+/// Applies pre-parsed sub-recipe steps in-place to every match of a precompiled regex matcher.
+pub fn run_subsection_compiled(input: [u8], m: regex.Matcher, steps: [RecipeStep]) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    m.find_all_bytes_into(input, mut spans)
+    let n = std.buf.len(spans)
+    let cache = new_exec_cache(steps.len())
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0
+    for i in 0..n {
+        let sp = std.buf.get(spans, i)
+        if sp.lo > pos { out.push_bytes(input[pos..sp.lo]) }
+        let chunk = std.bytes.Bytes.with_capacity(sp.hi - sp.lo)
+        chunk.push_bytes(input[sp.lo..sp.hi])
+        let replaced = bake_steps_cached(steps, mut cache, chunk.into_vec())?
+        out.push_bytes(replaced)
+        pos = sp.hi
+    }
+    if pos < input.len() { out.push_bytes(input[pos..input.len()]) }
     out.into_vec()
 }
 
@@ -415,20 +442,5 @@ pub fn run_subsection(input: [u8], pat: str, sub_recipe: str) -> Vec<u8> needs {
     } catch {
         regex.Refused { .. } => fail chef_err("invalid subsection regex '$pat'"),
     }
-    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
-    m.find_all_bytes_into(input, mut spans)
-    let n = std.buf.len(spans)
-    let out = std.bytes.Bytes.with_capacity(input.len())
-    let pos: u64 = 0
-    for i in 0..n {
-        let sp = std.buf.get(spans, i)
-        if sp.lo > pos { out.push_bytes(input[pos..sp.lo]) }
-        let chunk = std.bytes.Bytes.with_capacity(sp.hi - sp.lo)
-        chunk.push_bytes(input[sp.lo..sp.hi])
-        let replaced = bake_steps(steps, chunk.into_vec())?
-        out.push_bytes(replaced)
-        pos = sp.hi
-    }
-    if pos < input.len() { out.push_bytes(input[pos..input.len()]) }
-    out.into_vec()
+    run_subsection_compiled(input, m, steps)?
 }

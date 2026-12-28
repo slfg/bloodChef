@@ -210,29 +210,60 @@ priv fn dom_has_class(n: DomNode, cls: str) -> bool {
     false
 }
 
-priv fn css_match_simple(n: DomNode, sel: str) -> bool {
+@derive(Copy, Eq)
+enum CssAttrOp {
+    Exists
+    Eq
+    Contains
+    Starts
+    Ends
+}
+
+struct CssAttrPred {
+    name: str
+    op: CssAttrOp
+    val: str
+}
+
+struct CssSimple {
+    tag: str
+    id: str
+    classes: Vec<str>
+    attrs: Vec<CssAttrPred>
+}
+
+struct CssStep {
+    sel: CssSimple
+    direct: bool
+}
+
+priv fn parse_css_simple(sel: str) -> Option<CssSimple> {
     let s = sel.trim()
-    if s.is_empty() { return false }
-    if s == "*" { return true }
+    if s.is_empty() { return .None }
+    let tag = ""
+    let id = ""
+    let classes: Vec<str> = []
+    let attrs: Vec<CssAttrPred> = []
+    if s == "*" {
+        return .Some(CssSimple { tag, id, classes, attrs })
+    }
     let i: u64 = 0
-    let tag_ok = true
     if s.byte(0) != '#' && s.byte(0) != '.' && s.byte(0) != '[' {
         let st = i
         while i < s.len() && s.byte(i) != '#' && s.byte(i) != '.' && s.byte(i) != '[' { i += 1 }
         let want = to_lower_ascii(s[st..i])
-        if want != "*" && n.tag != want { tag_ok = false }
+        if want != "*" { tag = want }
     }
-    if !tag_ok { return false }
     while i < s.len() {
         let c = s.byte(i)
         if c == '#' {
             i += 1; let st = i
             while i < s.len() && s.byte(i) != '#' && s.byte(i) != '.' && s.byte(i) != '[' { i += 1 }
-            if (dom_attr(n, "id") ?? "") != s[st..i] { return false }
+            id = s[st..i].clone()
         } else if c == '.' {
             i += 1; let st = i
             while i < s.len() && s.byte(i) != '#' && s.byte(i) != '.' && s.byte(i) != '[' { i += 1 }
-            if !dom_has_class(n, s[st..i]) { return false }
+            classes.push(s[st..i].clone())
         } else if c == '[' {
             i += 1; let st = i
             while i < s.len() && s.byte(i) != ']' { i += 1 }
@@ -241,34 +272,47 @@ priv fn css_match_simple(n: DomNode, sel: str) -> bool {
             if (try expr.find("=")) is .Ok(eq) {
                 let lhs = expr[0..eq].trim()
                 let rhs = expr[(eq + 1)..expr.len()].trim().replace("\"", "").replace("'", "")
-                let op = "="
-                if lhs.ends_with("*") { op = "*="; lhs = lhs[0..(lhs.len() - 1)].trim() }
-                else if lhs.ends_with("^") { op = "^="; lhs = lhs[0..(lhs.len() - 1)].trim() }
-                else if lhs.ends_with("$") { op = "$="; lhs = lhs[0..(lhs.len() - 1)].trim() }
-                let .Some(av) = dom_attr(n, to_lower_ascii(lhs)) else { return false }
-                match op {
-                    "=" => if av != rhs { return false },
-                    "*=" => if !av.contains(rhs) { return false },
-                    "^=" => if !av.starts_with(rhs) { return false },
-                    "$=" => if !av.ends_with(rhs) { return false },
-                    _ => {}
-                }
+                let op: CssAttrOp = .Eq
+                if lhs.ends_with("*") { op = .Contains; lhs = lhs[0..(lhs.len() - 1)].trim() }
+                else if lhs.ends_with("^") { op = .Starts; lhs = lhs[0..(lhs.len() - 1)].trim() }
+                else if lhs.ends_with("$") { op = .Ends; lhs = lhs[0..(lhs.len() - 1)].trim() }
+                attrs.push(CssAttrPred { name: to_lower_ascii(lhs), op, val: rhs })
             } else {
-                if dom_attr(n, to_lower_ascii(expr)) is .None { return false }
+                attrs.push(CssAttrPred { name: to_lower_ascii(expr), op: .Exists, val: "" })
             }
         } else { i += 1 }
+    }
+    .Some(CssSimple { tag, id, classes, attrs })
+}
+
+priv fn css_match_parsed(n: DomNode, sel: CssSimple) -> bool {
+    if !sel.tag.is_empty() && n.tag != sel.tag { return false }
+    if !sel.id.is_empty() && (dom_attr(n, "id") ?? "") != sel.id { return false }
+    for ci in 0..sel.classes.len() {
+        if !dom_has_class(n, sel.classes[ci]) { return false }
+    }
+    for ai in 0..sel.attrs.len() {
+        let ap = sel.attrs[ai]
+        let .Some(av) = dom_attr(n, ap.name) else { return false }
+        match ap.op {
+            .Exists => {}
+            .Eq => if av != ap.val { return false },
+            .Contains => if !av.contains(ap.val) { return false },
+            .Starts => if !av.starts_with(ap.val) { return false },
+            .Ends => if !av.ends_with(ap.val) { return false },
+        }
     }
     true
 }
 
-priv fn dom_is_desc(nodes: [DomNode], idx: u64, want_sel: str, direct: bool) -> bool {
+priv fn dom_find_ancestor(nodes: [DomNode], idx: u64, want: CssSimple, direct: bool) -> i64 {
     let p = nodes[idx].parent
     while p >= 0 {
-        if css_match_simple(nodes[p.to_u64()], want_sel) { return true }
-        if direct { return false }
+        if css_match_parsed(nodes[p.to_u64()], want) { return p }
+        if direct { return -1 }
         p = nodes[p.to_u64()].parent
     }
-    false
+    -1
 }
 
 /// CSS selector extractor over HTML/XML (tag, #id, .class, [attr*=val], descendant & child `>`).
@@ -276,36 +320,38 @@ pub fn run_css_selector(input: [u8], selector: str, attr: str) -> Vec<u8> fails 
     if selector.is_empty() { fail usage_err("css-sel requires a selector") }
     let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("css-sel expects UTF-8") }
     let nodes = parse_dom(s, true)
+    let attr_key = if attr.is_empty() { "" } else { to_lower_ascii(attr) }
     let out = std.bytes.Bytes.new()
     for grp in selector.split(",") {
         let g = grp.trim().replace(">", " > ")
-        let parts: Vec<str> = []
-        for t in g.split(" ") { let x = t.trim(); if !x.is_empty() { parts.push(x) } }
-        if parts.len() == 0 { continue }
-        let target_sel = parts[parts.len() - 1]
+        let steps: Vec<CssStep> = []
+        let next_direct = false
+        for t in g.split(" ") {
+            let x = t.trim()
+            if x.is_empty() { continue }
+            if x == ">" { next_direct = true; continue }
+            if parse_css_simple(x) is .Some(parsed) {
+                steps.push(CssStep { sel: parsed, direct: next_direct })
+                next_direct = false
+            }
+        }
+        if steps.len() == 0 { continue }
+        let last_idx = steps.len() - 1
         for ni in 0..nodes.len() {
-            if !css_match_simple(nodes[ni], target_sel) { continue }
+            if !css_match_parsed(nodes[ni], steps[last_idx].sel) { continue }
             let ok = true
             let cur_idx = ni
-            let pi = parts.len() - 1
+            let pi = last_idx
             while pi > 0 {
+                let direct = steps[pi].direct
                 pi -= 1
-                let direct = false
-                if parts[pi] == ">" {
-                    direct = true
-                    if pi == 0 { break }
-                    pi -= 1
-                }
-                if !dom_is_desc(nodes, cur_idx, parts[pi], direct) { ok = false; break }
-                // walk up to matched ancestor for next step
-                let p = nodes[cur_idx].parent
-                while p >= 0 && !css_match_simple(nodes[p.to_u64()], parts[pi]) { p = nodes[p.to_u64()].parent }
-                if p < 0 { ok = false; break }
-                cur_idx = p.to_u64()
+                let anc = dom_find_ancestor(nodes, cur_idx, steps[pi].sel, direct)
+                if anc < 0 { ok = false; break }
+                cur_idx = anc.to_u64()
             }
             if ok {
-                if !attr.is_empty() {
-                    if dom_attr(nodes[ni], to_lower_ascii(attr)) is .Some(v) { out.push_str(v); out.push_byte('\n') }
+                if !attr_key.is_empty() {
+                    if dom_attr(nodes[ni], attr_key) is .Some(v) { out.push_str(v); out.push_byte('\n') }
                 } else {
                     out.push_str(nodes[ni].text.trim()); out.push_byte('\n')
                 }
@@ -313,6 +359,14 @@ pub fn run_css_selector(input: [u8], selector: str, attr: str) -> Vec<u8> fails 
         }
     }
     out.into_vec()
+}
+
+enum XPathPred {
+    None
+    Index { idx: u64 }
+    AttrEq { key: str, val: str }
+    AttrExists { key: str }
+    Contains { needle: str }
 }
 
 /// Lightweight XPath extractor (`/a/b`, `//item[@id='1']`, `@attr`, `text()`, `[n]`, `[contains(.,'x')]`).
@@ -331,10 +385,29 @@ pub fn run_xpath(input: [u8], expr: str) -> Vec<u8> fails { ChefError } {
     let last = ""
     for st in steps { if !st.trim().is_empty() { last = st.trim() } }
     let tag_want = last.clone()
-    let pred = ""
+    let raw_pred = ""
     if (try last.find("[")) is .Ok(bi) && last.ends_with("]") {
         tag_want = last[0..bi].clone()
-        pred = last[(bi + 1)..(last.len() - 1)].trim()
+        raw_pred = last[(bi + 1)..(last.len() - 1)].trim()
+    }
+    let idx_opt: Option<u64> = try std.num.parse_u64(raw_pred)
+    let pred: XPathPred = if raw_pred.is_empty() {
+        .None
+    } else if idx_opt is .Some(idx) {
+        .Index { idx }
+    } else if raw_pred.starts_with("@") {
+        if (try raw_pred.find("=")) is .Ok(eq) {
+            let k = raw_pred[1..eq].trim()
+            let v = raw_pred[(eq + 1)..raw_pred.len()].trim().replace("'", "").replace("\"", "")
+            .AttrEq { key: k, val: v }
+        } else {
+            .AttrExists { key: raw_pred[1..raw_pred.len()].clone() }
+        }
+    } else if raw_pred.starts_with("contains(.,") && raw_pred.ends_with(")") {
+        let needle = raw_pred[11..(raw_pred.len() - 1)].trim().replace("'", "").replace("\"", "")
+        .Contains { needle }
+    } else {
+        .None
     }
     let out = std.bytes.Bytes.new()
     let match_num: u64 = 0
@@ -342,23 +415,14 @@ pub fn run_xpath(input: [u8], expr: str) -> Vec<u8> fails { ChefError } {
         let n = nodes[ni]
         if tag_want != "*" && !tag_want.is_empty() && n.tag != tag_want { continue }
         match_num += 1
-        if !pred.is_empty() {
-            let idx_opt: Option<u64> = try std.num.parse_u64(pred)
-            if idx_opt is .Some(idx) {
-                if match_num != idx { continue }
-            } else if pred.starts_with("@") {
-                if (try pred.find("=")) is .Ok(eq) {
-                    let k = pred[1..eq].trim()
-                    let v = pred[(eq + 1)..pred.len()].trim().replace("'", "").replace("\"", "")
-                    if (dom_attr(n, k) ?? "") != v { continue }
-                } else {
-                    if dom_attr(n, pred[1..pred.len()]) is .None { continue }
-                }
-            } else if pred.starts_with("contains(.,") && pred.ends_with(")") {
-                let needle = pred[11..(pred.len() - 1)].trim().replace("'", "").replace("\"", "")
-                if !n.text.contains(needle) { continue }
-            }
+        let pass = match pred {
+            .None => true,
+            .Index { idx } => match_num == idx,
+            .AttrEq { key, val } => (dom_attr(n, key) ?? "") == val,
+            .AttrExists { key } => dom_attr(n, key) is .Some(_),
+            .Contains { needle } => n.text.contains(needle),
         }
+        if !pass { continue }
         if !want_attr.is_empty() {
             if dom_attr(n, want_attr) is .Some(v) { out.push_str(v); out.push_byte('\n') }
         } else {

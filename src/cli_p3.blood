@@ -1,0 +1,68 @@
+namespace bloodchef
+
+pub fn p3_help_summary() -> str {
+    """
+    P3 / Extra Parity Operations:
+      Utils:     add-ln [--start N] [--sep S] [--width W], rm-ln, rm-ws [--spaces|--tabs|--cr|--lf],
+                 diff [--other TEXT], filter PAT [--invert] [--icase] [--literal], head [-n N] [--bytes],
+                 tail [-n N] [--bytes], sort [--rev] [--num] [--icase], split [-d S] [--join J],
+                 uniq [--count] [--icase], shuffle, sleep --ms N, lower, upper, to-table [-d S], wrap [-w N]
+      Code/JSON: syntax-hl, jq [EXPR]
+      Forensics: yara --rule TEXT [--json], plist, elf-info [--syms], qr [--ascii]
+    """
+}
+
+pub fn parse_p3_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
+    let name = to_lower_ascii(raw_name)
+    match name {
+        "add-ln" | "add-line-numbers" => .AddLineNumbers {
+            start: p2_u64(args, "-s", "--start", 1)?,
+            sep: p2_get_val(args, "", "--sep") ?? "\t",
+            width: p2_u64(args, "-w", "--width", 0)?,
+        },
+        "rm-ln" | "remove-line-numbers" => .RemoveLineNumbers,
+        "rm-ws" | "remove-whitespace" => {
+            let sp = p2_has_flag(args, "--spaces")
+            let tb = p2_has_flag(args, "--tabs")
+            let cr = p2_has_flag(args, "--cr")
+            let lf = p2_has_flag(args, "--lf")
+            let any = sp || tb || cr || lf
+            .RemoveWs { opts: RmWsOptions { spaces: !any || sp, tabs: !any || tb, cr: !any || cr, lf: !any || lf } }
+        }
+        "diff" => .Diff { other: p2_get_val(args, "", "--other") ?? "" },
+        "filter" => .Filter {
+            pat: p2_get_val(args, "", "--regex") ?? p2_first_pos(args),
+            invert: p2_has_flag(args, "-v") || p2_has_flag(args, "--invert"),
+            icase: p2_has_flag(args, "--icase"),
+            literal: p2_has_flag(args, "--literal"),
+        },
+        "head" => .Head { count: p2_u64(args, "-n", "--count", 10)?, bytes_mode: p2_has_flag(args, "--bytes") },
+        "tail" => .Tail { count: p2_u64(args, "-n", "--count", 10)?, bytes_mode: p2_has_flag(args, "--bytes") },
+        "sort" => .Sort { opts: SortOptions {
+            reverse: p2_has_flag(args, "--rev") || p2_has_flag(args, "-r"),
+            numeric: p2_has_flag(args, "--num") || p2_has_flag(args, "-n"),
+            icase: p2_has_flag(args, "--icase"),
+        }},
+        "split" => .Split {
+            delim: p2_get_val(args, "-d", "--delim") ?? ",",
+            join_with: p2_get_val(args, "", "--join") ?? "\n",
+        },
+        "uniq" | "unique" => .Uniq {
+            show_count: p2_has_flag(args, "--count") || p2_has_flag(args, "-c"),
+            icase: p2_has_flag(args, "--icase"),
+        },
+        "shuffle" => .Shuffle,
+        "sleep" => .Sleep { ms: p2_u64(args, "", "--ms", 0)? },
+        "lower" | "to-lower" => .CaseSimple { upper: false },
+        "upper" | "to-upper" => .CaseSimple { upper: true },
+        "to-table" | "table" => .ToTable { delim: p2_get_val(args, "-d", "--delim") ?? "," },
+        "wrap" => .Wrap { width: p2_u64(args, "-w", "--width", 76)? },
+        "syntax-hl" | "highlight" => .SyntaxHl,
+        "jq" => .Jq { expr: p2_first_pos(args) },
+        "yara" => .Yara { rules: p2_get_val(args, "", "--rule") ?? "", json: p2_has_flag(args, "--json") },
+        "plist" => .Plist,
+        "elf-info" | "elf" => .ElfInfo { show_syms: p2_has_flag(args, "--syms") },
+        "qr" | "qr-gen" => .Qr { ascii: p2_has_flag(args, "--ascii") },
+        _ => fail usage_err("unknown operation '$raw_name' (see: bloodchef -h)"),
+    }
+}

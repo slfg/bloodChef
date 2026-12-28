@@ -220,3 +220,76 @@ test "recipe loop reuses precompiled flow regex across iterations" {
         assert std.text.from_utf8(out)? == "3333333333333331"
     }
 }
+
+test "streebog static LPS table matches RFC 6986 empty 63B 64B and 72B vectors" {
+    let m63 = b"012345678901234567890123456789012345678901234567890123456789012"
+    let m64_b = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64u64 { m64_b.push_byte('a') }
+    let m64 = m64_b.view_of()
+    let m72_b = std.bytes.Bytes.with_capacity(72)
+    for i in 0..72u64 { m72_b.push_byte(i.to_u8()) }
+    let m72 = m72_b.view_of()
+
+    assert std.text.from_utf8(run_streebog(b"", 256))? == "3f539a213e97c802cc229d474c6aa32a825a360b2a933a949fd925208d9ce1bb\n"
+    assert std.text.from_utf8(run_streebog(b"", 512))? == "8e945da209aa869f0455928529bcae4679e9873ab707b55315f56ceb98bef0a7362f715528356ee83cda5f2aac4c6ad2ba3a715c1bcd81cb8e9f90bf4c1c1a8a\n"
+    assert std.text.from_utf8(run_streebog(m63, 256))? == "9d151eefd8590b89daa6ba6cb74af9275dd051026bb149a452fd84e5e57b5500\n"
+    assert std.text.from_utf8(run_streebog(m63, 512))? == "1b54d01a4af5b9d5cc3d86d68d285462b19abc2475222f35c085122be4ba1ffa00ad30f8767b3a82384c6574f024c311e2a481332b08ef7f41797891c1646f48\n"
+    assert std.text.from_utf8(run_streebog(m64, 256))? == "c2ce0969b6e468445ecfaed89f614178f89cc37ab59523528a58745007f33ab2\n"
+    assert std.text.from_utf8(run_streebog(m64, 512))? == "613852076ca11156cf7d00f4feef0d5e3198e638f8e20eb02da2f5f7dca5b62dd9fb88e22e825f727ed6f25e4145dc868d0ef41e3e451e34b780e5547ade0d43\n"
+    assert std.text.from_utf8(run_streebog(m72, 256))? == "632bb8921da2a36f33fa6710d72464be51a35639b4e7ef3174fdfb048283fea0\n"
+    assert std.text.from_utf8(run_streebog(m72, 512))? == "cee0ed6244196527b0b56630bfc5b18d494c9d8681c01c52519fa0a83622f5b2c51d477450b64cd609f5b02c6f6387b2e9d5d1157383b2da131c3610b8a8eae1\n"
+}
+
+test "fork subsection replace and early-exit flow matching reuse caches" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s_fork = parse_recipe("fork \"replace '[0-9]+' 'X' --regex\" -s ,")?
+        assert std.text.from_utf8(bake_steps(s_fork, b"a1,b22,c333")?)? == "aX,bX,cX"
+
+        let s_sub = parse_recipe("subsection '[a-z]+[0-9]+' \"regex '[0-9]+'\"")?
+        assert std.text.from_utf8(bake_steps(s_sub, b"id12;id34")?)? == "12\n;34\n"
+
+        // Multi-KB buffer with early match at start exercises first-match flow check
+        let big = std.bytes.Bytes.with_capacity(4096)
+        big.push_str("HIT")
+        for _ in 0..4000u64 { big.push_byte('a') }
+        let s_loop = parse_recipe("label top | replace 'HIT' 'OK' --regex | cjump top --regex 'HIT' --max 2")?
+        let lout = std.text.from_utf8(bake_steps(s_loop, big.into_vec())?)?
+        assert lout.starts_with("OK") && !lout.contains("HIT")
+
+        // Nested fork inside cjump loop reuses parsed sub-recipe across iterations
+        let s_nest = parse_recipe("label t | fork \"replace 'a' 'b' --regex\" -s , | cjump t --regex 'a' --max 2")?
+        assert std.text.from_utf8(bake_steps(s_nest, b"a,aa,ba")?)? == "b,bb,bb"
+    }
+}
+
+test "rot all-shifts previews stay bounded at 100 bytes across all modes" {
+    let b100 = std.bytes.Bytes.with_capacity(100)
+    for _ in 0..100u64 { b100.push_byte('A') }
+    let v100 = b100.view_of()
+
+    let b4k = std.bytes.Bytes.with_capacity(4096)
+    b4k.push_byte(0x01) // non-printable -> '.'
+    for _ in 1..4096u64 { b4k.push_byte('a') }
+    let v4k = b4k.view_of()
+
+    let modes: [RotMode; 4] = [.Alpha, .ByteAdd, .Rol, .Ror]
+    let counts: [u64; 4] = [26, 256, 8, 8]
+    for mi in 0..4u64 {
+        let m = modes[mi]
+        let cnt = counts[mi]
+        let o_empty = std.text.from_utf8(run_rot(b"", RotOptions { mode: m, all: true }))?
+        assert o_empty.lines().len() == cnt && !o_empty.lines()[0].ends_with("...")
+
+        let o_short = std.text.from_utf8(run_rot(b"Hi", RotOptions { mode: m, all: true }))?
+        assert o_short.lines().len() == cnt && !o_short.lines()[0].ends_with("...")
+
+        let o_exact = std.text.from_utf8(run_rot(v100, RotOptions { mode: m, all: true }))?
+        let elines = o_exact.lines()
+        assert elines.len() == cnt && elines[0].ends_with("AAA") && !elines[0].ends_with("...")
+
+        let o_big = std.text.from_utf8(run_rot(v4k, RotOptions { mode: m, all: true }))?
+        let blines = o_big.lines()
+        assert blines.len() == cnt && blines[0].ends_with("...")
+        if m is .Alpha { assert blines[0].starts_with("0\t.aaa") }
+    }
+}

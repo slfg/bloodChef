@@ -754,123 +754,249 @@ priv fn avro_zigzag(b: [u8], mut pos: u64) -> i64 fails { ChefError } {
     if (val & 1) != 0 { -(s.to_i64()) - 1 } else { s.to_i64() }
 }
 
-priv fn avro_jfield(obj: JVal, name: str) -> Option<JVal> {
+@derive(Copy)
+enum AvroNode {
+    Null
+    Boolean
+    Int
+    Float
+    Double
+    Str
+    Bytes
+    Fixed { size: u64 }
+    Enum { start: u64, len: u64 }
+    Union { start: u64, len: u64 }
+    Array { item: u64 }
+    Map { value: u64 }
+    Record { start: u64, len: u64 }
+}
+
+struct AvroField {
+    name: str
+    node: u64
+}
+
+struct AvroSchema {
+    nodes: Vec<AvroNode>
+    fields: Vec<AvroField>
+    syms: Vec<str>
+    unions: Vec<u64>
+}
+
+priv fn avro_jfield_idx(obj: JVal, name: str) -> Option<u64> {
     match obj {
-        .Obj { keys, vals } => {
-            for i in 0..keys.len() { if keys[i] == name { return .Some(vals[i].clone()) } }
+        .Obj { keys, .. } => {
+            for i in 0..keys.len() { if keys[i] == name { return .Some(i) } }
             .None
         }
         _ => .None,
     }
 }
 
-priv fn avro_decode_datum(schema: JVal, b: [u8], mut pos: u64, mut out: std.bytes.Bytes) fails { ChefError } {
+priv fn avro_compile_schema(schema: JVal, mut out: AvroSchema) -> u64 fails { ChefError } {
     match schema {
-        .Str { v } => match v {
-            "null" => out.push_str("null"),
-            "boolean" => {
-                if pos >= b.len() { fail chef_err("truncated Avro boolean") }
-                out.push_str(if b[pos] != 0 { "true" } else { "false" }); pos += 1
+        .Str { v } => {
+            let node: AvroNode = match v {
+                "null" => .Null,
+                "boolean" => .Boolean,
+                "int" | "long" => .Int,
+                "float" => .Float,
+                "double" => .Double,
+                "string" => .Str,
+                "bytes" => .Bytes,
+                _ => fail chef_err("unsupported Avro primitive/named type '$v'"),
             }
-            "int" | "long" => out.push_i64(avro_zigzag(b, mut pos)?),
-            "float" => {
-                if pos + 4 > b.len() { fail chef_err("truncated Avro float") }
-                let bits = b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
-                pos += 4
-                let f = std.f32.from_bits(bits).to_f64()
-                out.push_str(std.text.show(f))
-            }
-            "double" => {
-                if pos + 8 > b.len() { fail chef_err("truncated Avro double") }
-                let bits: u64 = 0
-                for k in 0..8u64 { bits |= b[pos + k].to_u64() << (k * 8) }
-                pos += 8
-                out.push_str(std.text.show(std.f64.from_bits(bits)))
-            }
-            "string" => {
-                let n = avro_zigzag(b, mut pos)?
-                if n < 0 || pos + n.to_u64() > b.len() { fail chef_err("truncated Avro string") }
-                let l = n.to_u64()
-                push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + l)])); pos += l
-            }
-            "bytes" => {
-                let n = avro_zigzag(b, mut pos)?
-                if n < 0 || pos + n.to_u64() > b.len() { fail chef_err("truncated Avro bytes") }
-                let l = n.to_u64()
-                out.push_byte('"'); out.push_str(std.enc.hex_str_in(b[pos..(pos + l)], .Lower)); out.push_byte('"'); pos += l
-            }
-            _ => fail chef_err("unsupported Avro primitive/named type '$v'"),
-        },
-        .Arr { items } => {
-            let idx = avro_zigzag(b, mut pos)?
-            if idx < 0 || idx.to_u64() >= items.len() { fail chef_err("Avro union index out of bounds") }
-            avro_decode_datum(items[idx.to_u64()], b, mut pos, mut out)?
+            let id = out.nodes.len()
+            out.nodes.push(node)
+            id
         }
-        .Obj { .. } => {
-            let t = match avro_jfield(schema, "type") { .Some(.Str { v }) => v, _ => fail chef_err("Avro schema missing type") }
+        .Arr { items } => {
+            let child_ids: Vec<u64> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                child_ids.push(avro_compile_schema(items[i], mut out)?)
+            }
+            let start = out.unions.len()
+            for cid in child_ids { out.unions.push(cid) }
+            let id = out.nodes.len()
+            out.nodes.push(.Union { start, len: child_ids.len() })
+            id
+        }
+        .Obj { vals, .. } => {
+            let .Some(ti) = avro_jfield_idx(schema, "type") else { fail chef_err("Avro schema missing type") }
+            let .Str { v: t } = vals[ti] else { fail chef_err("Avro schema missing type") }
             match t {
                 "record" => {
-                    let fields = match avro_jfield(schema, "fields") { .Some(.Arr { items }) => items, _ => [] }
-                    out.push_byte('{')
-                    for i in 0..fields.len() {
-                        if i > 0 { out.push_byte(',') }
-                        let fname = match avro_jfield(fields[i], "name") { .Some(.Str { v }) => v, _ => "?" }
-                        let ftype = avro_jfield(fields[i], "type") ?? JVal.Str { v: "null" }
-                        push_json_str(mut out, fname); out.push_byte(':')
-                        avro_decode_datum(ftype, b, mut pos, mut out)?
+                    let fpairs: Vec<AvroField> = []
+                    if avro_jfield_idx(schema, "fields") is .Some(fi) {
+                        if vals[fi] is .Arr { items } {
+                            for i in 0..items.len() {
+                                let fobj = items[i]
+                                let fname = match fobj {
+                                    .Obj { vals: fv, .. } => match avro_jfield_idx(fobj, "name") {
+                                        .Some(ni) => match fv[ni] { .Str { v } => v.clone(), _ => "?" },
+                                        .None => "?",
+                                    },
+                                    _ => "?",
+                                }
+                                let fnode: u64 = match fobj {
+                                    .Obj { vals: fv, .. } => match avro_jfield_idx(fobj, "type") {
+                                        .Some(fti) => avro_compile_schema(fv[fti], mut out)?,
+                                        .None => {
+                                            let nid = out.nodes.len(); out.nodes.push(.Null); nid
+                                        }
+                                    },
+                                    _ => { let nid = out.nodes.len(); out.nodes.push(.Null); nid },
+                                }
+                                fpairs.push(AvroField { name: fname, node: fnode })
+                            }
+                        }
                     }
-                    out.push_byte('}')
+                    let start = out.fields.len()
+                    let flen = fpairs.len()
+                    for fp in fpairs { out.fields.push(AvroField { name: fp.name.clone(), node: fp.node }) }
+                    let id = out.nodes.len()
+                    out.nodes.push(.Record { start, len: flen })
+                    id
                 }
                 "enum" => {
-                    let syms = match avro_jfield(schema, "symbols") { .Some(.Arr { items }) => items, _ => [] }
-                    let idx = avro_zigzag(b, mut pos)?
-                    if idx < 0 || idx.to_u64() >= syms.len() { fail chef_err("Avro enum index out of range") }
-                    match syms[idx.to_u64()] { .Str { v } => push_json_str(mut out, v), _ => out.push_i64(idx) }
+                    let start = out.syms.len()
+                    let slen: u64 = 0
+                    if avro_jfield_idx(schema, "symbols") is .Some(si) {
+                        if vals[si] is .Arr { items } {
+                            for i in 0..items.len() {
+                                match items[i] { .Str { v } => out.syms.push(v.clone()), _ => out.syms.push(std.text.show(i)) }
+                                slen += 1
+                            }
+                        }
+                    }
+                    let id = out.nodes.len()
+                    out.nodes.push(.Enum { start, len: slen })
+                    id
                 }
                 "array" => {
-                    let item_s = avro_jfield(schema, "items") ?? JVal.Str { v: "null" }
-                    out.push_byte('['); let first = true
-                    while true {
-                        let cnt = avro_zigzag(b, mut pos)?
-                        if cnt == 0 { break }
-                        if cnt < 0 { cnt = -cnt; let _bs = avro_zigzag(b, mut pos)? }
-                        for _ in 0..cnt.to_u64() {
-                            if !first { out.push_byte(',') }; first = false
-                            avro_decode_datum(item_s, b, mut pos, mut out)?
-                        }
+                    let item_id: u64 = match avro_jfield_idx(schema, "items") {
+                        .Some(ii) => avro_compile_schema(vals[ii], mut out)?,
+                        .None => { let nid = out.nodes.len(); out.nodes.push(.Null); nid },
                     }
-                    out.push_byte(']')
+                    let id = out.nodes.len()
+                    out.nodes.push(.Array { item: item_id })
+                    id
                 }
                 "map" => {
-                    let val_s = avro_jfield(schema, "values") ?? JVal.Str { v: "null" }
-                    out.push_byte('{'); let first = true
-                    while true {
-                        let cnt = avro_zigzag(b, mut pos)?
-                        if cnt == 0 { break }
-                        if cnt < 0 { cnt = -cnt; let _bs = avro_zigzag(b, mut pos)? }
-                        for _ in 0..cnt.to_u64() {
-                            if !first { out.push_byte(',') }; first = false
-                            let kl = avro_zigzag(b, mut pos)?
-                            if kl < 0 || pos + kl.to_u64() > b.len() { fail chef_err("truncated Avro map key") }
-                            push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + kl.to_u64())])); pos += kl.to_u64()
-                            out.push_byte(':')
-                            avro_decode_datum(val_s, b, mut pos, mut out)?
-                        }
+                    let val_id: u64 = match avro_jfield_idx(schema, "values") {
+                        .Some(vi) => avro_compile_schema(vals[vi], mut out)?,
+                        .None => { let nid = out.nodes.len(); out.nodes.push(.Null); nid },
                     }
-                    out.push_byte('}')
+                    let id = out.nodes.len()
+                    out.nodes.push(.Map { value: val_id })
+                    id
                 }
                 "fixed" => {
-                    let sz = match avro_jfield(schema, "size") {
-                        .Some(.Num { raw, .. }) => parse_u64_arg(raw, "avro fixed size")?,
-                        _ => 0,
+                    let sz: u64 = match avro_jfield_idx(schema, "size") {
+                        .Some(si) => match vals[si] {
+                            .Num { raw, .. } => parse_u64_arg(raw, "avro fixed size")?,
+                            _ => 0,
+                        },
+                        .None => 0,
                     }
-                    if pos + sz > b.len() { fail chef_err("truncated Avro fixed field") }
-                    out.push_byte('"'); out.push_str(std.enc.hex_str_in(b[pos..(pos + sz)], .Lower)); out.push_byte('"'); pos += sz
+                    let id = out.nodes.len()
+                    out.nodes.push(.Fixed { size: sz })
+                    id
                 }
-                _ => avro_decode_datum(.Str { v: t }, b, mut pos, mut out)?,
+                _ => avro_compile_schema(.Str { v: t.clone() }, mut out)?,
             }
         }
         _ => fail chef_err("invalid Avro schema node"),
+    }
+}
+
+priv fn avro_decode_compiled(schema: AvroSchema, node_id: u64, b: [u8], mut pos: u64, mut out: std.bytes.Bytes) fails { ChefError } {
+    match schema.nodes[node_id] {
+        .Null => out.push_str("null"),
+        .Boolean => {
+            if pos >= b.len() { fail chef_err("truncated Avro boolean") }
+            out.push_str(if b[pos] != 0 { "true" } else { "false" }); pos += 1
+        }
+        .Int => out.push_i64(avro_zigzag(b, mut pos)?),
+        .Float => {
+            if pos + 4 > b.len() { fail chef_err("truncated Avro float") }
+            let bits = rd_u32_le(b, pos)
+            pos += 4
+            out.push_str(std.text.show(std.f32.from_bits(bits).to_f64()))
+        }
+        .Double => {
+            if pos + 8 > b.len() { fail chef_err("truncated Avro double") }
+            let bits: u64 = 0
+            for k in 0..8u64 { bits |= b[pos + k].to_u64() << (k * 8) }
+            pos += 8
+            out.push_str(std.text.show(std.f64.from_bits(bits)))
+        }
+        .Str => {
+            let n = avro_zigzag(b, mut pos)?
+            if n < 0 || pos + n.to_u64() > b.len() { fail chef_err("truncated Avro string") }
+            let l = n.to_u64()
+            push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + l)])); pos += l
+        }
+        .Bytes => {
+            let n = avro_zigzag(b, mut pos)?
+            if n < 0 || pos + n.to_u64() > b.len() { fail chef_err("truncated Avro bytes") }
+            let l = n.to_u64()
+            out.push_byte('"'); out.push_str(std.enc.hex_str_in(b[pos..(pos + l)], .Lower)); out.push_byte('"'); pos += l
+        }
+        .Fixed { size } => {
+            if pos + size > b.len() { fail chef_err("truncated Avro fixed field") }
+            out.push_byte('"'); out.push_str(std.enc.hex_str_in(b[pos..(pos + size)], .Lower)); out.push_byte('"'); pos += size
+        }
+        .Union { start, len } => {
+            let idx = avro_zigzag(b, mut pos)?
+            if idx < 0 || idx.to_u64() >= len { fail chef_err("Avro union index out of bounds") }
+            avro_decode_compiled(schema, schema.unions[start + idx.to_u64()], b, mut pos, mut out)?
+        }
+        .Enum { start, len } => {
+            let idx = avro_zigzag(b, mut pos)?
+            if idx < 0 || idx.to_u64() >= len { fail chef_err("Avro enum index out of range") }
+            push_json_str(mut out, schema.syms[start + idx.to_u64()])
+        }
+        .Record { start, len } => {
+            out.push_byte('{')
+            for i in 0..len {
+                if i > 0 { out.push_byte(',') }
+                let fld = schema.fields[start + i]
+                push_json_str(mut out, fld.name); out.push_byte(':')
+                avro_decode_compiled(schema, fld.node, b, mut pos, mut out)?
+            }
+            out.push_byte('}')
+        }
+        .Array { item } => {
+            out.push_byte('['); let first = true
+            while true {
+                let cnt = avro_zigzag(b, mut pos)?
+                if cnt == 0 { break }
+                if cnt < 0 { cnt = -cnt; let _bs = avro_zigzag(b, mut pos)? }
+                for _ in 0..cnt.to_u64() {
+                    if !first { out.push_byte(',') }; first = false
+                    avro_decode_compiled(schema, item, b, mut pos, mut out)?
+                }
+            }
+            out.push_byte(']')
+        }
+        .Map { value } => {
+            out.push_byte('{'); let first = true
+            while true {
+                let cnt = avro_zigzag(b, mut pos)?
+                if cnt == 0 { break }
+                if cnt < 0 { cnt = -cnt; let _bs = avro_zigzag(b, mut pos)? }
+                for _ in 0..cnt.to_u64() {
+                    if !first { out.push_byte(',') }; first = false
+                    let kl = avro_zigzag(b, mut pos)?
+                    if kl < 0 || pos + kl.to_u64() > b.len() { fail chef_err("truncated Avro map key") }
+                    push_json_str(mut out, std.text.from_utf8_lossy(b[pos..(pos + kl.to_u64())])); pos += kl.to_u64()
+                    out.push_byte(':')
+                    avro_decode_compiled(schema, value, b, mut pos, mut out)?
+                }
+            }
+            out.push_byte('}')
+        }
     }
 }
 
@@ -900,7 +1026,9 @@ pub fn run_avro_to_json(input: [u8]) -> Vec<u8> fails { ChefError } {
     if pos + 16 > input.len() { fail chef_err("truncated Avro sync marker") }
     pos += 16
     if schema_json.is_empty() { fail chef_err("Avro file missing avro.schema metadata") }
-    let schema = parse_json_ast(schema_json)?
+    let schema_ast = parse_json_ast(schema_json)?
+    let compiled = AvroSchema { nodes: [], fields: [], syms: [], unions: [] }
+    let root_id = avro_compile_schema(schema_ast, mut compiled)?
 
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
@@ -923,7 +1051,7 @@ pub fn run_avro_to_json(input: [u8]) -> Vec<u8> fails { ChefError } {
         let bp: u64 = 0
         for _ in 0..obj_cnt.to_u64() {
             if !first { out.push_byte(',') }; first = false
-            avro_decode_datum(schema, block, mut bp, mut out)?
+            avro_decode_compiled(compiled, root_id, block, mut bp, mut out)?
         }
         if pos + 16 <= input.len() { pos += 16 }
     }

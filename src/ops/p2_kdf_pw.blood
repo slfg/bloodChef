@@ -99,9 +99,9 @@ priv fn bcrypt_hash_raw(password: [u8], salt16: [u8], cost: u64, ver: str) -> st
     if cost < 4 || cost > 16 { fail usage_err("bcrypt cost must be 4..=16 (CLI safety cap)") }
     if salt16.len() != 16 { fail usage_err("bcrypt salt must be 16 bytes") }
     let plen = if password.len() > 72 { 72 } else { password.len() }
-    let key = std.bytes.Bytes.with_capacity(plen + 1)
-    key.push_bytes(password[0..plen])
-    key.push_byte(0)
+    let key: Vec<u8> = Vec.with_capacity(plen + 1)
+    for i in 0..plen { key.push(password[i]) }
+    key.push(0)
     let ctx = BlowfishCtx { p: BF_P_INIT, s0: BF_S0_INIT, s1: BF_S1_INIT, s2: BF_S2_INIT, s3: BF_S3_INIT }
     eks_expand(mut ctx, salt16, key)
     let rounds = 1u64 << cost
@@ -182,10 +182,11 @@ priv fn scrypt_salsa8_xor(mut b: [u32; 16], bx: [u32; 16]) {
 priv fn scrypt_block_mix(blk: [u32], r: u64, mut out: [u32]) {
     let n = 32 * r
     let x: [u32; 16] = [0; 16]
+    let bx: [u32; 16] = [0; 16]
     for k in 0..16u64 { x[k] = blk[n - 16 + k] }
     for i in 0..(2 * r) {
-        let bx: [u32; 16] = [0; 16]
-        for k in 0..16u64 { bx[k] = blk[i * 16 + k] }
+        let bo = i * 16
+        for k in 0..16u64 { bx[k] = blk[bo + k] }
         scrypt_salsa8_xor(mut x, bx)
         let dst = if (i & 1) == 0 { (i / 2) * 16 } else { (r + i / 2) * 16 }
         for k in 0..16u64 { out[dst + k] = x[k] }
@@ -193,18 +194,23 @@ priv fn scrypt_block_mix(blk: [u32], r: u64, mut out: [u32]) {
 }
 
 priv fn pbkdf2_sha256_raw(pw: [u8], salt: [u8], dk_len: u64) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(dk_len)
+    let out = std.bytes.Bytes.with_capacity(dk_len + 32)
     let blocks = (dk_len + 31) / 32
+    let sb: Vec<u8> = Vec.with_capacity(salt.len() + 4)
+    for i in 0..salt.len() { sb.push(salt[i]) }
+    sb.push(0); sb.push(0); sb.push(0); sb.push(0)
+    let sl = salt.len()
     for bi in 1..(blocks + 1) {
-        let sb = std.bytes.Bytes.with_capacity(salt.len() + 4)
-        sb.push_bytes(salt); sb.push_u32_be(bi.to_u32())
+        let bv = bi.to_u32()
+        sb[sl] = ((bv >> 24) & 0xff).to_u8()
+        sb[sl + 1] = ((bv >> 16) & 0xff).to_u8()
+        sb[sl + 2] = ((bv >> 8) & 0xff).to_u8()
+        sb[sl + 3] = (bv & 0xff).to_u8()
         let u = std.crypto.hmac_sha256(pw, sb)
         out.push_bytes(u)
     }
     let v = out.into_vec()
-    let trimmed: Vec<u8> = Vec.with_capacity(dk_len)
-    for i in 0..dk_len { trimmed.push(v[i]) }
-    trimmed
+    v.slice(0, dk_len)
 }
 
 /// RFC 7914 Scrypt KDF (note: unaudited pre-alpha implementation).

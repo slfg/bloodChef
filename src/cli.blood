@@ -1,6 +1,6 @@
 namespace bloodchef
 
-pub const VERSION: str = "0.8.1"
+pub const VERSION: str = "0.9.0"
 
 pub struct IoConfig {
     pub inline_input: Option<str> = .None
@@ -140,11 +140,12 @@ pub fn help_text() -> str {
                 tls, ja3, ja4, ipv6trans, mac, netbios, ua, ipgroup, mime, protoenc,
                 oid, x509-bundle, pubkey, ssh-key, csr, crl, jwk
       Hash/Cmp: keccak, md4, nt, ripemd160, murmur3, ssdeep, ssdeep-cmp, luhn, tcpck, xorck,
-                bcrypt-parse, lznt1, xpress, lzstring
+                bcrypt-parse, lznt1, xpress [--huff [--size N]], lzstring
       Misc/DFIR: perms, objectid, color, dates, tfmt, exif, remove-exif, id3, uuid, debruijn,
                  totp, jsfmt, php, fork, subsection, merge, comment
 
     ${p2_help_summary()}
+    ${p3_help_summary()}
 
     I/O:
       -i TEXT  Inline input (default: stdin)
@@ -2016,7 +2017,14 @@ pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "csr" => .Csr,
         "dates" => parse_dates_op(args)?,
         "lznt1" => .Lznt1,
-        "xpress" => .Xpress,
+        "xpress" | "xpress-huff" | "xpresshuff" => {
+            let huff = name != "xpress" || has_flag(args, "--huff") || has_flag(args, "--huffman")
+            let sz: u64 = match p2_get_val(args, "-s", "--size") {
+                .Some(v) => parse_u64_arg(v, "--size")?,
+                .None => 0,
+            }
+            .Xpress { huffman: huff, size: sz }
+        }
         "lzstring" => .LzString { b64: has_flag(args, "--b64") },
         "strip-html" => .StripHtml { decode_entities: false },
         "html2text" => .StripHtml { decode_entities: true },

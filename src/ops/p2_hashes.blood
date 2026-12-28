@@ -605,98 +605,104 @@ pub fn sm3_bytes(input: [u8]) -> [u8; 32] {
     arr
 }
 
-// --- 11. Streebog / GOST R 34.11-2012 (RFC 6986, verified tables in p2_tables.blood) ---
-priv fn stb_add512(mut a: [u8; 64], b: [u8; 64]) {
+// --- 11. Streebog / GOST R 34.11-2012 (RFC 6986, precomputed LPS table in p2_streebog_tables.blood) ---
+priv fn stb_add512_w(mut a: [u64; 8], b: [u64; 8]) {
     let carry: u64 = 0
-    for i in 0..64u64 {
-        let s = a[i].to_u64() + b[i].to_u64() + carry
-        a[i] = (s & 0xff).to_u8()
-        carry = s >> 8
+    for i in 0..8u64 {
+        let s = a[i].wrapping_add(b[i])
+        let c1: u64 = if s < a[i] { 1 } else { 0 }
+        let s2 = s.wrapping_add(carry)
+        let c2: u64 = if s2 < s { 1 } else { 0 }
+        a[i] = s2
+        carry = c1 + c2
     }
 }
-priv fn stb_xor512(a: [u8; 64], b: [u8; 64]) -> [u8; 64] {
-    let o: [u8; 64] = [0; 64]
-    for i in 0..64u64 { o[i] = a[i] ^ b[i] }
-    o
-}
-priv fn stb_lps(x: [u8; 64]) -> [u8; 64] {
-    let ps: [u8; 64] = [0; 64]
-    // S then P (transpose 8x8)
+
+priv fn stb_pack_le(b: [u8], off: u64) -> [u64; 8] {
+    let w: [u64; 8] = [0; 8]
     for i in 0..8u64 {
-        for j in 0..8u64 {
-            ps[j * 8 + i] = STREEBOG_PI[x[i * 8 + j].to_u64()]
-        }
+        let p = off + i * 8
+        w[i] = b[p].to_u64() | (b[p + 1].to_u64() << 8) | (b[p + 2].to_u64() << 16) | (b[p + 3].to_u64() << 24) |
+               (b[p + 4].to_u64() << 32) | (b[p + 5].to_u64() << 40) | (b[p + 6].to_u64() << 48) | (b[p + 7].to_u64() << 56)
     }
-    let out: [u8; 64] = [0; 64]
+    w
+}
+
+priv fn stb_xor512_w(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3], a[4] ^ b[4], a[5] ^ b[5], a[6] ^ b[6], a[7] ^ b[7]]
+}
+
+priv fn stb_lps(x: [u64; 8]) -> [u64; 8] {
+    let out: [u64; 8] = [0; 8]
     for i in 0..8u64 {
-        // RFC 6986 L treats each 8-byte chunk as LE int -> BE bits
-        let w: u64 = 0
-        for j in 0..8u64 { w |= ps[i * 8 + j].to_u64() << (j * 8) }
-        let acc: u64 = 0
-        for b in 0..64u64 {
-            if ((w >> (63 - b)) & 1) != 0 { acc ^= STREEBOG_A[b] }
-        }
-        for j in 0..8u64 { out[i * 8 + j] = ((acc >> (j * 8)) & 0xff).to_u8() }
+        let sh = i * 8
+        out[i] =
+            STREEBOG_LPS_T[(x[0] >> sh) & 0xff] ^
+            STREEBOG_LPS_T[256 + ((x[1] >> sh) & 0xff)] ^
+            STREEBOG_LPS_T[512 + ((x[2] >> sh) & 0xff)] ^
+            STREEBOG_LPS_T[768 + ((x[3] >> sh) & 0xff)] ^
+            STREEBOG_LPS_T[1024 + ((x[4] >> sh) & 0xff)] ^
+            STREEBOG_LPS_T[1280 + ((x[5] >> sh) & 0xff)] ^
+            STREEBOG_LPS_T[1536 + ((x[6] >> sh) & 0xff)] ^
+            STREEBOG_LPS_T[1792 + ((x[7] >> sh) & 0xff)]
     }
     out
 }
-priv fn stb_const_blk(idx: u64) -> [u8; 64] {
-    // STREEBOG_C stored as 12 x 8 BE u64s from RFC 6986 (MSB first -> reverse into LE byte state)
-    let o: [u8; 64] = [0; 64]
-    for w in 0..8u64 {
-        let v = STREEBOG_C[idx * 8 + w]
-        for j in 0..8u64 {
-            let be_idx = w * 8 + j
-            o[63 - be_idx] = ((v >> (56 - j * 8)) & 0xff).to_u8()
-        }
-    }
-    o
-}
-priv fn stb_g(n: [u8; 64], h: [u8; 64], m: [u8; 64]) -> [u8; 64] {
-    let k = stb_lps(stb_xor512(h, n))
-    let t = stb_xor512(k, m)
+
+priv fn stb_g(n: [u64; 8], h: [u64; 8], m: [u64; 8]) -> [u64; 8] {
+    let k = stb_lps(stb_xor512_w(h, n))
+    let t = stb_xor512_w(k, m)
     for r in 0..12u64 {
         t = stb_lps(t)
-        k = stb_lps(stb_xor512(k, stb_const_blk(r)))
-        t = stb_xor512(t, k)
+        let rc = r * 8
+        let kc: [u64; 8] = [
+            k[0] ^ STREEBOG_C[rc + 7], k[1] ^ STREEBOG_C[rc + 6],
+            k[2] ^ STREEBOG_C[rc + 5], k[3] ^ STREEBOG_C[rc + 4],
+            k[4] ^ STREEBOG_C[rc + 3], k[5] ^ STREEBOG_C[rc + 2],
+            k[6] ^ STREEBOG_C[rc + 1], k[7] ^ STREEBOG_C[rc],
+        ]
+        k = stb_lps(kc)
+        t = stb_xor512_w(t, k)
     }
-    stb_xor512(stb_xor512(t, h), m)
+    stb_xor512_w(stb_xor512_w(t, h), m)
 }
 
 pub fn run_streebog(input: [u8], bits: u64) -> Vec<u8> {
     let out_256 = bits == 256
-    let h: [u8; 64] = [if out_256 { 1u8 } else { 0u8 }; 64]
-    let n: [u8; 64] = [0; 64]
-    let sigma: [u8; 64] = [0; 64]
-    let n512: [u8; 64] = [0; 64]; n512[1] = 2 // 512 in LE
+    let init_w: u64 = if out_256 { 0x0101010101010101 } else { 0 }
+    let h: [u64; 8] = [init_w; 8]
+    let n: [u64; 8] = [0; 8]
+    let sigma: [u64; 8] = [0; 8]
+    let n512: [u64; 8] = [512, 0, 0, 0, 0, 0, 0, 0]
 
     let pos: u64 = 0
     while input.len() - pos >= 64 {
-        let m: [u8; 64] = [0; 64]
-        for i in 0..64u64 { m[i] = input[input.len() - 64 - pos + i] }
+        let m = stb_pack_le(input, input.len() - 64 - pos)
         h = stb_g(n, h, m)
-        stb_add512(mut n, n512)
-        stb_add512(mut sigma, m)
+        stb_add512_w(mut n, n512)
+        stb_add512_w(mut sigma, m)
         pos += 64
     }
     let rem = input.len() - pos
-    let m: [u8; 64] = [0; 64]
-    for i in 0..rem { m[i] = input[i] }
-    m[rem] = 0x01
+    let tail: [u8; 64] = [0; 64]
+    for i in 0..rem { tail[i] = input[i] }
+    tail[rem] = 0x01
+    let m = stb_pack_le(tail, 0)
     h = stb_g(n, h, m)
-    let bits_rem: [u8; 64] = [0; 64]
-    let br = rem * 8
-    bits_rem[0] = (br & 0xff).to_u8(); bits_rem[1] = ((br >> 8) & 0xff).to_u8()
-    stb_add512(mut n, bits_rem)
-    stb_add512(mut sigma, m)
-    let zero: [u8; 64] = [0; 64]
+    let bits_rem: [u64; 8] = [rem * 8, 0, 0, 0, 0, 0, 0, 0]
+    stb_add512_w(mut n, bits_rem)
+    stb_add512_w(mut sigma, m)
+    let zero: [u64; 8] = [0; 8]
     h = stb_g(zero, h, n)
     h = stb_g(zero, h, sigma)
+    let start_w: u64 = if out_256 { 4 } else { 0 }
     let out = std.bytes.Bytes.with_capacity(if out_256 { 32 } else { 64 })
-    if out_256 {
-        for i in 0..32u64 { out.push_byte(h[32 + i]) }
-    } else {
-        for i in 0..64u64 { out.push_byte(h[i]) }
+    for i in start_w..8u64 {
+        let v = h[i]
+        out.push_byte((v & 0xff).to_u8()); out.push_byte(((v >> 8) & 0xff).to_u8())
+        out.push_byte(((v >> 16) & 0xff).to_u8()); out.push_byte(((v >> 24) & 0xff).to_u8())
+        out.push_byte(((v >> 32) & 0xff).to_u8()); out.push_byte(((v >> 40) & 0xff).to_u8())
+        out.push_byte(((v >> 48) & 0xff).to_u8()); out.push_byte(((v >> 56) & 0xff).to_u8())
     }
     std.bytes.of_str("${std.enc.hex_str_in(out, .Lower)}\n")
 }

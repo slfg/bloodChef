@@ -33,20 +33,13 @@ priv fn b85_char(kind: Base85Alphabet, digit: u64) -> u8 {
     }
 }
 
-priv fn b85_val(kind: Base85Alphabet, b: u8) -> Option<u64> {
+priv fn b85_rev_table(kind: Base85Alphabet) -> [u8; 256] {
     if kind is .Ascii85 {
-        if b >= '!' && b <= 'u' {
-            return .Some((b - '!').to_u64())
-        }
-        return .None
+        let tbl: [u8; 256] = [0xffu8; 256]
+        for b in 33u64..118u64 { tbl[b] = (b - 33).to_u8() }
+        return tbl
     }
-    let alpha = b85_alpha(kind)
-    for i in 0..85u64 {
-        if alpha.byte(i) == b {
-            return .Some(i)
-        }
-    }
-    .None
+    build_rev_alpha(b85_alpha(kind))
 }
 
 priv fn push_u32_be(mut out: std.bytes.Bytes, v: u64, count: u64) {
@@ -106,6 +99,7 @@ pub fn run_base85(input: [u8], opts: Base85Options) -> Vec<u8> fails { ChefError
         end -= 2
     }
 
+    let rev_tbl = b85_rev_table(opts.alphabet)
     let out = std.bytes.Bytes.with_capacity((end - start) * 4 / 5 + 4)
     let group: [u64; 5] = [0; 5]
     let g_len: u64 = 0
@@ -124,9 +118,11 @@ pub fn run_base85(input: [u8], opts: Base85Options) -> Vec<u8> fails { ChefError
             i += 1
             continue
         }
-        let .Some(d) = b85_val(opts.alphabet, b) else {
+        let d_raw = rev_tbl[b.to_u64()]
+        if d_raw == 0xffu8 {
             fail chef_err("invalid base85 character at byte $i")
         }
+        let d = d_raw.to_u64()
         group[g_len] = d
         g_len += 1
         if g_len == 5 {

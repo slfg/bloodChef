@@ -84,7 +84,7 @@ pub enum Op {
     Csr
     Dates { other: str }
     Lznt1
-    Xpress
+    Xpress { huffman: bool, size: u64 }
     LzString { b64: bool }
     StripHtml { decode_entities: bool }
     RemoveExif
@@ -173,6 +173,27 @@ pub enum Op {
     Xpath { expr: str }
     AudioMeta
     Jsonata { expr: str }
+    AddLineNumbers { start: u64, sep: str, width: u64 }
+    RemoveLineNumbers
+    RemoveWs { opts: RmWsOptions }
+    Diff { other: str }
+    Filter { pat: str, invert: bool, icase: bool, literal: bool }
+    Head { count: u64, bytes_mode: bool }
+    Tail { count: u64, bytes_mode: bool }
+    Sort { opts: SortOptions }
+    Split { delim: str, join_with: str }
+    Uniq { show_count: bool, icase: bool }
+    Shuffle
+    Sleep { ms: u64 }
+    CaseSimple { upper: bool }
+    ToTable { delim: str }
+    Wrap { width: u64 }
+    SyntaxHl
+    Jq { expr: str }
+    Yara { rules: str, json: bool }
+    Plist
+    ElfInfo { show_syms: bool }
+    Qr { ascii: bool }
     Rake { top: u64 }
     Template { tmpl: str, delim: str }
     FlowLabel { label: str }
@@ -317,7 +338,7 @@ pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random, std.sys.
         .Csr => run_csr(input)?,
         .Dates { other } => run_dates(input, other)?,
         .Lznt1 => run_lznt1_decompress(input)?,
-        .Xpress => run_xpress_decompress(input)?,
+        .Xpress { huffman, size } => if huffman { run_xpress_huff_decompress(input, size)? } else { run_xpress_decompress(input)? },
         .LzString { b64 } => run_lzstring_decompress(input, b64)?,
         .StripHtml { decode_entities } => run_strip_html(input, decode_entities),
         .RemoveExif => run_remove_exif(input)?,
@@ -506,6 +527,27 @@ pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random, std.sys.
             run_hmac_ext(input, kr, algo)?
         }
         .P2Hash { algo } => run_p2_hash(input, algo)?,
+        .AddLineNumbers { start, sep, width } => run_add_line_numbers(input, start, sep, width),
+        .RemoveLineNumbers => run_remove_line_numbers(input),
+        .RemoveWs { opts } => run_remove_ws(input, opts),
+        .Diff { other } => run_diff(input, other)?,
+        .Filter { pat, invert, icase, literal } => run_filter(input, pat, invert, icase, literal)?,
+        .Head { count, bytes_mode } => run_head(input, count, bytes_mode),
+        .Tail { count, bytes_mode } => run_tail(input, count, bytes_mode),
+        .Sort { opts } => run_sort(input, opts),
+        .Split { delim, join_with } => run_split(input, delim, join_with),
+        .Uniq { show_count, icase } => run_uniq(input, show_count, icase),
+        .Shuffle => run_shuffle(input)?,
+        .Sleep { ms } => run_sleep(input, ms)?,
+        .CaseSimple { upper } => run_case_simple(input, upper),
+        .ToTable { delim } => run_to_table(input, delim),
+        .Wrap { width } => run_wrap(input, width),
+        .SyntaxHl => run_syntax_hl(input),
+        .Jq { expr } => run_jq(input, expr)?,
+        .Yara { rules, json } => run_yara(input, rules, json)?,
+        .Plist => run_plist(input)?,
+        .ElfInfo { show_syms } => run_elf_info_opts(input, show_syms)?,
+        .Qr { ascii } => run_qr(input, ascii)?,
         .Strings(opts) => run_strings(input, opts),
         .Hexdump(opts) => run_hexdump(input, opts)?,
         .Magic(opts) => run_magic(input, opts),
@@ -622,13 +664,34 @@ pub fn parse_recipe(recipe: str) -> Vec<RecipeStep> fails { ChefError } {
     steps
 }
 
+pub struct ExecCache {
+    matchers: Vec<Option<regex.Matcher>>
+    sub_steps: Vec<Option<Vec<RecipeStep>>>
+}
+
+pub fn new_exec_cache(step_count: u64) -> ExecCache {
+    let matchers: Vec<Option<regex.Matcher>> = Vec.with_capacity(step_count)
+    let sub_steps: Vec<Option<Vec<RecipeStep>>> = Vec.with_capacity(step_count)
+    for _ in 0..step_count {
+        matchers.push(.None)
+        sub_steps.push(.None)
+    }
+    ExecCache { matchers, sub_steps }
+}
+
 /// Executes a parsed pipeline step by step with flow control (`label`, `jump`, `cjump`, `reg`, `ret`).
 pub fn bake_steps(steps: [RecipeStep], move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
-    bake_steps_inner(steps, move input, false)?.0
+    let cache = new_exec_cache(steps.len())
+    bake_steps_inner(steps, mut cache, move input, false)?.0
+}
+
+pub fn bake_steps_cached(steps: [RecipeStep], mut cache: ExecCache, move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
+    bake_steps_inner(steps, mut cache, move input, false)?.0
 }
 
 pub fn bake_steps_trace(steps: [RecipeStep], move input: Vec<u8>) -> Vec<u8> needs { std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { ChefError } {
-    let res = bake_steps_inner(steps, move input, true)?
+    let cache = new_exec_cache(steps.len())
+    let res = bake_steps_inner(steps, mut cache, move input, true)?
     for line in res.1 {
         std.sys.Stdio.eprintln(line)
     }
@@ -644,18 +707,15 @@ priv fn compile_flow_regex(pat: str) -> regex.Matcher fails { ChefError } {
 }
 
 priv fn flow_regex_match(data: [u8], m: regex.Matcher) -> Option<str> {
-    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
-    m.find_all_bytes_into(data, mut spans)
-    if std.buf.len(spans) == 0 { return .None }
-    let sp = std.buf.get(spans, 0)
-    .Some(std.text.from_utf8_lossy(data[sp.lo..sp.hi]))
+    match m.find_bytes_at(data, 0) {
+        .Some(sp) => .Some(std.text.from_utf8_lossy(data[sp.lo..sp.hi])),
+        .None => .None,
+    }
 }
 
-priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) -> (Vec<u8>, Vec<str>) needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
+priv fn bake_steps_inner(steps: [RecipeStep], mut cache: ExecCache, move input: Vec<u8>, trace: bool) -> (Vec<u8>, Vec<str>) needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
     let labels: Map<str, u64> = Map.new()
-    let matchers: Vec<Option<regex.Matcher>> = Vec.with_capacity(steps.len())
     for i in 0..steps.len() {
-        matchers.push(.None)
         match steps[i].op {
             .FlowLabel { label } => if !label.is_empty() { labels.insert(label.clone(), i) },
             _ => {}
@@ -673,10 +733,10 @@ priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) 
             .FlowReg { pat, group } => {
                 let _g = group
                 if !pat.is_empty() {
-                    if matchers[pc] is .None {
-                        matchers[pc] = .Some(compile_flow_regex(pat)?)
+                    if cache.matchers[pc] is .None {
+                        cache.matchers[pc] = .Some(compile_flow_regex(pat)?)
                     }
-                    let hit_opt: Option<str> = match matchers[pc] {
+                    let hit_opt: Option<str> = match cache.matchers[pc] {
                         .Some(m) => flow_regex_match(data, m),
                         .None => .None,
                     }
@@ -690,11 +750,11 @@ priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) 
                 let cond = if pat.is_empty() {
                     true
                 } else {
-                    if matchers[pc] is .None {
-                        matchers[pc] = .Some(compile_flow_regex(pat)?)
+                    if cache.matchers[pc] is .None {
+                        cache.matchers[pc] = .Some(compile_flow_regex(pat)?)
                     }
-                    let matched = match matchers[pc] {
-                        .Some(m) => flow_regex_match(data, m) is .Some(_),
+                    let matched = match cache.matchers[pc] {
+                        .Some(m) => m.is_match_bytes_at(data, 0),
                         .None => false,
                     }
                     if invert { !matched } else { matched }
@@ -710,6 +770,57 @@ priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) 
                 } else {
                     pc += 1
                 }
+            }
+            .Regex(opts) => {
+                let before = data.len()
+                if cache.matchers[pc] is .None {
+                    cache.matchers[pc] = .Some(compile_regex_opts(opts)?)
+                }
+                data = match cache.matchers[pc] {
+                    .Some(m) => run_regex_with_matcher(data, opts, m)?,
+                    .None => data,
+                }
+                if trace { logs.push("[${pc + 1}/${steps.len()}] ${step.name}: $before B -> ${data.len()} B") }
+                pc += 1
+            }
+            .Replace { opts } if opts.is_regex && !opts.find.is_empty() => {
+                let before = data.len()
+                if cache.matchers[pc] is .None {
+                    cache.matchers[pc] = .Some(compile_replace_regex(opts.find)?)
+                }
+                data = match cache.matchers[pc] {
+                    .Some(m) => run_replace_with_matcher(data, opts, m),
+                    .None => data,
+                }
+                if trace { logs.push("[${pc + 1}/${steps.len()}] ${step.name}: $before B -> ${data.len()} B") }
+                pc += 1
+            }
+            .Fork { sub, delim } => {
+                let before = data.len()
+                if cache.sub_steps[pc] is .None {
+                    cache.sub_steps[pc] = .Some(parse_recipe(sub)?)
+                }
+                data = match cache.sub_steps[pc] {
+                    .Some(ss) => run_fork_parsed(data, ss, delim)?,
+                    .None => data,
+                }
+                if trace { logs.push("[${pc + 1}/${steps.len()}] ${step.name}: $before B -> ${data.len()} B") }
+                pc += 1
+            }
+            .Subsection { pat, sub } => {
+                let before = data.len()
+                if cache.sub_steps[pc] is .None {
+                    cache.sub_steps[pc] = .Some(parse_recipe(sub)?)
+                }
+                if cache.matchers[pc] is .None {
+                    cache.matchers[pc] = .Some(compile_flow_regex(pat)?)
+                }
+                data = match (cache.matchers[pc], cache.sub_steps[pc]) {
+                    (.Some(m), .Some(ss)) => run_subsection_compiled(data, m, ss)?,
+                    _ => data,
+                }
+                if trace { logs.push("[${pc + 1}/${steps.len()}] ${step.name}: $before B -> ${data.len()} B") }
+                pc += 1
             }
             _ => {
                 let before = data.len()

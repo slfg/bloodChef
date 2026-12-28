@@ -99,32 +99,40 @@ pub struct ReplaceOptions {
     pub count_only: bool = false
 }
 
+pub fn compile_replace_regex(pat: str) -> regex.Matcher fails { ChefError } {
+    try {
+        regex.Matcher.compile(pat, regex.CompileOptions {
+            unicode: false,
+            budget: .Runtime,
+        })?
+    } catch {
+        regex.Refused { .. } => fail chef_err("invalid regex '$pat'"),
+    }
+}
+
+pub fn run_replace_with_matcher(input: [u8], opts: ReplaceOptions, m: regex.Matcher) -> Vec<u8> {
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    m.find_all_bytes_into(input, mut spans)
+    let n = std.buf.len(spans)
+    if opts.count_only { return std.bytes.of_str("$n\n") }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0
+    for i in 0..n {
+        let sp = std.buf.get(spans, i)
+        if sp.lo > pos { out.push_bytes(input[pos..sp.lo]) }
+        out.push_str(opts.replace)
+        pos = sp.hi
+    }
+    if pos < input.len() { out.push_bytes(input[pos..input.len()]) }
+    out.into_vec()
+}
+
 /// Find / Replace (literal or regex) and Count occurrences.
 pub fn run_replace(input: [u8], opts: ReplaceOptions) -> Vec<u8> fails { ChefError } {
     if opts.find.is_empty() { fail usage_err("replace requires a non-empty pattern") }
     if opts.is_regex {
-        let m = try {
-            regex.Matcher.compile(opts.find, regex.CompileOptions {
-                unicode: false,
-                budget: .Runtime,
-            })?
-        } catch {
-            regex.Refused { .. } => fail chef_err("invalid regex '${opts.find}'"),
-        }
-        let spans: buf<regex.Span> = std.buf.new<regex.Span>()
-        m.find_all_bytes_into(input, mut spans)
-        let n = std.buf.len(spans)
-        if opts.count_only { return std.bytes.of_str("$n\n") }
-        let out = std.bytes.Bytes.with_capacity(input.len())
-        let pos: u64 = 0
-        for i in 0..n {
-            let sp = std.buf.get(spans, i)
-            if sp.lo > pos { out.push_bytes(input[pos..sp.lo]) }
-            out.push_str(opts.replace)
-            pos = sp.hi
-        }
-        if pos < input.len() { out.push_bytes(input[pos..input.len()]) }
-        return out.into_vec()
+        let m = compile_replace_regex(opts.find)?
+        return run_replace_with_matcher(input, opts, m)
     }
     let needle: [u8] = opts.find
     let out = std.bytes.Bytes.with_capacity(input.len())

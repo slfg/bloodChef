@@ -1,0 +1,227 @@
+namespace bloodchef
+
+test "perf cipher tables DES PRESENT Twofish vectors and roundtrips" {
+    // DES FIPS 46-3 vector (key=133457799bbcdff1, pt=0123456789abcdef -> 85e813540f0ab405)
+    let dk: [u8; 8] = [0x13, 0x34, 0x57, 0x79, 0x9b, 0xbc, 0xdf, 0xf1]
+    let dp: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
+    let dct = run_des(dp, dk, [], BlockCipherFlags { no_pad: true })?
+    assert std.enc.hex_str_in(dct, .Lower) == "85e813540f0ab405"
+    assert std.enc.hex_str_in(run_des(dct, dk, [], BlockCipherFlags { decrypt: true, no_pad: true })?, .Lower) == "0123456789abcdef"
+
+    // 3DES CBC roundtrip
+    let k24: [u8; 24] = [0x01; 24]
+    let iv8: [u8; 8] = [0x02; 8]
+    let ct3 = run_des(b"table-fast-des-test", k24, iv8, BlockCipherFlags { triple: true, cbc: true })?
+    assert std.text.from_utf8(run_des(ct3, k24, iv8, BlockCipherFlags { decrypt: true, triple: true, cbc: true })?)? == "table-fast-des-test"
+
+    // PRESENT-80 non-zero and PRESENT-128 zero vectors + decrypt roundtrip
+    let pff: [u8; 10] = [0xff; 10]
+    let pz8: [u8; 8] = [0; 8]
+    let pct80 = run_present(pz8, pff, [], BlockCipherFlags { no_pad: true })?
+    assert std.enc.hex_str_in(pct80, .Lower) == "e72c46c0f5945049"
+    assert run_present(pct80, pff, [], BlockCipherFlags { no_pad: true, decrypt: true })?.view_of().eq(pz8)
+
+    let pk16: [u8; 16] = [0; 16]
+    let pct128 = run_present(pz8, pk16, [], BlockCipherFlags { no_pad: true })?
+    assert std.enc.hex_str_in(pct128, .Lower) == "96db702a2e6900af"
+    assert run_present(pct128, pk16, [], BlockCipherFlags { no_pad: true, decrypt: true })?.view_of().eq(pz8)
+
+    // Twofish-256 vector + decrypt roundtrip
+    let tk32: [u8; 32] = [0; 32]
+    let tz16: [u8; 16] = [0; 16]
+    let tct = run_twofish(tz16, tk32, [], BlockCipherFlags { no_pad: true })?
+    assert std.enc.hex_str_in(tct, .Lower) == "57ff739d4dc92c1bd7fc01700cc8216f"
+    assert run_twofish(tct, tk32, [], BlockCipherFlags { no_pad: true, decrypt: true })?.view_of().eq(tz16)
+}
+
+test "perf rot8000 boundaries kdf streebog avro css xpath and rot preview" {
+    // ROT8000 exact boundary roundtrip across all 9 BMP ranges + unmapped chars
+    let sample = " !~\u{007f}\u{00a0}\u{00a1}\u{167f}\u{1680}\u{1681}\u{1fff}\u{2000}\u{200b}\u{2027}\u{202a}\u{202e}\u{2030}\u{205e}\u{2060}\u{2fff}\u{3001}\u{d7ff}\u{e000}\u{ffff}"
+    let enc = run_rot8000(std.bytes.of_str(sample))?
+    assert !enc.view_of().eq(std.bytes.of_str(sample))
+    assert std.text.from_utf8(run_rot8000(enc)?)? == sample
+
+    // PBKDF2-SHA1 RFC 6070 vector & EVP_BytesToKey
+    let pbk = run_kdf(b"password", KdfOptions { mode: .Pbkdf2, algo: .Sha1, salt: "salt", iterations: 2, out_len: 20 })?
+    assert std.text.from_utf8(pbk)? == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957\n"
+    let evp = std.text.from_utf8(run_kdf(b"password", KdfOptions { mode: .Evp, algo: .Md5, salt: "12345678", iterations: 1, out_len: 32 })?)?
+    assert evp.contains("key=bbb0ddff1b944b3cc68eaaeb7ac20099e5155bae6ed28f668b60cbc4157de1bd")
+    assert evp.contains("iv=fa1dd9ab5d62d787256eb8aec82de442")
+
+    // Streebog-512 RFC 6986 M1 (63 bytes) & empty
+    let m1 = b"012345678901234567890123456789012345678901234567890123456789012"
+    assert std.text.from_utf8(run_p2_hash(m1, "streebog512")?)? == "1b54d01a4af5b9d5cc3d86d68d285462b19abc2475222f35c085122be4ba1ffa00ad30f8767b3a82384c6574f024c311e2a481332b08ef7f41797891c1646f48\n"
+    assert std.text.from_utf8(run_p2_hash(b"", "streebog512")?)?.starts_with("8e945da209aa869f")
+
+    // Compiled CSS & XPath selectors across multiple sibling nodes
+    let html = b"<div><p class='hit' data-k='ab12'>one</p><p class='miss'>two</p><p class='hit' data-k='cd34'>three</p></div>"
+    assert std.text.from_utf8(run_css_selector(html, "div > p.hit[data-k*=b1]", "")?)? == "one\n"
+    assert std.text.from_utf8(run_css_selector(html, "p.hit", "data-k")?)? == "ab12\ncd34\n"
+    assert std.text.from_utf8(run_xpath(html, "//p[@class='hit']/text()")?)? == "one\nthree\n"
+
+    // Avro OCF with multi-record compiled schema (record + string + int)
+    // Header: "Obj\x01", map(1): "avro.schema" -> {"type":"record","name":"R","fields":[{"name":"n","type":"string"},{"name":"v","type":"int"}]}, 16-byte sync
+    // Block: count=2, byte_len=14, rec1=("hi", 1 -> zz 02), rec2=("yo", -1 -> zz 01), 16-byte sync
+    let avro_b = std.bytes.Bytes.new()
+    avro_b.push_bytes([0x4f, 0x62, 0x6a, 0x01])
+    avro_b.push_byte(0x02) // map count 1 (zigzag 2)
+    let k = b"avro.schema"
+    avro_b.push_byte((k.len() * 2).to_u8())
+    avro_b.push_bytes(k)
+    let sch = b"{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"n\",\"type\":\"string\"},{\"name\":\"v\",\"type\":\"int\"}]}"
+    // zigzag(sch.len()) fits in 2-byte varint: 97*2 = 194 = 0xc2 0x01
+    let sl = sch.len() * 2
+    avro_b.push_byte(((sl & 0x7f) | 0x80).to_u8())
+    avro_b.push_byte((sl >> 7).to_u8())
+    avro_b.push_bytes(sch)
+    avro_b.push_byte(0x00) // end map
+    for _ in 0..16u64 { avro_b.push_byte(0xaa) }
+    avro_b.push_byte(0x04) // 2 records (zigzag 4)
+    avro_b.push_byte(0x10) // 8 bytes (zigzag 16)
+    avro_b.push_bytes([0x04, 'h', 'i', 0x02, 0x04, 'y', 'o', 0x01])
+    for _ in 0..16u64 { avro_b.push_byte(0xaa) }
+    let avro_json = std.text.from_utf8(run_avro_to_json(avro_b.into_vec())?)?
+    assert avro_json.contains("\"hi\"") && avro_json.contains("\"yo\"") && avro_json.contains("-1")
+
+    // ROT --all truncates preview at 100 bytes per shift
+    let long_in = std.bytes.Bytes.with_capacity(500)
+    for _ in 0..500u64 { long_in.push_byte('A') }
+    let rot_out = std.text.from_utf8(run_rot(long_in.into_vec(), RotOptions { all: true }))?
+    assert rot_out.contains("...") && rot_out.lines().len() == 26
+}
+
+test "perf exec cache and table-driven decoders" {
+    // ExecCache reuses compiled regex & parsed sub-steps across fork/subsection/loop iterations
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s1 = parse_recipe("label top | fork 'upper' -s , | cjump top --regex ^[a-z,]+$ --max 1")?
+        assert std.text.from_utf8(bake_steps(s1, b"ab,cd")?)? == "AB,CD"
+        let s2 = parse_recipe("subsection '[0-9]+' 'hex'")?
+        assert std.text.from_utf8(bake_steps(s2, b"a1b22")?)? == "a31b3232"
+        let s3 = parse_recipe("replace '[0-9]+' 'X' --regex")?
+        assert std.text.from_utf8(bake_steps(s3, b"k1-v23")?)? == "kX-vX"
+    }
+
+    // Table-driven decoders roundtrip: b85 (ascii85/z85/rfc1924), b58 (btc/flickr/ripple), b45, b62, bech32
+    let msg = b"bloodchef-fast-tbl"
+    let a85 = run_base85(msg, Base85Options {})?
+    assert run_base85(a85, Base85Options { decode: true })?.view_of().eq(msg)
+    let msg16 = b"0123456789abcdef"
+    let z85 = run_base85(msg16, Base85Options { alphabet: .Z85 })?
+    assert run_base85(z85, Base85Options { decode: true, alphabet: .Z85 })?.view_of().eq(msg16)
+    let b58f = run_base58(msg, Base58Options { alphabet: .Flickr })?
+    assert run_base58(b58f, Base58Options { decode: true, alphabet: .Flickr })?.view_of().eq(msg)
+    let b58r = run_base58(msg, Base58Options { alphabet: .Ripple })?
+    assert run_base58(b58r, Base58Options { decode: true, alphabet: .Ripple })?.view_of().eq(msg)
+    let b45 = run_b45(msg, B45Options {})?
+    assert run_b45(b45, B45Options { decode: true })?.view_of().eq(msg)
+    let b62 = run_b62(msg, B62Options {})?
+    assert run_b62(b62, B62Options { decode: true })?.view_of().eq(msg)
+    let b32m = run_bech32(msg, Bech32Options { hrp: "bc" })?
+    assert run_bech32(b32m, Bech32Options { decode: true })?.view_of().eq(msg)
+}
+
+test "p3 utils syntax-hl and jq ops" {
+    let numbered = run_add_line_numbers(b"alpha\nbeta", 10, ": ", 3)
+    assert std.text.from_utf8(numbered)? == " 10: alpha\n 11: beta\n"
+    assert std.text.from_utf8(run_remove_line_numbers(numbered))? == "alpha\nbeta\n"
+    assert std.text.from_utf8(run_remove_ws(b"a b\tc\r\nd", RmWsOptions {}))? == "abcd"
+    assert std.text.from_utf8(run_remove_ws(b"a b\tc", RmWsOptions { spaces: true, tabs: false, cr: false, lf: false }))? == "ab\tc"
+
+    let d = std.text.from_utf8(run_diff(b"a\nb\nc", "a\nx\nc")?)?
+    assert d.contains("- b") && d.contains("+ x") && d.contains("  a")
+    assert std.text.from_utf8(run_filter(b"foo\nBAR\nbaz", "ba", false, true, false)?)? == "BAR\nbaz\n"
+    assert std.text.from_utf8(run_filter(b"foo\nbar\nbaz", "bar", true, false, true)?)? == "foo\nbaz\n"
+
+    assert std.text.from_utf8(run_head(b"1\n2\n3", 2, false))? == "1\n2\n"
+    assert std.text.from_utf8(run_tail(b"1\n2\n3", 2, false))? == "2\n3\n"
+    assert std.text.from_utf8(run_head(b"abcdef", 3, true))? == "abc"
+    assert std.text.from_utf8(run_tail(b"abcdef", 3, true))? == "def"
+    assert std.text.from_utf8(run_sort(b"10\n2\n1", SortOptions { numeric: true }))? == "1\n2\n10\n"
+    assert std.text.from_utf8(run_sort(b"a\nC\nb", SortOptions { icase: true, reverse: true }))? == "C\nb\na\n"
+    assert std.text.from_utf8(run_split(b"a,b,c", ",", "|"))? == "a|b|c"
+    assert std.text.from_utf8(run_uniq(b"a\nb\nA\na", true, true))? == "3\ta\n1\tb\n"
+
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let sh = std.text.from_utf8(run_shuffle(b"a\nb\nc")?)?
+        assert sh.contains("a") && sh.contains("b") && sh.contains("c")
+        assert std.text.from_utf8(run_sleep(b"pass", 0)?)? == "pass"
+    }
+
+    assert std.text.from_utf8(run_case_simple(b"AbC!", true))? == "ABC!"
+    assert std.text.from_utf8(run_case_simple(b"AbC!", false))? == "abc!"
+    let tbl = std.text.from_utf8(run_to_table(b"name,val\nfoo,42", ","))?
+    assert tbl.contains("name | val") && tbl.contains("-----+----")
+    assert std.text.from_utf8(run_wrap(b"abcdefgh", 3))? == "abc\ndef\ngh\n"
+
+    let hl = std.text.from_utf8(run_syntax_hl(b"let x = \"hi\" // c\n42"))?
+    assert hl.contains("\u{1b}[36mlet\u{1b}[0m") && hl.contains("\u{1b}[32m\"hi\"\u{1b}[0m") && hl.contains("\u{1b}[33m42\u{1b}[0m")
+    assert std.text.from_utf8(run_jq(b"{\"a\":{\"b\":7}}", ".a.b")?)? == "7\n"
+    assert std.text.from_utf8(run_jq(b"{\"a\":1}", ".")?)?.contains("\"a\": 1")
+}
+
+test "p3 forensics yara plist elf-info and qr" {
+    let rule = "rule test_hit {\n  strings:\n    $$t = \"malware\" nocase\n    $$h = { 4d 5a ?? 00 }\n    $$r = /c2-[0-9]+/i\n  condition:\n    all of them\n}"
+    let sample = b"MZ\x90\x00 hello MaLwArE C2-42"
+    let yo = std.text.from_utf8(run_yara(sample, rule, false)?)?
+    assert yo.contains("MATCH test_hit:") && yo.contains("$$t@0x") && yo.contains("$$h@0x00000000") && yo.contains("$$r@0x")
+    let yj = std.text.from_utf8(run_yara(sample, rule, true)?)?
+    assert yj.contains("\"rule\":\"test_hit\"")
+    let rule_2 = "rule two_of {\n  strings:\n    $$a = \"hello\"\n    $$b = \"nope\"\n    $$c = \"42\"\n  condition:\n    2 of them\n}"
+    assert std.text.from_utf8(run_yara(sample, rule_2, false)?)?.contains("MATCH two_of:")
+    let rule_bool = "rule bool_hit {\n  strings:\n    $$a = \"hello\"\n    $$b = \"nope\"\n  condition:\n    $$a and not $$b\n}"
+    assert std.text.from_utf8(run_yara(sample, rule_bool, false)?)?.contains("MATCH bool_hit:")
+
+    // Binary plist (bplist00) + XML plist
+    let bp = from_hex(b"62706c6973743030d4010203040506070a53617070526f6b54746167735376657259626c6f6f646368656609a2080952726553636c691008081115181d212b2c2f32360000000000000101000000000000000b00000000000000000000000000000038", HexDecodeOptions {})?
+    let bpo = std.text.from_utf8(run_plist(bp)?)?
+    assert bpo.contains("\"app\": \"bloodchef\"") && bpo.contains("\"ver\": 8") && bpo.contains("\"ok\": true")
+    let xmlo = std.text.from_utf8(run_plist(b"<plist><dict><key>k</key><string>v</string></dict></plist>")?)?
+    assert xmlo.contains("<key>") && xmlo.contains("<string>") && xmlo.contains("v")
+
+    // Minimal ELF64 LE with NX, PIE, Full RELRO, Canary, INTERP, and DT_NEEDED
+    let elf_hex = b"7f454c4602010100000000000000000003003e000100000000100000000000004000000000000000b0010000000000000000000040003800040040000300010051e574640600000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000052e574640400000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000003000000040000002001000000000000000000000000000000000000000000001c000000000000001c00000000000000010000000000000002000000060000007001000000000000000000000000000000000000000000004000000000000000400000000000000008000000000000002f6c696236342f6c642d6c696e75782d7838362d36342e736f2e3200006c6962632e736f2e36005f5f737461636b5f63686b5f6661696c00002e7368737472746162002e64796e7374720000000000000100000000000000010000000000000018000000000000000000000000000000fbffff6f0000000000000008000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000300000000000000000000000000000000000000580100000000000013000000000000000000000000000000010000000000000000000000000000000b00000003000000000000000000000000000000000000003c010000000000001c00000000000000000000000000000001000000000000000000000000000000"
+    let elf_b = from_hex(elf_hex, HexDecodeOptions {})?
+    let ei = std.text.from_utf8(run_elf_info_opts(elf_b, false)?)?
+    assert ei.contains("ELF64 (LE)") && ei.contains("nx:       enabled") && ei.contains("pie:      Yes")
+    assert ei.contains("relro:    Full") && ei.contains("canary:   found") && ei.contains("libc.so.6")
+    assert ei.contains("/lib64/ld-linux-x86-64.so.2")
+
+    // QR Code versions 1 (<=17B) and 4 (<=78B) ASCII & Unicode shape checks
+    let qr1 = std.text.from_utf8(run_qr(b"Hi", true)?)?
+    assert qr1.lines().len() == 25 && qr1.contains("##")
+    let qru = std.text.from_utf8(run_qr(b"https://example.com", false)?)?
+    assert qru.lines().len() == 15 && qru.contains("\u{2588}")
+    let q78 = std.bytes.Bytes.with_capacity(78)
+    for _ in 0..78u64 { q78.push_byte('x') }
+    assert std.text.from_utf8(run_qr(q78.into_vec(), true)?)?.lines().len() == 37
+}
+
+test "xpress huffman ms-xca vector yara parens and elf symbols" {
+    // Official MS-XCA section 3.1 LZ77+Huffman worked example (360 bytes)
+    let xh_hex = b"00000000000000000000000000000000030000000000000500000000000000000000000000000000000006000000000050665555666555456555556555050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000500000000000000000000000000000000000000000000000000000000000000050000000000000000000000000000500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b4e3a98f5ee7628ebc5fac284719404298aaeb897cda205c6196e4b6ff38010000"
+    let xh = from_hex(xh_hex, HexDecodeOptions {})?
+    let expected = "The quick brown fox jumps over the lazy dog. "
+    let want = std.bytes.Bytes.new()
+    for _ in 0..8u64 { want.push_str(expected) }
+    let got_sized = run_xpress_huff_decompress(xh, 360)?
+    assert got_sized.view_of().eq(want.view_of())
+    let got_auto = run_xpress_huff_decompress(xh, 0)?
+    assert got_auto.view_of().eq(want.view_of())
+
+    // YARA parenthesized boolean precedence + wildcard set quantifier
+    let sample = b"alpha beta gamma"
+    let r_paren = "rule p {\n  strings:\n    $$a1 = \"alpha\"\n    $$a2 = \"beta\"\n    $$b1 = \"miss\"\n    $$c1 = \"gamma\"\n  condition:\n    ($$b1 or $$a1) and not ($$b1 and $$c1) and 2 of ($$a*)\n}"
+    assert std.text.from_utf8(run_yara(sample, r_paren, false)?)?.contains("MATCH p:")
+    let r_neg = "rule neg {\n  strings:\n    $$a = \"alpha\"\n    $$b = \"miss\"\n  condition:\n    not ($$a and $$b) and not all of them\n}"
+    assert std.text.from_utf8(run_yara(sample, r_neg, false)?)?.contains("MATCH neg:")
+    let r_false = "rule no {\n  strings:\n    $$a = \"alpha\"\n    $$b = \"miss\"\n  condition:\n    ($$a or $$b) and ($$b or not $$a)\n}"
+    assert std.text.from_utf8(run_yara(sample, r_false, false)?)?.contains("No YARA rules matched.")
+
+    // ELF64 with .symtab/.strtab listing via --syms
+    let elf_syms_hex = b"7f454c4602010100000000000000000002003e000100000000104000000000000000000000000000b80000000000000000000000400000000000400004000100002e7368737472746162002e737472746162002e73796d74616200006d61696e007365637265745f6b657900000000000000000000000000000000000000000000000000000000000100000012000100001040000000000030000000000000000600000001000200002040000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000030000000000000000000000000000000000000040000000000000001b000000000000000000000000000000010000000000000000000000000000000b00000003000000000000000000000000000000000000005b00000000000000110000000000000000000000000000000100000000000000000000000000000013000000020000000000000000000000000000000000000070000000000000004800000000000000020000000200000008000000000000001800000000000000"
+    let elf_syms = from_hex(elf_syms_hex, HexDecodeOptions {})?
+    let summary = std.text.from_utf8(run_elf_info_opts(elf_syms, false)?)?
+    assert summary.contains("symbols:  0 (.dynsym), 2 (.symtab)") && !summary.contains("secret_key")
+    let full = std.text.from_utf8(run_elf_info_opts(elf_syms, true)?)?
+    assert full.contains("GLOBAL\tFUNC\t1\tmain") && full.contains("LOCAL\tOBJECT\t2\tsecret_key")
+}

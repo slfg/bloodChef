@@ -269,8 +269,7 @@ priv fn run_regex_utf8(matcher: regex.Matcher, hay: str, opts: RegexOptions) -> 
     out.into_vec()
 }
 
-/// Searches input using Blood's linear-time `pkg/regex`.
-pub fn run_regex(input: [u8], opts: RegexOptions) -> Vec<u8> fails { ChefError } {
+pub fn compile_regex_opts(opts: RegexOptions) -> regex.Matcher fails { ChefError } {
     if opts.pattern.is_empty() {
         fail usage_err("regex requires a pattern")
     }
@@ -281,12 +280,14 @@ pub fn run_regex(input: [u8], opts: RegexOptions) -> Vec<u8> fails { ChefError }
         longest: opts.longest,
         budget: .Runtime,
     }
-    let matcher = try {
+    try {
         regex.Matcher.compile(pat, compile_opts)?
     } catch {
         regex.Refused { from, to, why } => fail chef_err("invalid regex at bytes $from..$to: $why"),
     }
+}
 
+pub fn run_regex_with_matcher(input: [u8], opts: RegexOptions, matcher: regex.Matcher) -> Vec<u8> fails { ChefError } {
     if !opts.unicode {
         let needs_caps = opts.output is .Captures | .WithCaptures | .Json
         if !needs_caps {
@@ -306,4 +307,10 @@ pub fn run_regex(input: [u8], opts: RegexOptions) -> Vec<u8> fails { ChefError }
         std.Malformed { at } => fail chef_err("input is not valid UTF-8 at byte $at (pass --bytes to scan raw bytes)"),
     }
     run_regex_utf8(matcher, hay, opts)
+}
+
+/// Searches input using Blood's linear-time `pkg/regex`.
+pub fn run_regex(input: [u8], opts: RegexOptions) -> Vec<u8> fails { ChefError } {
+    let matcher = compile_regex_opts(opts)?
+    run_regex_with_matcher(input, opts, matcher)?
 }

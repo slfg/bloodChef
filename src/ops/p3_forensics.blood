@@ -1,0 +1,815 @@
+namespace bloodchef
+
+// === Remaining High-Value Forensics / RE Ops: YARA-lite, Plist (XML + bplist00), ELF Info, QR Code ===
+
+// --- 1. YARA-lite Rule Matcher ---
+enum YaraPat {
+    Text { bytes: Vec<u8>, icase: bool }
+    Hex { bytes: Vec<u8>, mask: Vec<u8> }
+    Regex { matcher: regex.Matcher }
+}
+
+struct YaraStringDef {
+    id: str
+    pat: YaraPat
+}
+
+struct YaraRule {
+    name: str
+    strings: Vec<YaraStringDef>
+    cond: str
+}
+
+priv fn parse_yara_hex_pat(spec: str) -> YaraPat fails { ChefError } {
+    let bytes: Vec<u8> = []
+    let mask: Vec<u8> = []
+    let clean = strip_ascii_ws(spec)
+    if clean.len() % 2 != 0 { fail chef_err("YARA hex pattern must have even nibble count") }
+    let i: u64 = 0
+    while i < clean.len() {
+        let a = clean[i]; let b = clean[i + 1]
+        if a == '?' && b == '?' {
+            bytes.push(0); mask.push(0)
+        } else {
+            let hi: u8 = if a == '?' { 0 } else { std.enc.hex_nibble(a) ?? 0xff }
+            let lo: u8 = if b == '?' { 0 } else { std.enc.hex_nibble(b) ?? 0xff }
+            if hi == 0xff || lo == 0xff { fail chef_err("invalid hex nibble in YARA pattern") }
+            bytes.push((hi << 4) | lo)
+            let m: u8 = (if a == '?' { 0u8 } else { 0xf0u8 }) | (if b == '?' { 0u8 } else { 0x0fu8 })
+            mask.push(m)
+        }
+        i += 2
+    }
+    .Hex { bytes, mask }
+}
+
+priv fn parse_yara_rules(rules_src: str) -> Vec<YaraRule> fails { ChefError } {
+    let rules: Vec<YaraRule> = []
+    let lines = rules_src.lines()
+    let cur_name = ""
+    let cur_strings: Vec<YaraStringDef> = []
+    let cur_cond = "any of them"
+    let section = ""
+    let in_rule = false
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        if !in_rule {
+            if line.starts_with("rule ") {
+                let rest = line[5..line.len()].trim()
+                let o1: Option<u64> = try rest.find("{")
+                let o2: Option<u64> = try rest.find(" ")
+                let name_end = o1 ?? o2 ?? rest.len()
+                cur_name = rest[0..name_end].trim()
+                cur_strings = []
+                cur_cond = "any of them"
+                section = ""
+                in_rule = true
+            }
+            continue
+        }
+        if line == "}" {
+            rules.push(YaraRule { name: cur_name.clone(), strings: cur_strings, cond: cur_cond.clone() })
+            cur_strings = []
+            in_rule = false
+            continue
+        }
+        if line == "strings:" { section = "s"; continue }
+        if line == "condition:" { section = "c"; continue }
+        if section == "s" && line.starts_with("$") {
+            let .Ok(eq) = (try line.find("=")) else { continue }
+            let id = line[0..eq].trim()
+            let rhs = line[(eq + 1)..line.len()].trim()
+            if rhs.starts_with("\"") {
+                let .Ok(end_q) = (try rhs.find_from("\"", 1)) else { fail chef_err("unterminated YARA string $id") }
+                let lit = rhs[1..end_q]
+                let mods = to_lower_ascii(rhs[(end_q + 1)..rhs.len()])
+                let icase = mods.contains("nocase")
+                let b = if icase { std.bytes.of_str(to_lower_ascii(lit)) } else { std.bytes.of_str(lit) }
+                cur_strings.push(YaraStringDef { id, pat: .Text { bytes: b, icase } })
+            } else if rhs.starts_with("{") && rhs.ends_with("}") {
+                let p = parse_yara_hex_pat(rhs[1..(rhs.len() - 1)])?
+                cur_strings.push(YaraStringDef { id, pat: p })
+            } else if rhs.starts_with("/") {
+                let last_sl: u64 = 0
+                for k in 1..rhs.len() { if rhs.byte(k) == '/' { last_sl = k } }
+                if last_sl == 0 { fail chef_err("unterminated YARA regex $id") }
+                let pat = rhs[1..last_sl]
+                let mods = rhs[(last_sl + 1)..rhs.len()]
+                let eff = if mods.contains("i") { "(?i)$pat" } else { pat.clone() }
+                let m = compile_replace_regex(eff)?
+                cur_strings.push(YaraStringDef { id, pat: .Regex { matcher: m } })
+            }
+        } else if section == "c" {
+            cur_cond = line.clone()
+        }
+    }
+    rules
+}
+
+priv fn yara_find_first(data: [u8], data_low: [u8], pat: YaraPat) -> Option<u64> {
+    match pat {
+        .Text { bytes, icase } => {
+            if bytes.len() == 0 || bytes.len() > data.len() { return .None }
+            let hay = if icase { data_low } else { data }
+            let limit = hay.len() - bytes.len() + 1
+            for i in 0..limit {
+                if bytes_at_eq(hay, i, bytes) { return .Some(i) }
+            }
+            .None
+        }
+        .Hex { bytes, mask } => {
+            if bytes.len() == 0 || bytes.len() > data.len() { return .None }
+            let limit = data.len() - bytes.len() + 1
+            for i in 0..limit {
+                let ok = for j in 0..bytes.len() {
+                    if (data[i + j] & mask[j]) != (bytes[j] & mask[j]) { break false }
+                } else { true }
+                if ok { return .Some(i) }
+            }
+            .None
+        }
+        .Regex { matcher } => {
+            let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+            matcher.find_all_bytes_into(data, mut spans)
+            if std.buf.len(spans) > 0 { .Some(std.buf.get(spans, 0).lo) } else { .None }
+        }
+    }
+}
+
+struct YaraCondParser {
+    toks: Vec<str>
+    pos: u64
+    ids: Vec<str>
+    hits: Vec<bool>
+}
+
+priv fn yara_tok_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '*'
+}
+
+priv fn yara_tokenize(cond: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < cond.len() {
+        let c = cond.byte(i)
+        if is_ascii_ws(c) { i += 1; continue }
+        if c == '(' || c == ')' || c == ',' {
+            out.push(cond[i..(i + 1)].clone())
+            i += 1
+            continue
+        }
+        if yara_tok_char(c) {
+            let st = i
+            while i < cond.len() && yara_tok_char(cond.byte(i)) { i += 1 }
+            out.push(to_lower_ascii(cond[st..i]))
+            continue
+        }
+        out.push(cond[i..(i + 1)].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn yara_match_id(pat: str, id: str) -> bool {
+    if pat.ends_with("*") { id.starts_with(pat[0..(pat.len() - 1)]) } else { id == pat }
+}
+
+priv fn yara_count_set(p: YaraCondParser, pats: [str]) -> (u64, u64) {
+    let matched: u64 = 0
+    let total: u64 = 0
+    for i in 0..p.ids.len() {
+        let in_set = for pat in pats {
+            if pat == "them" || yara_match_id(pat, p.ids[i]) { break true }
+        } else { false }
+        if in_set {
+            total += 1
+            if p.hits[i] { matched += 1 }
+        }
+    }
+    (matched, total)
+}
+
+priv fn yara_peek(p: YaraCondParser) -> str {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { "" }
+}
+
+priv fn yara_parse_primary(mut p: YaraCondParser) -> bool {
+    let tok = yara_peek(p)
+    if tok.is_empty() { return false }
+    if tok == "(" {
+        p.pos += 1
+        let v = yara_parse_or(mut p)
+        if yara_peek(p) == ")" { p.pos += 1 }
+        return v
+    }
+    let is_all = tok == "all"
+    let is_any = tok == "any"
+    let num_opt: Option<u64> = if !is_all && !is_any { try std.num.parse_u64(tok) } else { .None }
+    if (is_all || is_any || num_opt is .Some(_)) && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1] == "of" {
+        p.pos += 2
+        let pats: Vec<str> = []
+        if yara_peek(p) == "them" {
+            pats.push("them")
+            p.pos += 1
+        } else if yara_peek(p) == "(" {
+            p.pos += 1
+            while p.pos < p.toks.len() && yara_peek(p) != ")" {
+                let t = yara_peek(p)
+                p.pos += 1
+                if t != "," { pats.push(t) }
+            }
+            if yara_peek(p) == ")" { p.pos += 1 }
+        } else if !yara_peek(p).is_empty() {
+            pats.push(yara_peek(p))
+            p.pos += 1
+        }
+        let (matched, total) = yara_count_set(p, pats)
+        if is_all { return total > 0 && matched == total }
+        if is_any { return matched > 0 }
+        let need = num_opt ?? 0
+        return matched >= need
+    }
+    p.pos += 1
+    if tok.starts_with("$") {
+        for i in 0..p.ids.len() {
+            if p.ids[i] == tok { return p.hits[i] }
+        }
+        return false
+    }
+    tok == "true"
+}
+
+priv fn yara_parse_not(mut p: YaraCondParser) -> bool {
+    if yara_peek(p) == "not" {
+        p.pos += 1
+        return !yara_parse_not(mut p)
+    }
+    yara_parse_primary(mut p)
+}
+
+priv fn yara_parse_and(mut p: YaraCondParser) -> bool {
+    let acc = yara_parse_not(mut p)
+    while yara_peek(p) == "and" {
+        p.pos += 1
+        let rhs = yara_parse_not(mut p)
+        acc = acc && rhs
+    }
+    acc
+}
+
+priv fn yara_parse_or(mut p: YaraCondParser) -> bool {
+    let acc = yara_parse_and(mut p)
+    while yara_peek(p) == "or" {
+        p.pos += 1
+        let rhs = yara_parse_and(mut p)
+        acc = acc || rhs
+    }
+    acc
+}
+
+priv fn eval_yara_cond(cond: str, move ids: Vec<str>, move hits: Vec<bool>) -> bool {
+    let toks = yara_tokenize(cond.trim())
+    if toks.len() == 0 { return false }
+    let p = YaraCondParser { toks, pos: 0, ids, hits }
+    yara_parse_or(mut p)
+}
+
+/// Pure-Blood YARA-lite rule matcher (text/nocase, hex with `??` wildcards, regex, parenthesized conditions).
+pub fn run_yara(input: [u8], rules_src: str, json: bool) -> Vec<u8> fails { ChefError } {
+    if rules_src.trim().is_empty() { fail usage_err("yara requires --rule TEXT") }
+    let rules = parse_yara_rules(rules_src)?
+    let low_buf = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        low_buf.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let out = std.bytes.Bytes.new()
+    if json { out.push_byte('[') }
+    let matched_rules: u64 = 0
+    for rule in rules {
+        let hit_ids: Vec<str> = []
+        let hit_flags: Vec<bool> = []
+        let hits: Vec<str> = []
+        for sd in rule.strings {
+            hit_ids.push(to_lower_ascii(sd.id))
+            if yara_find_first(input, low_buf, sd.pat) is .Some(off) {
+                hit_flags.push(true)
+                hits.push("${sd.id}@0x${u64_hex_width(off, 8, .Lower)}")
+            } else {
+                hit_flags.push(false)
+            }
+        }
+        if eval_yara_cond(rule.cond, move hit_ids, move hit_flags) {
+            if json {
+                if matched_rules > 0 { out.push_byte(',') }
+                out.push_str("{\"rule\":")
+                push_json_str(mut out, rule.name)
+                out.push_str(",\"strings\":[")
+                for hi in 0..hits.len() {
+                    if hi > 0 { out.push_byte(',') }
+                    push_json_str(mut out, hits[hi])
+                }
+                out.push_str("]}")
+            } else {
+                out.push_str("MATCH ${rule.name}: ${std.text.join(hits, ", ")}\n")
+            }
+            matched_rules += 1
+        }
+    }
+    if json { out.push_str("]\n") }
+    else if matched_rules == 0 { out.push_str("No YARA rules matched.\n") }
+    out.into_vec()
+}
+
+// --- 2. Apple Plist Viewer (bplist00 binary plist + XML plist prettifier) ---
+priv fn bp_read_uint_be(data: [u8], pos: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | data[pos + i].to_u64() }
+    v
+}
+
+priv fn bp_emit_obj(data: [u8], offsets: [u64], obj_ref_size: u64, idx: u64, depth: u64, mut out: std.bytes.Bytes) fails { ChefError } {
+    if depth > 32 || idx >= offsets.len() { fail chef_err("invalid bplist object ref/depth") }
+    let pos = offsets[idx]
+    if pos >= data.len() { fail chef_err("bplist object offset out of bounds") }
+    let marker = data[pos]
+    let hi = (marker >> 4).to_u64()
+    let lo = (marker & 0x0f).to_u64()
+    let cur = pos + 1
+    let count: u64 = if lo == 0x0f && (hi == 4 || hi == 5 || hi == 6 || hi == 10 || hi == 13) {
+        if cur >= data.len() { fail chef_err("truncated bplist extended length") }
+        let ilen = 1u64 << (data[cur] & 0x0f).to_u64()
+        cur += 1
+        if cur + ilen > data.len() { fail chef_err("truncated bplist length int") }
+        let v = bp_read_uint_be(data, cur, ilen)
+        cur += ilen
+        v
+    } else {
+        lo
+    }
+    match hi {
+        0 => match lo {
+            0 => out.push_str("null"),
+            8 => out.push_str("false"),
+            9 => out.push_str("true"),
+            _ => out.push_str("null"),
+        },
+        1 => {
+            let n = 1u64 << lo
+            if cur + n > data.len() { fail chef_err("truncated bplist int") }
+            if n <= 8 { out.push_u64(bp_read_uint_be(data, cur, n)) }
+            else { out.push_str("\"0x${std.enc.hex_str_in(data[cur..(cur + n)], .Lower)}\"") }
+        }
+        2 => {
+            let n = 1u64 << lo
+            if cur + n > data.len() { fail chef_err("truncated bplist real") }
+            if n == 4 { out.push_str(std.text.show(std.f32.from_bits(rd_u32_be(data, cur)).to_f64())) }
+            else if n == 8 { out.push_str(std.text.show(std.f64.from_bits(rd_u64_be(data, cur)))) }
+            else { out.push_str("0") }
+        }
+        3 => {
+            if cur + 8 > data.len() { fail chef_err("truncated bplist date") }
+            let secs = std.f64.from_bits(rd_u64_be(data, cur))
+            let unix_s = secs.to_i64() + 978_307_200
+            let ts = std.time.Timestamp { ns: unix_s * 1_000_000_000 }
+            push_json_str(mut out, std.time.format_rfc3339(ts))
+        }
+        4 => {
+            if cur + count > data.len() { fail chef_err("truncated bplist data") }
+            out.push_byte('"'); out.push_str(std.enc.hex_str_in(data[cur..(cur + count)], .Lower)); out.push_byte('"')
+        }
+        5 => {
+            if cur + count > data.len() { fail chef_err("truncated bplist ascii string") }
+            push_json_str(mut out, std.text.from_utf8_lossy(data[cur..(cur + count)]))
+        }
+        6 => {
+            let blen = count * 2
+            if cur + blen > data.len() { fail chef_err("truncated bplist utf16 string") }
+            let s = std.bytes.Bytes.with_capacity(count)
+            let i: u64 = 0
+            while i + 1 < blen {
+                let cp = rd_u16_be(data, cur + i).to_u32()
+                let _ok = push_utf8(mut s, cp)
+                i += 2
+            }
+            push_json_str(mut out, s.into_str_lossy())
+        }
+        10 => {
+            out.push_byte('[')
+            for i in 0..count {
+                if i > 0 { out.push_byte(',') }
+                let er = cur + i * obj_ref_size
+                if er + obj_ref_size > data.len() { fail chef_err("truncated bplist array ref") }
+                let ref_id = bp_read_uint_be(data, er, obj_ref_size)
+                bp_emit_obj(data, offsets, obj_ref_size, ref_id, depth + 1, mut out)?
+            }
+            out.push_byte(']')
+        }
+        13 => {
+            out.push_byte('{')
+            for i in 0..count {
+                if i > 0 { out.push_byte(',') }
+                let kr = cur + i * obj_ref_size
+                let vr = cur + (count + i) * obj_ref_size
+                if vr + obj_ref_size > data.len() { fail chef_err("truncated bplist dict ref") }
+                let kid = bp_read_uint_be(data, kr, obj_ref_size)
+                let vid = bp_read_uint_be(data, vr, obj_ref_size)
+                bp_emit_obj(data, offsets, obj_ref_size, kid, depth + 1, mut out)?
+                out.push_byte(':')
+                bp_emit_obj(data, offsets, obj_ref_size, vid, depth + 1, mut out)?
+            }
+            out.push_byte('}')
+        }
+        _ => out.push_str("\"<bplist:0x${std.enc.hex_str_in([marker], .Lower)}>\"")
+    }
+}
+
+/// Parses Apple binary (`bplist00`) or XML plist files into readable JSON/XML output.
+pub fn run_plist(input: [u8]) -> Vec<u8> fails { ChefError } {
+    if starts_with_bytes(input, b"bplist0") {
+        if input.len() < 40 { fail chef_err("truncated bplist00 file (< 40 bytes)") }
+        let tr = input.len() - 32
+        let off_size = input[tr + 6].to_u64()
+        let ref_size = input[tr + 7].to_u64()
+        let num_objs = rd_u64_be(input, tr + 8)
+        let top_obj = rd_u64_be(input, tr + 16)
+        let tbl_off = rd_u64_be(input, tr + 24)
+        if off_size == 0 || off_size > 8 || ref_size == 0 || ref_size > 8 {
+            fail chef_err("invalid bplist00 integer sizes")
+        }
+        if tbl_off + num_objs * off_size > tr { fail chef_err("bplist00 offset table out of range") }
+        let offsets: Vec<u64> = Vec.with_capacity(num_objs)
+        for i in 0..num_objs {
+            offsets.push(bp_read_uint_be(input, tbl_off + i * off_size, off_size))
+        }
+        let out = std.bytes.Bytes.new()
+        bp_emit_obj(input, offsets, ref_size, top_obj, 0, mut out)?
+        out.push_byte('\n')
+        return run_json(out, JsonOpOptions {})?
+    }
+    // XML plist: prettify via XML beautifier.
+    run_xml_beautify(input)?
+}
+
+// --- 3. Enhanced ELF32 / ELF64 Info (security flags: NX, PIE, RELRO, Canary, INTERP, NEEDED) ---
+priv fn elf_u16(data: [u8], pos: u64, le: bool) -> u64 { if le { rd_u16_le(data, pos) } else { rd_u16_be(data, pos) } }
+priv fn elf_u32(data: [u8], pos: u64, le: bool) -> u64 { if le { rd_u32_le_u64(data, pos) } else { rd_u32_be_u64(data, pos) } }
+priv fn elf_u64(data: [u8], pos: u64, le: bool) -> u64 {
+    if le { rd_u32_le_u64(data, pos) | (rd_u32_le_u64(data, pos + 4) << 32) }
+    else { rd_u64_be(data, pos) }
+}
+
+priv fn read_cstr(data: [u8], off: u64) -> str {
+    let end = off
+    while end < data.len() && data[end] != 0 && end - off < 256 { end += 1 }
+    std.text.from_utf8_lossy(data[off..end])
+}
+
+priv fn elf_sym_bind(b: u64) -> str {
+    match b { 0 => "LOCAL", 1 => "GLOBAL", 2 => "WEAK", _ => "OTHER" }
+}
+
+priv fn elf_sym_type(t: u64) -> str {
+    match t {
+        0 => "NOTYPE", 1 => "OBJECT", 2 => "FUNC", 3 => "SECTION",
+        4 => "FILE", 5 => "COMMON", 6 => "TLS", 10 => "IFUNC", _ => "OTHER",
+    }
+}
+
+priv fn elf_sym_shndx(idx: u64) -> str {
+    match idx { 0 => "UND", 0xfff1 => "ABS", 0xfff2 => "COM", _ => "$idx" }
+}
+
+priv fn elf_collect_syms(input: [u8], is64: bool, le: bool, e_shoff: u64, e_shentsize: u64, e_shnum: u64, sec_off: u64, sec_sz: u64, sec_link: u64, sec_entsz: u64) -> Vec<str> {
+    let syms: Vec<str> = []
+    let esz = if sec_entsz > 0 { sec_entsz } else if is64 { 24u64 } else { 16u64 }
+    let min_esz: u64 = if is64 { 24 } else { 16 }
+    if esz < min_esz || sec_off + sec_sz > input.len() || sec_link >= e_shnum { return syms }
+    let lso = e_shoff + sec_link * e_shentsize
+    if lso + e_shentsize > input.len() { return syms }
+    let str_off = if is64 { elf_u64(input, lso + 24, le) } else { elf_u32(input, lso + 16, le) }
+    let str_sz = if is64 { elf_u64(input, lso + 32, le) } else { elf_u32(input, lso + 20, le) }
+    if str_off + str_sz > input.len() { return syms }
+    let p = sec_off
+    while p + esz <= sec_off + sec_sz {
+        let st_name = elf_u32(input, p, le)
+        let (st_info, st_shndx, st_val, st_size): (u64, u64, u64, u64) = if is64 {
+            (input[p + 4].to_u64(), elf_u16(input, p + 6, le), elf_u64(input, p + 8, le), elf_u64(input, p + 16, le))
+        } else {
+            (input[p + 12].to_u64(), elf_u16(input, p + 14, le), elf_u32(input, p + 4, le), elf_u32(input, p + 8, le))
+        }
+        p += esz
+        if st_name == 0 || st_name >= str_sz { continue }
+        let name = read_cstr(input, str_off + st_name)
+        if name.is_empty() { continue }
+        let val_w: u64 = if is64 { 16 } else { 8 }
+        syms.push("  0x${u64_hex_width(st_val, val_w, .Lower)}  ${st_size}\t${elf_sym_bind(st_info >> 4)}\t${elf_sym_type(st_info & 0x0f)}\t${elf_sym_shndx(st_shndx)}\t$name")
+    }
+    syms
+}
+
+/// Deep ELF32/ELF64 inspector with NX, PIE, RELRO, stack canary, INTERP, DT_NEEDED, and optional full `.dynsym` / `.symtab` listing.
+pub fn run_elf_info_opts(input: [u8], show_syms: bool) -> Vec<u8> fails { ChefError } {
+    if !starts_with_bytes(input, [0x7f, 0x45, 0x4c, 0x46]) || input.len() < 52 {
+        fail chef_err("input is not a valid ELF32/ELF64 binary")
+    }
+    let is64 = input[4] == 2
+    let le = input[5] == 1
+    if is64 && input.len() < 64 { fail chef_err("truncated ELF64 header") }
+    let e_type = elf_u16(input, 16, le)
+    let e_machine = elf_u16(input, 18, le)
+    let e_entry = if is64 { elf_u64(input, 24, le) } else { elf_u32(input, 24, le) }
+    let e_phoff = if is64 { elf_u64(input, 32, le) } else { elf_u32(input, 28, le) }
+    let e_shoff = if is64 { elf_u64(input, 40, le) } else { elf_u32(input, 32, le) }
+    let e_phentsize = elf_u16(input, if is64 { 54 } else { 42 }, le)
+    let e_phnum = elf_u16(input, if is64 { 56 } else { 44 }, le)
+    let e_shentsize = elf_u16(input, if is64 { 58 } else { 46 }, le)
+    let e_shnum = elf_u16(input, if is64 { 60 } else { 48 }, le)
+    let e_shstrndx = elf_u16(input, if is64 { 62 } else { 50 }, le)
+
+    let nx = false
+    let has_relro = false
+    let bind_now = false
+    let is_pie_flag = false
+    let interp = ""
+    let dyn_off: u64 = 0
+    let dyn_sz: u64 = 0
+    for i in 0..e_phnum {
+        let po = e_phoff + i * e_phentsize
+        if po + e_phentsize > input.len() { break }
+        let p_type = elf_u32(input, po, le)
+        let p_flags = if is64 { elf_u32(input, po + 4, le) } else { elf_u32(input, po + 24, le) }
+        let p_off = if is64 { elf_u64(input, po + 8, le) } else { elf_u32(input, po + 4, le) }
+        let p_filesz = if is64 { elf_u64(input, po + 32, le) } else { elf_u32(input, po + 16, le) }
+        if p_type == 0x6474e551 { nx = (p_flags & 1) == 0 } // PT_GNU_STACK
+        else if p_type == 0x6474e552 { has_relro = true } // PT_GNU_RELRO
+        else if p_type == 3 && p_off + p_filesz <= input.len() { interp = read_cstr(input, p_off) }
+        else if p_type == 2 { dyn_off = p_off; dyn_sz = p_filesz }
+    }
+
+    let dynstr_off: u64 = 0
+    let shstr_off: u64 = 0
+    if e_shstrndx < e_shnum {
+        let so = e_shoff + e_shstrndx * e_shentsize
+        if so + e_shentsize <= input.len() {
+            shstr_off = if is64 { elf_u64(input, so + 24, le) } else { elf_u32(input, so + 16, le) }
+        }
+    }
+    let has_canary = false
+    let dynsyms: Vec<str> = []
+    let symtabs: Vec<str> = []
+    for i in 0..e_shnum {
+        let so = e_shoff + i * e_shentsize
+        if so + e_shentsize > input.len() { break }
+        let s_name_off = elf_u32(input, so, le)
+        let s_type = elf_u32(input, so + 4, le)
+        let s_off = if is64 { elf_u64(input, so + 24, le) } else { elf_u32(input, so + 16, le) }
+        let s_sz = if is64 { elf_u64(input, so + 32, le) } else { elf_u32(input, so + 20, le) }
+        let s_link = if is64 { elf_u32(input, so + 40, le) } else { elf_u32(input, so + 24, le) }
+        let s_entsz = if is64 { elf_u64(input, so + 56, le) } else { elf_u32(input, so + 36, le) }
+        let sname = if shstr_off > 0 && shstr_off + s_name_off < input.len() { read_cstr(input, shstr_off + s_name_off) } else { "" }
+        if sname == ".dynstr" { dynstr_off = s_off }
+        if (sname == ".dynstr" || sname == ".strtab") && s_off + s_sz <= input.len() {
+            let chunk = input[s_off..(s_off + s_sz)]
+            let lim = if chunk.len() > 16 { chunk.len() - 16 } else { 0 }
+            for k in 0..lim {
+                if bytes_at_eq(chunk, k, b"__stack_chk_fail") { has_canary = true; break }
+            }
+        }
+        if s_type == 11 {
+            for s in elf_collect_syms(input, is64, le, e_shoff, e_shentsize, e_shnum, s_off, s_sz, s_link, s_entsz) { dynsyms.push(s.clone()) }
+        } else if s_type == 2 {
+            for s in elf_collect_syms(input, is64, le, e_shoff, e_shentsize, e_shnum, s_off, s_sz, s_link, s_entsz) { symtabs.push(s.clone()) }
+        }
+    }
+
+    let needed: Vec<str> = []
+    if dyn_off > 0 && dyn_off + dyn_sz <= input.len() {
+        let esz: u64 = if is64 { 16 } else { 8 }
+        let dp = dyn_off
+        while dp + esz <= dyn_off + dyn_sz {
+            let tag = if is64 { elf_u64(input, dp, le) } else { elf_u32(input, dp, le) }
+            let val = if is64 { elf_u64(input, dp + 8, le) } else { elf_u32(input, dp + 4, le) }
+            if tag == 0 { break }
+            if tag == 1 && dynstr_off > 0 && dynstr_off + val < input.len() { needed.push(read_cstr(input, dynstr_off + val)) }
+            else if tag == 24 { bind_now = true } // DT_BIND_NOW
+            else if tag == 30 && (val & 8) != 0 { bind_now = true } // DF_BIND_NOW
+            else if tag == 0x6ffffffb && (val & 0x08000000) != 0 { is_pie_flag = true } // DF_1_PIE
+            dp += esz
+        }
+    }
+
+    let type_s = match e_type { 1 => "REL", 2 => "EXEC", 3 => "DYN", 4 => "CORE", _ => "other" }
+    let relro_s = if has_relro && bind_now { "Full" } else if has_relro { "Partial" } else { "None" }
+    let pie_s = if e_type == 3 && (is_pie_flag || !interp.is_empty()) { "Yes" } else if e_type == 3 { "DSO" } else { "No" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("class:    ${if is64 { "ELF64" } else { "ELF32" }} (${if le { "LE" } else { "BE" }})\n")
+    out.push_str("type:     $type_s\n")
+    out.push_str("machine:  ${elf_machine_name(e_machine.to_u16())} ($e_machine)\n")
+    out.push_str("entry:    0x${u64_hex_width(e_entry, if is64 { 16 } else { 8 }, .Lower)}\n")
+    out.push_str("sections: $e_shnum, segments: $e_phnum\n")
+    out.push_str("nx:       ${if nx { "enabled" } else { "disabled" }}\n")
+    out.push_str("pie:      $pie_s\n")
+    out.push_str("relro:    $relro_s\n")
+    out.push_str("canary:   ${if has_canary { "found" } else { "not found" }}\n")
+    if !interp.is_empty() { out.push_str("interp:   $interp\n") }
+    if needed.len() > 0 { out.push_str("needed:   ${std.text.join(needed, ", ")}\n") }
+    if dynsyms.len() > 0 || symtabs.len() > 0 {
+        out.push_str("symbols:  ${dynsyms.len()} (.dynsym), ${symtabs.len()} (.symtab)\n")
+    }
+    if show_syms {
+        if dynsyms.len() > 0 {
+            out.push_str("dynsym:\n")
+            for s in dynsyms { out.push_str("$s\n") }
+        }
+        if symtabs.len() > 0 {
+            out.push_str("symtab:\n")
+            for s in symtabs { out.push_str("$s\n") }
+        }
+    }
+    out.into_vec()
+}
+
+// --- 4. Pure-Blood QR Code Generator (Byte mode, Versions 1..=4, EC Level L, Unicode half-blocks) ---
+priv fn qr_gf_mul(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in.to_u32(); let b = b_in.to_u32(); let p: u32 = 0
+    for _ in 0..8u64 {
+        if (b & 1) != 0 { p ^= a }
+        a <<= 1
+        if (a & 0x100) != 0 { a ^= 0x11d }
+        b >>= 1
+    }
+    p.to_u8()
+}
+
+priv fn qr_rs_ec(data: [u8], ec_len: u64) -> Vec<u8> {
+    let gen: Vec<u8> = [1]
+    let alpha: u8 = 1
+    for _ in 0..ec_len {
+        let next: Vec<u8> = Vec.filled(gen.len() + 1, 0)
+        for j in 0..gen.len() {
+            next[j] ^= gen[j]
+            next[j + 1] ^= qr_gf_mul(gen[j], alpha)
+        }
+        gen = next
+        alpha = qr_gf_mul(alpha, 2)
+    }
+    let rem: Vec<u8> = Vec.filled(ec_len, 0)
+    for i in 0..data.len() {
+        let factor = data[i] ^ rem[0]
+        for j in 0..(ec_len - 1) { rem[j] = rem[j + 1] }
+        rem[ec_len - 1] = 0
+        for j in 0..ec_len { rem[j] ^= qr_gf_mul(gen[j + 1], factor) }
+    }
+    rem
+}
+
+priv fn qr_set_finder(mut mat: [u8], mut used: [bool], sz: u64, r0: u64, c0: u64) {
+    for dr in 0..9u64 {
+        for dc in 0..9u64 {
+            let rr = r0.to_i64() + dr.to_i64() - 1
+            let cc = c0.to_i64() + dc.to_i64() - 1
+            if rr < 0 || cc < 0 || rr >= sz.to_i64() || cc >= sz.to_i64() { continue }
+            let r = rr.to_u64(); let c = cc.to_u64()
+            used[r * sz + c] = true
+            let in_box = dr >= 1 && dr <= 7 && dc >= 1 && dc <= 7
+            let dark = in_box && (dr == 1 || dr == 7 || dc == 1 || dc == 7 || (dr >= 3 && dr <= 5 && dc >= 3 && dc <= 5))
+            mat[r * sz + c] = if dark { 1 } else { 0 }
+        }
+    }
+}
+
+priv fn qr_set_align(mut mat: [u8], mut used: [bool], sz: u64, cr: u64, cc: u64) {
+    for dr in 0..5u64 {
+        for dc in 0..5u64 {
+            let r = cr + dr - 2; let c = cc + dc - 2
+            used[r * sz + c] = true
+            let dark = dr == 0 || dr == 4 || dc == 0 || dc == 4 || (dr == 2 && dc == 2)
+            mat[r * sz + c] = if dark { 1 } else { 0 }
+        }
+    }
+}
+
+/// Generates a compact QR code (Byte mode, versions 1..=4, EC level L) rendered with Unicode half-blocks.
+pub fn run_qr(input: [u8], ascii_mode: bool) -> Vec<u8> fails { ChefError } {
+    let n = input.len()
+    // Versions 1..=4 EC-L total codewords: (data_cw, ec_cw, size, align_center)
+    let (ver, data_cw, ec_cw, sz, align_c): (u64, u64, u64, u64, u64) = if n <= 17 { (1, 19, 7, 21, 0) }
+        else if n <= 32 { (2, 34, 10, 25, 18) }
+        else if n <= 53 { (3, 55, 15, 29, 22) }
+        else if n <= 78 { (4, 80, 20, 33, 26) }
+        else { fail usage_err("qr supports up to 78 bytes (versions 1..=4, EC-L)") }
+    let _ = ver
+
+    // Build bit stream: 0100 (byte mode) + 8-bit length + bytes + terminator + pad 0xEC/0x11
+    let bits: Vec<u8> = [0, 1, 0, 0]
+    for i in 0..8u64 { bits.push(((n >> (7 - i)) & 1).to_u8()) }
+    for b in input {
+        for i in 0..8u64 { bits.push(((b.to_u64() >> (7 - i)) & 1u64).to_u8()) }
+    }
+    let max_bits = data_cw * 8
+    let term = std.num.min(4, max_bits - bits.len())
+    for _ in 0..term { bits.push(0) }
+    while bits.len() % 8 != 0 { bits.push(0) }
+    let data_bytes: Vec<u8> = Vec.with_capacity(data_cw)
+    let bi: u64 = 0
+    while bi < bits.len() {
+        let byte: u8 = 0
+        for k in 0..8u64 { byte = (byte << 1) | bits[bi + k] }
+        data_bytes.push(byte); bi += 8
+    }
+    let pad_toggle = true
+    while data_bytes.len() < data_cw {
+        data_bytes.push(if pad_toggle { 0xec } else { 0x11 })
+        pad_toggle = !pad_toggle
+    }
+    let ec = qr_rs_ec(data_bytes, ec_cw)
+    let stream: Vec<u8> = Vec.with_capacity(data_cw + ec_cw)
+    for x in data_bytes { stream.push(x) }
+    for x in ec { stream.push(x) }
+
+    let mat: Vec<u8> = Vec.filled(sz * sz, 0)
+    let used: Vec<bool> = Vec.filled(sz * sz, false)
+    qr_set_finder(mut mat, mut used, sz, 0, 0)
+    qr_set_finder(mut mat, mut used, sz, 0, sz - 7)
+    qr_set_finder(mut mat, mut used, sz, sz - 7, 0)
+    if align_c > 0 { qr_set_align(mut mat, mut used, sz, align_c, align_c) }
+    for i in 8..(sz - 8) {
+        let dark: u8 = if (i & 1) == 0 { 1 } else { 0 }
+        mat[6 * sz + i] = dark; used[6 * sz + i] = true
+        mat[i * sz + 6] = dark; used[i * sz + 6] = true
+    }
+    mat[(4 * ver + 9) * sz + 8] = 1; used[(4 * ver + 9) * sz + 8] = true
+    // Reserve format info cells
+    for i in 0..9u64 { used[8 * sz + i] = true; used[i * sz + 8] = true }
+    for i in 0..8u64 { used[8 * sz + (sz - 1 - i)] = true }
+    for i in 0..7u64 { used[(sz - 1 - i) * sz + 8] = true }
+
+    // Zig-zag data placement + mask 0 ((r + c) % 2 == 0)
+    let total_bits = stream.len() * 8
+    let bidx: u64 = 0
+    let col = sz - 1
+    let up = true
+    while col > 0 {
+        if col == 6 { col -= 1 }
+        for step in 0..sz {
+            let r = if up { sz - 1 - step } else { step }
+            for dc in 0..2u64 {
+                let c = col - dc
+                let idx = r * sz + c
+                if used[idx] { continue }
+                let bit: u8 = if bidx < total_bits {
+                    let v = ((stream[bidx / 8].to_u64() >> (7 - (bidx % 8))) & 1u64).to_u8()
+                    bidx += 1
+                    v
+                } else { 0 }
+                let masked = if ((r + c) & 1) == 0 { bit ^ 1 } else { bit }
+                mat[idx] = masked
+            }
+        }
+        if col < 2 { break }
+        col -= 2
+        up = !up
+    }
+
+    // Format info for EC Level L (01) + Mask 0 (000) XOR 101010000010010 = 0x77c4 (15 bits MSB-first)
+    let fmt: u64 = 0x77c4
+    let r_coords: [u64; 15] = [8,8,8,8,8,8,8,8,7,5,4,3,2,1,0]
+    let c_coords: [u64; 15] = [0,1,2,3,4,5,7,8,8,8,8,8,8,8,8]
+    for i in 0..15u64 {
+        let bit = ((fmt >> (14 - i)) & 1).to_u8()
+        mat[r_coords[i] * sz + c_coords[i]] = bit
+        if i < 7 { mat[(sz - 1 - i) * sz + 8] = bit }
+        else { mat[8 * sz + (sz - 15 + i)] = bit }
+    }
+
+    // Render with quiet zone (2 modules)
+    let pad: u64 = 2
+    let full = sz + pad * 2
+    let out = std.bytes.Bytes.new()
+    if ascii_mode {
+        for r in 0..full {
+            for c in 0..full {
+                let dark = r >= pad && r < pad + sz && c >= pad && c < pad + sz && mat[(r - pad) * sz + (c - pad)] == 1
+                out.push_str(if dark { "##" } else { "  " })
+            }
+            out.push_byte('\n')
+        }
+    } else {
+        let r: u64 = 0
+        while r < full {
+            for c in 0..full {
+                let top = r >= pad && r < pad + sz && c >= pad && c < pad + sz && mat[(r - pad) * sz + (c - pad)] == 1
+                let bot = (r + 1) >= pad && (r + 1) < pad + sz && c >= pad && c < pad + sz && mat[(r + 1 - pad) * sz + (c - pad)] == 1
+                if top && bot { out.push_str("\u{2588}") }
+                else if top { out.push_str("\u{2580}") }
+                else if bot { out.push_str("\u{2584}") }
+                else { out.push_byte(' ') }
+            }
+            out.push_byte('\n')
+            r += 2
+        }
+    }
+    out.into_vec()
+}

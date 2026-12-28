@@ -51,8 +51,10 @@ bandage.toml          Bandage static analyzer configuration (unused code, deps, 
 src/
   main.blood          CLI entry point and file/stdio I/O
   cli.blood           Flag parser, alias mapping, and help text
+  cli_p2.blood        P2 CLI parser and help summary
+  cli_p3.blood        P3 / extra-parity CLI parser and help summary
   error.blood         ChefError and shared key/number/JSON helpers
-  recipe.blood        Pipeline tokenizer and executor
+  recipe.blood        Pipeline tokenizer, exec cache, and executor
   ops/
     hex.blood         Hex encode/decode
     base64.blood      Base64 encode/decode
@@ -92,6 +94,10 @@ src/
     p1_crypto_ext.blood TEA, XTEA, XXTEA, XSalsa20, Flask session decode
     p1_aes_modes.blood AES-128/192/256 ECB, CBC, CTR, and RFC 3394 Key Wrap/Unwrap
     p1_gf_tables.blood Precomputed GF(2^8) (AES/Whirlpool) and Bzip2 CRC-32 lookup tables
+    p2_cipher_tables.blood Precomputed DES S/P, PRESENT S/P, and Twofish MDS lookup tables
+    p2_streebog_tables.blood Precomputed Streebog (RFC 6986) fused S+P+L lookup table
+    p3_utils.blood    Line/text utils, LCS diff, filter, sort, table, wrap, syntax-hl, and jq
+    p3_forensics.blood YARA-lite matcher, binary/XML plist viewer, ELF32/64 security info, and QR code generator
     p1_hashes.blood   Keccak-256, MD4, NT Hash, RIPEMD-160, MurmurHash3, Luhn, TCP/IP & XOR checksum, bcrypt parse
     p1_net.blood      HTTP strip/dechunk, Eth/IPv4/TCP/UDP/TLS/JA3, MAC, NetBIOS, UA, IP grouping
     p1_pki_ext.blood  OID hex, X.509 bundle, SPKI pubkey, SSH key, CSR, dates/delta
@@ -188,6 +194,13 @@ All CyberChef P2 operations are implemented in pure Blood (see `bloodchef -h` fo
 - **KDFs & Public Key:** `bcrypt`/`bcrypt-cmp`, `scrypt`, `argon2`/`argon2-cmp`, `ecdsa-sig`, `pgp-key`, `pub-from-priv`, `rsa-keygen`, `rsa`, `ecdsa-keygen`
 - **Networking, Compression & Hashes:** `hassh`/`hassh-s`, `ja3s`, `ja4s`, `lzma-enc`, `lzstring-enc`, `crc`, `fletcher8`/`16`/`32`/`64`, `checksums`, `parity`, `cmac`, `ascon-hash`/`ascon-mac`, `hmac-ext`, `sha224`, `sha512-224`, `sha512-256`, `md2`, `sha0`, `has160`, `sm3`, `streebog`/`gost-hash`, `whirlpool`, `snefru128`/`256`, `md6`, `lmhash`, `ctph`/`ctph-cmp`
 
+## P3 & Extra Parity Operations
+
+- **Utils:** `add-ln` (`--start`, `--sep`, `--width`), `rm-ln`, `rm-ws` (`--spaces`, `--tabs`, `--cr`, `--lf`), `diff` (`--other` or `\n---\n`), `filter` (`--regex`, `--invert`, `--icase`, `--literal`; `-v` inside recipes), `head` (`-n`, `--bytes`), `tail` (`-n`, `--bytes`), `sort` (`--rev`, `--num`, `--icase`), `split` (`-d`, `--join`), `uniq` (`--count`, `--icase`), `shuffle`, `sleep` (`--ms`, capped at 10 s), `lower`, `upper`, `to-table` (`-d`), `wrap` (`-w`)
+- **Code & JSON:** `syntax-hl` (ANSI terminal syntax highlighting), `jq` (pretty-print, `.foo`/`$.foo` JPath, or JSONata expression)
+- **Forensics & RE:** `yara` (`--rule TEXT`, `--json`; YARA-lite text/nocase, hex `??`, regex, parenthesized `and`/`or`/`not` & `all/any/N of ($a*|them)` conditions), `plist` (Apple `bplist00` binary plist & XML plist), `elf-info` (`--syms`; ELF32/64 `NX`, `PIE`, `RELRO`, canary, `INTERP`, `DT_NEEDED`, `.dynsym`/`.symtab`), `qr` (`--ascii`; Byte mode, versions 1–4, EC-L, Unicode half-blocks)
+- **Compression update:** `xpress` now supports both plain LZ77 and Windows LZ77+Huffman (`xpress --huff [--size N]` / `xpress-huff`, MS-XCA §2.2)
+
 ## Examples
 
 ```sh
@@ -214,6 +227,18 @@ All CyberChef P2 operations are implemented in pure Blood (see `bloodchef -h` fo
 ./bloodchef "bin -d | html -d" -i "00100110 01101100 01110100 00111011"
 ./bloodchef time -i "133444736000000000"
 ```
+
+## Benchmarks vs CyberChef `11.7.0`
+
+Measured on macOS 26.4.1 (Apple Silicon `arm64`), Blood `0.0.25` release binary vs CyberChef `11.7.0` running warm in-process on Node `v24.22.3` (`1` warmup + `5` timed runs, median reported; `13/13` outputs verified identical). Every BloodChef timing **includes ~2.63 ms fresh CLI process spawn + file I/O**.
+
+![BloodChef vs CyberChef 11.7.0 End-to-End Latency](docs/benchmarks/bloodchef-vs-cyberchef.png)
+
+![BloodChef Speedup & Startup Summary](docs/benchmarks/bloodchef-startup-and-speedup.png)
+
+- **Cold start:** BloodChef CLI **`2.63 ms`** vs CyberChef `import("cyberchef")` **`1,370.3 ms`** (**`521×` faster**).
+- **Highlights:** `To Hex (1 MiB)` `30.8×`, `SHA-256 (1 MiB)` `20.4×`, `Gzip Compress (1 MiB)` `18.8×`, `To Base64 (1 MiB)` `13.1×`, `From Base64 (1.33 MiB)` `11.9×`, `Entropy (1 MiB)` `9.31×`, `XOR Brute Force (8 KiB)` `8.08×`, `DES-CBC (256 KiB)` `1.10×` (vs `node-forge`), `PBKDF2-SHA256 (200k iters)` `1.02×` (vs Node OpenSSL C++ `pbkdf2Sync`).
+- **Pure-Blood microbenchmarks (incl. startup):** `Streebog-512 (1 MiB)` `9.77 ms`, `Streebog-256 (1 MiB)` `9.74 ms`, `Fork + regex replace (5,000 lines)` `3.29 ms`, `ROT --all --byte (1 MiB)` `2.68 ms`.
 
 ## Test & Rebuild
 

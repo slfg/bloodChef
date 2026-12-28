@@ -307,28 +307,39 @@ pub fn run_cetacean(input: [u8], decode: bool) -> Vec<u8> fails { ChefError } {
     out.into_vec()
 }
 
-// --- 10. ROT8000 (exact CyberChef BMP rotation ranges) ---
-priv fn rot8000_is_valid(cp: u32) -> bool {
-    (cp >= 33 && cp < 127) || (cp >= 161 && cp < 5760) || (cp >= 5761 && cp < 8192) ||
-    (cp >= 8203 && cp < 8232) || (cp >= 8234 && cp < 8239) || (cp >= 8240 && cp < 8287) ||
-    (cp >= 8288 && cp < 12288) || (cp >= 12289 && cp < 55296) || (cp >= 57344 && cp < 65536)
+// --- 10. ROT8000 (exact CyberChef BMP rotation ranges, O(1) rank/unrank, zero allocation) ---
+priv fn rot8000_rank(cp: u32) -> i64 {
+    if cp >= 33 && cp < 127 { (cp - 33).to_i64() }
+    else if cp >= 161 && cp < 5760 { 94 + (cp - 161).to_i64() }
+    else if cp >= 5761 && cp < 8192 { 5693 + (cp - 5761).to_i64() }
+    else if cp >= 8203 && cp < 8232 { 8124 + (cp - 8203).to_i64() }
+    else if cp >= 8234 && cp < 8239 { 8153 + (cp - 8234).to_i64() }
+    else if cp >= 8240 && cp < 8287 { 8158 + (cp - 8240).to_i64() }
+    else if cp >= 8288 && cp < 12288 { 8205 + (cp - 8288).to_i64() }
+    else if cp >= 12289 && cp < 55296 { 12205 + (cp - 12289).to_i64() }
+    else if cp >= 57344 && cp < 65536 { 55212 + (cp - 57344).to_i64() }
+    else { -1 }
+}
+
+priv fn rot8000_unrank(idx: u32) -> u32 {
+    if idx < 94 { 33 + idx }
+    else if idx < 5693 { 161 + (idx - 94) }
+    else if idx < 8124 { 5761 + (idx - 5693) }
+    else if idx < 8153 { 8203 + (idx - 8124) }
+    else if idx < 8158 { 8234 + (idx - 8153) }
+    else if idx < 8205 { 8240 + (idx - 8158) }
+    else if idx < 12205 { 8288 + (idx - 8205) }
+    else if idx < 55212 { 12289 + (idx - 12205) }
+    else { 57344 + (idx - 55212) }
 }
 
 pub fn run_rot8000(input: [u8]) -> Vec<u8> fails { ChefError } {
     let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("rot8000 expects UTF-8") }
-    let valid: Vec<u32> = Vec.with_capacity(64000)
-    for i in 0..65536u32 {
-        if rot8000_is_valid(i) { valid.push(i) }
-    }
-    let half = valid.len() / 2
-    let idx_map: Map<u32, u32> = Map.new()
-    for i in 0..valid.len() {
-        idx_map.insert(valid[i], valid[(i + half) % (half * 2)])
-    }
     let out = std.bytes.Bytes.with_capacity(s.len())
     for cp in s.chars() {
         let cu = cp.to_u64().to_u32()
-        let mapped: u32 = idx_map.lookup(cu) ?? cu
+        let rk = rot8000_rank(cu)
+        let mapped: u32 = if rk >= 0 { rot8000_unrank(((rk + 31702) % 63404).to_u32()) } else { cu }
         let _ok = push_utf8(mut out, mapped)
     }
     out.into_vec()

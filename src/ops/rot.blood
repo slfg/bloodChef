@@ -65,19 +65,13 @@ priv fn apply_rot_once(input: [u8], mode: RotMode, raw_shift: i64) -> Vec<u8> {
     out.into_vec()
 }
 
-priv fn preview_rot(data: [u8]) -> str {
-    let lim: u64 = if data.len() > 100 { 100 } else { data.len() }
-    let out = std.bytes.Bytes.with_capacity(lim + 4)
-    for i in 0..lim {
-        let b = data[i]
-        if b >= 32 && b <= 126 {
-            out.push_byte(b)
-        } else {
-            out.push_byte('.')
-        }
+priv fn rot_byte(b: u8, mode: RotMode, raw_shift: i64) -> u8 {
+    match mode {
+        .Alpha => rot_alpha_byte(b, norm_mod(raw_shift, 26)),
+        .ByteAdd => b.wrapping_add(norm_mod(raw_shift, 256).to_u8()),
+        .Rol => b.rotate_left(norm_mod(raw_shift, 8).to_u8()),
+        .Ror => b.rotate_right(norm_mod(raw_shift, 8).to_u8()),
     }
-    if data.len() > lim { out.push_str("...") }
-    out.into_str_lossy()
 }
 
 /// ROT/Caesar cipher, byte ADD/SUB mod 256, and per-byte bit rotate (ROL/ROR).
@@ -88,10 +82,18 @@ pub fn run_rot(input: [u8], opts: RotOptions) -> Vec<u8> {
             .ByteAdd => 256,
             .Rol | .Ror => 8,
         }
-        let out = std.bytes.Bytes.new()
+        let lim: u64 = if input.len() > 100 { 100 } else { input.len() }
+        let out = std.bytes.Bytes.with_capacity(count * (lim + 12))
         for n in 0..count {
-            let dec = apply_rot_once(input, opts.mode, n.to_i64())
-            out.push_str("$n\t${preview_rot(dec)}\n")
+            out.push_u64(n)
+            out.push_byte('\t')
+            let ni = n.to_i64()
+            for i in 0..lim {
+                let db = rot_byte(input[i], opts.mode, ni)
+                out.push_byte(if db >= 32 && db <= 126 { db } else { '.' })
+            }
+            if input.len() > lim { out.push_str("...") }
+            out.push_byte('\n')
         }
         return out.into_vec()
     }

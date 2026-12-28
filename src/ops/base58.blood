@@ -23,15 +23,6 @@ priv fn b58_alphabet(kind: Base58Alphabet) -> str {
     }
 }
 
-priv fn b58_index(alpha: str, b: u8) -> Option<u8> {
-    for i in 0..58u64 {
-        if alpha.byte(i) == b {
-            return .Some(i.to_u8())
-        }
-    }
-    .None
-}
-
 priv fn double_sha256(data: [u8]) -> [u8; 32] {
     let first = std.crypto.sha256(data)
     std.crypto.sha256(first)
@@ -86,9 +77,11 @@ priv fn b58_decode_raw(input: [u8], kind: Base58Alphabet, strict: bool) -> Vec<u
         zeros += 1
     }
 
+    let rev_tbl = build_rev_alpha(alpha)
     let in_digits: Vec<u8> = Vec.with_capacity(view.len() - zeros)
     for i in zeros..view.len() {
-        let .Some(val) = b58_index(alpha, view[i]) else {
+        let val = rev_tbl[view[i].to_u64()]
+        if val == 0xffu8 {
             fail chef_err("invalid base58 character at byte $i")
         }
         in_digits.push(val)

@@ -28,7 +28,8 @@ priv fn p2_first_pos(args: [str]) -> str {
            a == "--rounds" || a == "--eff-bits" || a == "--mod" || a == "--exp" || a == "--other" ||
            a == "--regex" || a == "--group" || a == "--char" || a == "--alg" || a == "--variant" ||
            a == "--mem" || a == "--iter" || a == "--par" || a == "--n" || a == "--r" || a == "--delim" ||
-           a == "--level" || a == "--chars" {
+           a == "--level" || a == "--chars" || a == "-d" || a == "--join" || a == "--ms" || a == "--rule" ||
+           a == "--start" || a == "--width" || a == "-w" || a == "-n" {
             i += 2
             continue
         }
@@ -266,6 +267,6 @@ pub fn parse_p2_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "ctph" => .Ssdeep,
         "ctph-cmp" => .SsdeepCmp { other: p2_get_val(args, "", "--other") ?? "" },
 
-        _ => fail usage_err("unknown operation '$raw_name' (see: bloodchef -h)"),
+        _ => parse_p3_op(raw_name, args)?,
     }
 }

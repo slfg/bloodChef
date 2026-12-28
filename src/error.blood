@@ -260,3 +260,15 @@ pub fn ascon_pad_last_u64(input: [u8], p: u64) -> u64 {
     for i in 0..rem { last |= input[p + i].to_u64() << (56 - i * 8) }
     last | (0x80u64 << (56 - rem * 8))
 }
+
+/// Builds a 256-entry reverse alphabet lookup table (0xff = absent).
+pub fn build_rev_alpha(alpha: str) -> [u8; 256] {
+    let tbl: [u8; 256] = [0xffu8; 256]
+    for i in 0..alpha.len() {
+        let b = alpha.byte(i).to_u64()
+        if tbl[b] == 0xffu8 {
+            tbl[b] = i.to_u8()
+        }
+    }
+    tbl
+}

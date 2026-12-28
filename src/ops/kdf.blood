@@ -30,71 +30,6 @@ pub struct KdfOptions {
     pub json: bool = false
 }
 
-priv fn hmac_for_algo(algo: KdfAlgo, key: [u8], msg: [u8]) -> Vec<u8> fails { ChefError } {
-    match algo {
-        .Sha1 => {
-            let h = std.crypto.hmac_sha1(key, msg)
-            let v: Vec<u8> = Vec.with_capacity(20)
-            for i in 0..20u64 { v.push(h[i]) }
-            v
-        }
-        .Sha256 => {
-            let h = std.crypto.hmac_sha256(key, msg)
-            let v: Vec<u8> = Vec.with_capacity(32)
-            for i in 0..32u64 { v.push(h[i]) }
-            v
-        }
-        .Sha384 => {
-            let h = std.crypto.hmac_sha384(key, msg)
-            let v: Vec<u8> = Vec.with_capacity(48)
-            for i in 0..48u64 { v.push(h[i]) }
-            v
-        }
-        .Sha512 => {
-            let h = std.crypto.hmac_sha512(key, msg)
-            let v: Vec<u8> = Vec.with_capacity(64)
-            for i in 0..64u64 { v.push(h[i]) }
-            v
-        }
-        .Md5 => fail usage_err("MD5 is not supported for PBKDF2/HKDF"),
-    }
-}
-
-priv fn hash_for_evp(algo: KdfAlgo, data: [u8]) -> Vec<u8> {
-    match algo {
-        .Md5 => {
-            let h = std.crypto.md5(data)
-            let v: Vec<u8> = Vec.with_capacity(16)
-            for i in 0..16u64 { v.push(h[i]) }
-            v
-        }
-        .Sha1 => {
-            let h = std.crypto.sha1(data)
-            let v: Vec<u8> = Vec.with_capacity(20)
-            for i in 0..20u64 { v.push(h[i]) }
-            v
-        }
-        .Sha256 => {
-            let h = std.crypto.sha256(data)
-            let v: Vec<u8> = Vec.with_capacity(32)
-            for i in 0..32u64 { v.push(h[i]) }
-            v
-        }
-        .Sha384 => {
-            let h = std.crypto.sha384(data)
-            let v: Vec<u8> = Vec.with_capacity(48)
-            for i in 0..48u64 { v.push(h[i]) }
-            v
-        }
-        .Sha512 => {
-            let h = std.crypto.sha512(data)
-            let v: Vec<u8> = Vec.with_capacity(64)
-            for i in 0..64u64 { v.push(h[i]) }
-            v
-        }
-    }
-}
-
 priv fn pbkdf2_derive(password: [u8], salt: [u8], iterations: u64, dk_len: u64, algo: KdfAlgo) -> Vec<u8> fails { ChefError } {
     if iterations == 0 {
         fail usage_err("pbkdf2 iterations must be >= 1")
@@ -111,22 +46,69 @@ priv fn pbkdf2_derive(password: [u8], salt: [u8], iterations: u64, dk_len: u64, 
     }
     let blocks = (dk_len + hlen - 1) / hlen
     let dk = std.bytes.Bytes.with_capacity(dk_len + hlen)
+    // Reuse a single salt+counter buffer across blocks and fixed stack arrays per iteration.
+    let init_buf: Vec<u8> = Vec.with_capacity(salt.len() + 4)
+    for i in 0..salt.len() { init_buf.push(salt[i]) }
+    init_buf.push(0); init_buf.push(0); init_buf.push(0); init_buf.push(0)
+    let sl = salt.len()
     for b in 1..(blocks + 1) {
-        let init = std.bytes.Bytes.with_capacity(salt.len() + 4)
-        init.push_bytes(salt)
-        init.push_u32_be(b.to_u32())
-        let u = hmac_for_algo(algo, password, init)?
-        let t = u.clone()
-        for _ in 1..iterations {
-            u = hmac_for_algo(algo, password, u)?
-            for j in 0..hlen {
-                t[j] = t[j] ^ u[j]
+        let bv = b.to_u32()
+        init_buf[sl] = ((bv >> 24) & 0xff).to_u8()
+        init_buf[sl + 1] = ((bv >> 16) & 0xff).to_u8()
+        init_buf[sl + 2] = ((bv >> 8) & 0xff).to_u8()
+        init_buf[sl + 3] = (bv & 0xff).to_u8()
+        match algo {
+            .Sha1 => {
+                let u = std.crypto.hmac_sha1(password, init_buf)
+                let t = u
+                for _ in 1..iterations {
+                    u = std.crypto.hmac_sha1(password, u)
+                    for j in 0..20u64 { t[j] ^= u[j] }
+                }
+                dk.push_bytes(t)
             }
+            .Sha256 => {
+                let u = std.crypto.hmac_sha256(password, init_buf)
+                let t = u
+                for _ in 1..iterations {
+                    u = std.crypto.hmac_sha256(password, u)
+                    for j in 0..32u64 { t[j] ^= u[j] }
+                }
+                dk.push_bytes(t)
+            }
+            .Sha384 => {
+                let u = std.crypto.hmac_sha384(password, init_buf)
+                let t = u
+                for _ in 1..iterations {
+                    u = std.crypto.hmac_sha384(password, u)
+                    for j in 0..48u64 { t[j] ^= u[j] }
+                }
+                dk.push_bytes(t)
+            }
+            .Sha512 => {
+                let u = std.crypto.hmac_sha512(password, init_buf)
+                let t = u
+                for _ in 1..iterations {
+                    u = std.crypto.hmac_sha512(password, u)
+                    for j in 0..64u64 { t[j] ^= u[j] }
+                }
+                dk.push_bytes(t)
+            }
+            .Md5 => fail usage_err("MD5 is not supported for PBKDF2"),
         }
-        dk.push_bytes(t)
     }
     let full = dk.into_vec()
     full.slice(0, dk_len)
+}
+
+priv fn evp_hash_into(algo: KdfAlgo, data: [u8], mut buf: [u8; 64]) -> u64 {
+    match algo {
+        .Md5 => { let h = std.crypto.md5(data); for i in 0..16u64 { buf[i] = h[i] }; 16 }
+        .Sha1 => { let h = std.crypto.sha1(data); for i in 0..20u64 { buf[i] = h[i] }; 20 }
+        .Sha256 => { let h = std.crypto.sha256(data); for i in 0..32u64 { buf[i] = h[i] }; 32 }
+        .Sha384 => { let h = std.crypto.sha384(data); for i in 0..48u64 { buf[i] = h[i] }; 48 }
+        .Sha512 => { let h = std.crypto.sha512(data); for i in 0..64u64 { buf[i] = h[i] }; 64 }
+    }
 }
 
 priv fn decode_opt_bytes(raw: str, fmt: KeyFormat, label: str) -> Vec<u8> fails { ChefError } {
@@ -184,18 +166,23 @@ pub fn run_kdf(input: [u8], opts: KdfOptions) -> Vec<u8> fails { ChefError } {
             }
             let total = opts.out_len + opts.iv_len
             let derived = std.bytes.Bytes.with_capacity(total + 64)
-            let prev: Vec<u8> = []
+            let prev: [u8; 64] = [0; 64]
+            let prev_len: u64 = 0
+            let d: [u8; 64] = [0; 64]
             while derived.len() < total {
-                let block = std.bytes.Bytes.new()
-                if prev.len() > 0 { block.push_bytes(prev) }
+                let block = std.bytes.Bytes.with_capacity(prev_len + input.len() + eff_salt.len())
+                if prev_len > 0 { block.push_bytes(prev[0..prev_len]) }
                 block.push_bytes(input)
                 if eff_salt.len() > 0 { block.push_bytes(eff_salt) }
-                let d = hash_for_evp(eff_algo, block)
+                let dlen = evp_hash_into(eff_algo, block, mut d)
                 for _ in 1..opts.iterations {
-                    d = hash_for_evp(eff_algo, d)
+                    let next_d: [u8; 64] = [0; 64]
+                    dlen = evp_hash_into(eff_algo, d[0..dlen], mut next_d)
+                    for j in 0..dlen { d[j] = next_d[j] }
                 }
-                derived.push_bytes(d)
-                prev = d
+                derived.push_bytes(d[0..dlen])
+                for j in 0..dlen { prev[j] = d[j] }
+                prev_len = dlen
             }
             let full = derived.into_vec()
             let key = full[0..opts.out_len]

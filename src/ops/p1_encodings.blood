@@ -23,13 +23,6 @@ pub struct HexContentOptions { pub decode: bool = false, pub all: bool = false }
 pub struct FloatOptions { pub decode: bool = false, pub f64_mode: bool = false, pub little_endian: bool = false }
 pub struct TextEncOptions { pub decode: bool = false, pub encoding: str = "utf8", pub brute: bool = false }
 
-priv fn str_idx(s: str, b: u8) -> Option<u64> {
-    for i in 0..s.len() {
-        if s.byte(i) == b { return .Some(i) }
-    }
-    .None
-}
-
 /// RFC 9285 Base45 encode/decode (QR payloads, EU DCC).
 pub fn run_b45(input: [u8], opts: B45Options) -> Vec<u8> fails { ChefError } {
     if !opts.decode {
@@ -65,13 +58,19 @@ pub fn run_b45(input: [u8], opts: B45Options) -> Vec<u8> fails { ChefError } {
     if view.len() % 3 == 1 {
         fail chef_err("invalid base45 length (${view.len()} mod 3 == 1)")
     }
+    let rev45 = build_rev_alpha(B45_ALPHA)
     let out = std.bytes.Bytes.with_capacity(view.len() * 2 / 3 + 1)
     let i: u64 = 0
     while i < view.len() {
-        let .Some(c) = str_idx(B45_ALPHA, view[i]) else { fail chef_err("invalid base45 char at byte $i") }
-        let .Some(d) = str_idx(B45_ALPHA, view[i + 1]) else { fail chef_err("invalid base45 char at byte ${i + 1}") }
+        let c_raw = rev45[view[i].to_u64()]
+        if c_raw == 0xffu8 { fail chef_err("invalid base45 char at byte $i") }
+        let d_raw = rev45[view[i + 1].to_u64()]
+        if d_raw == 0xffu8 { fail chef_err("invalid base45 char at byte ${i + 1}") }
+        let c = c_raw.to_u64(); let d = d_raw.to_u64()
         if i + 2 < view.len() {
-            let .Some(e) = str_idx(B45_ALPHA, view[i + 2]) else { fail chef_err("invalid base45 char at byte ${i + 2}") }
+            let e_raw = rev45[view[i + 2].to_u64()]
+            if e_raw == 0xffu8 { fail chef_err("invalid base45 char at byte ${i + 2}") }
+            let e = e_raw.to_u64()
             let x = c + d * 45 + e * 45 * 45
             if x > 65535 { fail chef_err("base45 tuple overflows u16 at byte $i") }
             out.push_byte((x >> 8).to_u8())
@@ -105,10 +104,12 @@ pub fn run_b62(input: [u8], opts: B62Options) -> Vec<u8> fails { ChefError } {
     if view.len() == 0 { return [] }
     let zeros: u64 = 0
     while zeros < view.len() && view[zeros] == '0' { zeros += 1 }
-    let d: Vec<u8> = []
+    let rev62 = build_rev_alpha(B62_ALPHA)
+    let d: Vec<u8> = Vec.with_capacity(view.len() - zeros)
     for i in zeros..view.len() {
-        let .Some(v) = str_idx(B62_ALPHA, view[i]) else { fail chef_err("invalid base62 char at byte $i") }
-        d.push(v.to_u8())
+        let v = rev62[view[i].to_u64()]
+        if v == 0xffu8 { fail chef_err("invalid base62 char at byte $i") }
+        d.push(v)
     }
     let out = std.bytes.Bytes.with_capacity(zeros + d.len())
     for _ in 0..zeros { out.push_byte(0) }
@@ -275,10 +276,12 @@ pub fn run_bech32(input: [u8], opts: Bech32Options) -> Vec<u8> fails { ChefError
     let .Some(pos) = sep else { fail chef_err("bech32 missing separator '1'") }
     if pos == 0 || pos + 7 > s.len() { fail chef_err("invalid bech32 HRP or checksum length") }
     let hrp = s[0..pos].clone()
-    let data5: Vec<u8> = []
+    let rev_b32 = build_rev_alpha(BECH32_ALPHA)
+    let data5: Vec<u8> = Vec.with_capacity(s.len() - pos - 1)
     for i in (pos + 1)..s.len() {
-        let .Some(v) = str_idx(BECH32_ALPHA, s.byte(i)) else { fail chef_err("invalid bech32 char at byte $i") }
-        data5.push(v.to_u8())
+        let v = rev_b32[s.byte(i).to_u64()]
+        if v == 0xffu8 { fail chef_err("invalid bech32 char at byte $i") }
+        data5.push(v)
     }
     let check_in = bech32_hrp_expand(hrp)
     for i in 0..data5.len() { check_in.push(data5[i]) }
