@@ -43,8 +43,7 @@ priv fn extract_letters(input: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn col_ioc(letters: [u8], offset: u64, stride: u64) -> f64 {
-    let counts: [u64; 26] = [0; 26]
+priv fn count_col_letters(letters: [u8], offset: u64, stride: u64, mut counts: [u64; 26]) -> u64 {
     let n: u64 = 0
     let i = offset
     while i < letters.len() {
@@ -52,6 +51,12 @@ priv fn col_ioc(letters: [u8], offset: u64, stride: u64) -> f64 {
         n += 1
         i += stride
     }
+    n
+}
+
+priv fn col_ioc(letters: [u8], offset: u64, stride: u64) -> f64 {
+    let counts: [u64; 26] = [0; 26]
+    let n = count_col_letters(letters, offset, stride, mut counts)
     if n < 2 {
         return 0.0
     }
@@ -64,26 +69,9 @@ priv fn col_ioc(letters: [u8], offset: u64, stride: u64) -> f64 {
     num.to_f64() / (n * (n - 1)).to_f64()
 }
 
-priv fn english_freq(idx: u64) -> f64 {
-    match idx {
-        0 => 0.08167, 1 => 0.01492, 2 => 0.02782, 3 => 0.04253, 4 => 0.12702,
-        5 => 0.02228, 6 => 0.02015, 7 => 0.06094, 8 => 0.06966, 9 => 0.00153,
-        10 => 0.00772, 11 => 0.04025, 12 => 0.02406, 13 => 0.06749, 14 => 0.07507,
-        15 => 0.01929, 16 => 0.00095, 17 => 0.05987, 18 => 0.06327, 19 => 0.09056,
-        20 => 0.02758, 21 => 0.00978, 22 => 0.02360, 23 => 0.00150, 24 => 0.01974,
-        _ => 0.00074,
-    }
-}
-
 priv fn best_vig_shift(letters: [u8], offset: u64, stride: u64) -> u8 {
     let counts: [u64; 26] = [0; 26]
-    let n: u64 = 0
-    let i = offset
-    while i < letters.len() {
-        counts[letters[i].to_u64()] += 1
-        n += 1
-        i += stride
-    }
+    let n = count_col_letters(letters, offset, stride, mut counts)
     if n == 0 {
         return 0
     }
@@ -92,7 +80,7 @@ priv fn best_vig_shift(letters: [u8], offset: u64, stride: u64) -> u8 {
     for k in 0..26u64 {
         let dot: f64 = 0.0
         for p in 0..26u64 {
-            dot += counts[(p + k) % 26].to_f64() * english_freq(p)
+            dot += counts[(p + k) % 26].to_f64() * english_letter_freq(p)
         }
         if dot > best_dot {
             best_dot = dot
@@ -135,7 +123,7 @@ pub fn run_vigenere(input: [u8], opts: VigenereOptions) -> Vec<u8> fails { ChefE
             avg_ioc /= klen.to_f64()
             let chi: f64 = 0.0
             for p in 0..26u64 {
-                let raw_exp = english_freq(p) * nf
+                let raw_exp = english_letter_freq(p) * nf
                 let exp = if raw_exp < 0.5 { 0.5 } else { raw_exp }
                 let diff = dec_counts[p].to_f64() - raw_exp
                 chi += (diff * diff) / exp

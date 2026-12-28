@@ -1,6 +1,6 @@
 namespace bloodchef
 
-pub const VERSION: str = "0.8.0"
+pub const VERSION: str = "0.8.1"
 
 pub struct IoConfig {
     pub inline_input: Option<str> = .None
@@ -1832,7 +1832,16 @@ priv fn parse_fernet_op(args: [str]) -> Op fails { ChefError } {
     if key.is_empty() { fail usage_err("fernet requires -k KEY (32 bytes)") }
     .Fernet { key, key_format, iv_hex, ts, decrypt }
 }
-priv fn parse_des_op(args: [str], triple: bool) -> Op fails { ChefError } {
+priv struct DesBfParsed {
+    key: str
+    key_format: KeyFormat
+    iv_hex: str
+    cbc: bool
+    decrypt: bool
+    no_pad: bool
+}
+
+priv fn parse_des_bf_flags(args: [str], label: str, key_msg: str) -> DesBfParsed fails { ChefError } {
     let key = ""
     let key_format: KeyFormat = .Hex
     let iv_hex = ""
@@ -1849,34 +1858,19 @@ priv fn parse_des_op(args: [str], triple: bool) -> Op fails { ChefError } {
             "--iv" => { iv_hex = need_val(args, i, a)?; cbc = true; i += 2 }
             "--cbc" => { cbc = true; i += 1 }
             "--no-pad" => { no_pad = true; i += 1 }
-            _ => fail usage_err("unknown des/3des option '$a'"),
+            _ => fail usage_err("unknown $label option '$a'"),
         }
     }
-    if key.is_empty() { fail usage_err("des/3des requires -k KEY") }
-    .Des { key, key_format, iv_hex, triple, cbc, decrypt, no_pad }
+    if key.is_empty() { fail usage_err(key_msg) }
+    DesBfParsed { key, key_format, iv_hex, cbc, decrypt, no_pad }
+}
+priv fn parse_des_op(args: [str], triple: bool) -> Op fails { ChefError } {
+    let p = parse_des_bf_flags(args, "des/3des", "des/3des requires -k KEY")?
+    .Des { key: p.key, key_format: p.key_format, iv_hex: p.iv_hex, triple, cbc: p.cbc, decrypt: p.decrypt, no_pad: p.no_pad }
 }
 priv fn parse_bf_op(args: [str]) -> Op fails { ChefError } {
-    let key = ""
-    let key_format: KeyFormat = .Hex
-    let iv_hex = ""
-    let cbc = false
-    let decrypt = false
-    let no_pad = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "-d" | "--decrypt" | "--decode" => { decrypt = true; i += 1 }
-            "-k" | "--key" => { key = need_val(args, i, a)?; i += 2 }
-            "--kf" => { key_format = parse_key_format(need_val(args, i, a)?)?; i += 2 }
-            "--iv" => { iv_hex = need_val(args, i, a)?; cbc = true; i += 2 }
-            "--cbc" => { cbc = true; i += 1 }
-            "--no-pad" => { no_pad = true; i += 1 }
-            _ => fail usage_err("unknown blowfish option '$a'"),
-        }
-    }
-    if key.is_empty() { fail usage_err("blowfish requires -k KEY (4..=56 bytes)") }
-    .Blowfish { key, key_format, iv_hex, cbc, decrypt, no_pad }
+    let p = parse_des_bf_flags(args, "blowfish", "blowfish requires -k KEY (4..=56 bytes)")?
+    .Blowfish { key: p.key, key_format: p.key_format, iv_hex: p.iv_hex, cbc: p.cbc, decrypt: p.decrypt, no_pad: p.no_pad }
 }
 priv fn parse_ssdeep_cmp_op(args: [str]) -> Op fails { ChefError } {
     let other = ""

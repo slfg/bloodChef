@@ -14,40 +14,56 @@ struct CarveHit {
     size_hint: u64
 }
 
-priv fn match_at(data: [u8], pos: u64, sig: [u8]) -> bool {
-    if pos + sig.len() > data.len() {
-        return false
-    }
-    for i in 0..sig.len() {
-        if data[pos + i] != sig[i] {
-            return false
-        }
-    }
-    true
-}
-
 priv fn find_subslice_from(data: [u8], start: u64, needle: [u8]) -> Option<u64> {
     if needle.len() == 0 || start + needle.len() > data.len() {
         return .None
     }
     let limit = data.len() - needle.len() + 1
     for i in start..limit {
-        if match_at(data, i, needle) {
+        if bytes_at_eq(data, i, needle) {
             return .Some(i)
         }
     }
     .None
 }
 
-priv fn read_u32_le_carve(data: [u8], pos: u64) -> u64 {
-    data[pos].to_u64() | (data[pos + 1].to_u64() << 8) | (data[pos + 2].to_u64() << 16) | (data[pos + 3].to_u64() << 24)
+@derive(Copy)
+struct FooterSlot {
+    scanned: bool = false
+    pos: u64 = 0
+    eof: bool = false
 }
 
-priv fn read_u16_le_carve(data: [u8], pos: u64) -> u64 {
-    data[pos].to_u64() | (data[pos + 1].to_u64() << 8)
+@derive(Copy)
+struct CarveFooterCache {
+    png_iend: FooterSlot = FooterSlot {}
+    jpg_eoi: FooterSlot = FooterSlot {}
+    pdf_eof: FooterSlot = FooterSlot {}
+    zip_eocd: FooterSlot = FooterSlot {}
 }
 
-priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
+priv fn find_cached_footer(data: [u8], min_pos: u64, needle: [u8], mut slot: FooterSlot) -> Option<u64> {
+    if slot.eof {
+        return .None
+    }
+    if slot.scanned && slot.pos >= min_pos {
+        return .Some(slot.pos)
+    }
+    match find_subslice_from(data, min_pos, needle) {
+        .Some(found) => {
+            slot.scanned = true
+            slot.pos = found
+            .Some(found)
+        }
+        .None => {
+            slot.scanned = true
+            slot.eof = true
+            .None
+        }
+    }
+}
+
+priv fn detect_embedded_at(data: [u8], pos: u64, mut cache: CarveFooterCache) -> Option<(str, str, u64)> {
     let rem = data.len() - pos
     if rem < 4 {
         return .None
@@ -55,8 +71,8 @@ priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
     let b0 = data[pos]
     match b0 {
         0x89 => {
-            if match_at(data, pos, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-                let sz: u64 = match find_subslice_from(data, pos + 8, [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]) {
+            if bytes_at_eq(data, pos, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+                let sz: u64 = match find_cached_footer(data, pos + 8, [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82], mut cache.png_iend) {
                     .Some(end_pos) => (end_pos + 8) - pos,
                     .None => 0,
                 }
@@ -64,8 +80,8 @@ priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
             }
         }
         0xff => {
-            if match_at(data, pos, [0xff, 0xd8, 0xff]) && rem >= 4 && (data[pos + 3] == 0xe0 || data[pos + 3] == 0xe1 || data[pos + 3] == 0xdb || data[pos + 3] == 0xee) {
-                let sz: u64 = match find_subslice_from(data, pos + 4, [0xff, 0xd9]) {
+            if bytes_at_eq(data, pos, [0xff, 0xd8, 0xff]) && rem >= 4 && (data[pos + 3] == 0xe0 || data[pos + 3] == 0xe1 || data[pos + 3] == 0xdb || data[pos + 3] == 0xee) {
+                let sz: u64 = match find_cached_footer(data, pos + 4, [0xff, 0xd9], mut cache.jpg_eoi) {
                     .Some(e) => (e + 2) - pos,
                     .None => 0,
                 }
@@ -73,13 +89,13 @@ priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
             }
         }
         0x47 => {
-            if match_at(data, pos, b"GIF87a") || match_at(data, pos, b"GIF89a") {
+            if bytes_at_eq(data, pos, b"GIF87a") || bytes_at_eq(data, pos, b"GIF89a") {
                 return .Some(("GIF image", "gif", 0))
             }
         }
         0x25 => {
-            if match_at(data, pos, b"%PDF-") {
-                let sz: u64 = match find_subslice_from(data, pos + 5, b"%%EOF") {
+            if bytes_at_eq(data, pos, b"%PDF-") {
+                let sz: u64 = match find_cached_footer(data, pos + 5, b"%%EOF", mut cache.pdf_eof) {
                     .Some(e) => (e + 5) - pos,
                     .None => 0,
                 }
@@ -87,11 +103,11 @@ priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
             }
         }
         0x50 => {
-            if match_at(data, pos, [0x50, 0x4b, 0x03, 0x04]) && rem >= 30 {
-                // Estimate full ZIP size via EOCD if present
-                let sz: u64 = match find_subslice_from(data, pos + 30, [0x50, 0x4b, 0x05, 0x06]) {
+            if bytes_at_eq(data, pos, [0x50, 0x4b, 0x03, 0x04]) && rem >= 30 {
+                // Estimate full ZIP size via EOCD if present (cached across entries).
+                let sz: u64 = match find_cached_footer(data, pos + 30, [0x50, 0x4b, 0x05, 0x06], mut cache.zip_eocd) {
                     .Some(eocd) if eocd + 22 <= data.len() => {
-                        let clen = read_u16_le_carve(data, eocd + 20)
+                        let clen = rd_u16_le(data, eocd + 20)
                         if eocd + 22 + clen <= data.len() { (eocd + 22 + clen) - pos } else { 0 }
                     }
                     _ => 0,
@@ -100,81 +116,81 @@ priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
             }
         }
         0x1f => {
-            if match_at(data, pos, [0x1f, 0x8b, 0x08]) {
+            if bytes_at_eq(data, pos, [0x1f, 0x8b, 0x08]) {
                 return .Some(("gzip compressed data", "gz", 0))
             }
         }
         0x42 => {
-            if match_at(data, pos, b"BZh") && rem >= 4 && data[pos + 3] >= '1' && data[pos + 3] <= '9' {
+            if bytes_at_eq(data, pos, b"BZh") && rem >= 4 && data[pos + 3] >= '1' && data[pos + 3] <= '9' {
                 return .Some(("bzip2 compressed data", "bz2", 0))
             }
         }
         0xfd => {
-            if match_at(data, pos, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+            if bytes_at_eq(data, pos, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
                 return .Some(("XZ compressed data", "xz", 0))
             }
         }
         0x04 => {
-            if match_at(data, pos, [0x04, 0x22, 0x4d, 0x18]) {
+            if bytes_at_eq(data, pos, [0x04, 0x22, 0x4d, 0x18]) {
                 return .Some(("LZ4 frame", "lz4", 0))
             }
         }
         0x7f => {
-            if match_at(data, pos, [0x7f, 0x45, 0x4c, 0x46]) && rem >= 5 && (data[pos + 4] == 1 || data[pos + 4] == 2) {
+            if bytes_at_eq(data, pos, [0x7f, 0x45, 0x4c, 0x46]) && rem >= 5 && (data[pos + 4] == 1 || data[pos + 4] == 2) {
                 return .Some(("ELF binary", "elf", 0))
             }
         }
         0x4d => {
-            if match_at(data, pos, [0x4d, 0x5a]) && rem >= 64 {
-                let pe_off = read_u32_le_carve(data, pos + 0x3c)
-                if pe_off >= 0x40 && pe_off < 0x1000 && pos + pe_off + 4 <= data.len() && match_at(data, pos + pe_off, b"PE\x00\x00") {
+            if bytes_at_eq(data, pos, [0x4d, 0x5a]) && rem >= 64 {
+                let pe_off = rd_u32_le_u64(data, pos + 0x3c)
+                if pe_off >= 0x40 && pe_off < 0x1000 && pos + pe_off + 4 <= data.len() && bytes_at_eq(data, pos + pe_off, b"PE\x00\x00") {
                     return .Some(("PE/MZ executable", "exe", 0))
                 }
             }
         }
         0xcf => {
-            if match_at(data, pos, [0xcf, 0xfa, 0xed, 0xfe]) {
+            if bytes_at_eq(data, pos, [0xcf, 0xfa, 0xed, 0xfe]) {
                 return .Some(("Mach-O 64-bit (LE)", "macho", 0))
             }
         }
         0xfe => {
-            if match_at(data, pos, [0xfe, 0xed, 0xfa, 0xcf]) {
+            if bytes_at_eq(data, pos, [0xfe, 0xed, 0xfa, 0xcf]) {
                 return .Some(("Mach-O 64-bit (BE)", "macho", 0))
             }
         }
         0x53 => {
-            if match_at(data, pos, b"SQLite format 3\x00") {
+            if bytes_at_eq(data, pos, b"SQLite format 3\x00") {
                 return .Some(("SQLite 3 database", "sqlite", 0))
             }
         }
         0x00 => {
-            if match_at(data, pos, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) {
+            if bytes_at_eq(data, pos, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) {
                 return .Some(("WebAssembly module", "wasm", 0))
             }
         }
         0x52 => {
-            if match_at(data, pos, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07]) {
+            if bytes_at_eq(data, pos, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07]) {
                 return .Some(("RAR archive", "rar", 0))
             }
-            if match_at(data, pos, b"RIFF") && rem >= 12 {
-                let rsz = read_u32_le_carve(data, pos + 4) + 8
+            if bytes_at_eq(data, pos, b"RIFF") && rem >= 12 {
+                let rsz = rd_u32_le_u64(data, pos + 4) + 8
                 let end_ok = if pos + rsz <= data.len() { rsz } else { 0 }
-                if match_at(data, pos + 8, b"WAVE") {
+                if bytes_at_eq(data, pos + 8, b"WAVE") {
                     return .Some(("WAV audio", "wav", end_ok))
                 }
-                if match_at(data, pos + 8, b"WEBP") {
+                if bytes_at_eq(data, pos + 8, b"WEBP") {
                     return .Some(("WebP image", "webp", end_ok))
                 }
             }
         }
         0x37 => {
-            if match_at(data, pos, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+            if bytes_at_eq(data, pos, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
                 return .Some(("7-Zip archive", "7z", 0))
             }
         }
         0x75 => {
             // POSIX tar "ustar" magic lives at offset 257 inside the header block.
-            if pos >= 257 && match_at(data, pos, b"ustar") && rem >= 6 && (data[pos + 5] == 0 || data[pos + 5] == ' ') {
+            if pos >= 257 && bytes_at_eq(data, pos, b"ustar") && rem >= 6 && (data[pos + 5] == 0 || data[pos + 5] == ' ') {
                 return .Some(("TAR archive (adjusted header)", "tar", 0))
             }
         }
@@ -186,9 +202,10 @@ priv fn detect_embedded_at(data: [u8], pos: u64) -> Option<(str, str, u64)> {
 /// Scans input for embedded file signatures and optionally extracts the N-th carved slice.
 pub fn run_carve(input: [u8], opts: CarveOptions) -> Vec<u8> fails { ChefError } {
     let hits: Vec<CarveHit> = []
+    let cache = CarveFooterCache {}
     let pos: u64 = 0
     while pos < input.len() {
-        if detect_embedded_at(input, pos) is .Some((kind, ext, sz)) {
+        if detect_embedded_at(input, pos, mut cache) is .Some((kind, ext, sz)) {
             let eff_off = if ext == "tar" && pos >= 257 { pos - 257 } else { pos }
             hits.push(CarveHit { index: hits.len(), offset: eff_off, kind, ext, size_hint: sz })
             pos += if sz > 0 { 4 } else { 4 }

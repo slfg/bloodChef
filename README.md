@@ -46,7 +46,8 @@ bloodchef --version
 ## Layout
 
 ```text
-package.blood         Package manifest (deps: regex, binfmt, trie, tar, zip, lz4, xz, proto, cbor, csv, msgpack, yaml, xml, md, ansi)
+package.blood         Package manifest (pinned to Blood 0.0.25; 15 pure-Blood deps)
+bandage.toml          Bandage static analyzer configuration (unused code, deps, duplication, complexity)
 src/
   main.blood          CLI entry point and file/stdio I/O
   cli.blood           Flag parser, alias mapping, and help text
@@ -90,6 +91,7 @@ src/
     p1_classic.blood  Morse, ROT47 (+ brute), Atbash, A1Z26, Rail Fence, CTX1
     p1_crypto_ext.blood TEA, XTEA, XXTEA, XSalsa20, Flask session decode
     p1_aes_modes.blood AES-128/192/256 ECB, CBC, CTR, and RFC 3394 Key Wrap/Unwrap
+    p1_gf_tables.blood Precomputed GF(2^8) (AES/Whirlpool) and Bzip2 CRC-32 lookup tables
     p1_hashes.blood   Keccak-256, MD4, NT Hash, RIPEMD-160, MurmurHash3, Luhn, TCP/IP & XOR checksum, bcrypt parse
     p1_net.blood      HTTP strip/dechunk, Eth/IPv4/TCP/UDP/TLS/JA3, MAC, NetBIOS, UA, IP grouping
     p1_pki_ext.blood  OID hex, X.509 bundle, SPKI pubkey, SSH key, CSR, dates/delta
@@ -220,5 +222,6 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood test
 blood check
 blood lint
+bandage               # optional: https://github.com/anveld-dev/bandage
 blood build bloodchef.main --release -o ./bloodchef
 ```

@@ -25,15 +25,11 @@ priv fn rotl32(x: u32, n: u32) -> u32 {
     (x << n) | (x >> (32 - n))
 }
 
-priv fn read_u32_le(b: [u8], pos: u64) -> u32 {
-    b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
-}
-
-priv fn write_u32_le(mut out: [u8], pos: u64, v: u32) {
-    out[pos] = (v & 0xff).to_u8()
-    out[pos + 1] = ((v >> 8) & 0xff).to_u8()
-    out[pos + 2] = ((v >> 16) & 0xff).to_u8()
-    out[pos + 3] = ((v >> 24) & 0xff).to_u8()
+priv fn xor_block64_push(input: [u8], pos: u64, block: [u8; 64], mut out: std.bytes.Bytes) -> u64 {
+    let rem = input.len() - pos
+    let take = if rem < 64 { rem } else { 64 }
+    for j in 0..take { out.push_byte(input[pos + j] ^ block[j]) }
+    take
 }
 
 priv fn salsa_qr(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
@@ -46,20 +42,20 @@ priv fn salsa_qr(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
 priv fn salsa20_block(key: [u8; 32], nonce: [u8; 8], counter: u64, mut out: [u8; 64]) {
     let init: [u32; 16] = [
         0x61707865,
-        read_u32_le(key, 0),
-        read_u32_le(key, 4),
-        read_u32_le(key, 8),
-        read_u32_le(key, 12),
+        rd_u32_le(key, 0),
+        rd_u32_le(key, 4),
+        rd_u32_le(key, 8),
+        rd_u32_le(key, 12),
         0x3320646e,
-        read_u32_le(nonce, 0),
-        read_u32_le(nonce, 4),
+        rd_u32_le(nonce, 0),
+        rd_u32_le(nonce, 4),
         (counter & 0xffffffff).to_u32(),
         ((counter >> 32) & 0xffffffff).to_u32(),
         0x79622d32,
-        read_u32_le(key, 16),
-        read_u32_le(key, 20),
-        read_u32_le(key, 24),
-        read_u32_le(key, 28),
+        rd_u32_le(key, 16),
+        rd_u32_le(key, 20),
+        rd_u32_le(key, 24),
+        rd_u32_le(key, 28),
         0x6b206574,
     ]
     let x = init
@@ -76,7 +72,7 @@ priv fn salsa20_block(key: [u8; 32], nonce: [u8; 8], counter: u64, mut out: [u8;
         salsa_qr(mut x, 15, 12, 13, 14)
     }
     for i in 0..16u64 {
-        write_u32_le(mut out, i * 4, u32_add_wrap(x[i], init[i]))
+        wr_u32_le(mut out, i * 4, u32_add_wrap(x[i], init[i]))
     }
 }
 
@@ -140,12 +136,7 @@ pub fn run_stream_crypto(input: [u8], opts: StreamCryptoOptions) -> Vec<u8> fail
             let i: u64 = 0
             while i < input.len() {
                 std.crypto.chacha20_block(key, ctr, nonce, mut block)
-                let rem = input.len() - i
-                let take = if rem < 64 { rem } else { 64 }
-                for j in 0..take {
-                    out.push_byte(input[i + j] ^ block[j])
-                }
-                i += take
+                i += xor_block64_push(input, i, block, mut out)
                 ctr = u32_add_wrap(ctr, 1)
             }
             out.into_vec()
@@ -164,12 +155,7 @@ pub fn run_stream_crypto(input: [u8], opts: StreamCryptoOptions) -> Vec<u8> fail
             let i: u64 = 0
             while i < input.len() {
                 salsa20_block(key, nonce, ctr, mut block)
-                let rem = input.len() - i
-                let take = if rem < 64 { rem } else { 64 }
-                for j in 0..take {
-                    out.push_byte(input[i + j] ^ block[j])
-                }
-                i += take
+                i += xor_block64_push(input, i, block, mut out)
                 ctr += 1
             }
             out.into_vec()

@@ -14,7 +14,6 @@ struct ArchiveListing {
     path: str
     kind: str
     size: u64
-    compressed: u64
 }
 
 /// TAR archive creator, lister, and single-entry extractor backed by pkg/tar.
@@ -59,7 +58,7 @@ pub fn run_tar(input: [u8], opts: ArchiveOptions) -> Vec<u8> fails { ChefError }
                 }
                 let idx = entries.len()
                 cur_path = header.path.clone()
-                entries.push(ArchiveListing { index: idx, path: header.path, kind: kind_s, size: header.size, compressed: header.size })
+                entries.push(ArchiveListing { index: idx, path: header.path, kind: kind_s, size: header.size })
                 capturing = match want_idx {
                     .Some(wi) => idx == wi,
                     .None => match want_path {

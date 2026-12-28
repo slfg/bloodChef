@@ -101,11 +101,7 @@ pub fn run_b62(input: [u8], opts: B62Options) -> Vec<u8> fails { ChefError } {
         }
         return out.into_vec()
     }
-    let clean = std.bytes.Bytes.with_capacity(input.len())
-    for i in 0..input.len() {
-        if !is_ascii_ws(input[i]) { clean.push_byte(input[i]) }
-    }
-    let view = clean.view_of()
+    let view = strip_ascii_ws(input)
     if view.len() == 0 { return [] }
     let zeros: u64 = 0
     while zeros < view.len() && view[zeros] == '0' { zeros += 1 }
@@ -163,11 +159,7 @@ pub fn run_b92(input: [u8], opts: B92Options) -> Vec<u8> fails { ChefError } {
         }
         return out.into_vec()
     }
-    let clean = std.bytes.Bytes.with_capacity(input.len())
-    for i in 0..input.len() {
-        if !is_ascii_ws(input[i]) { clean.push_byte(input[i]) }
-    }
-    let view = clean.view_of()
+    let view = strip_ascii_ws(input)
     if view.len() == 0 || (view.len() == 1 && view[0] == '~') { return [] }
     let out = std.bytes.Bytes.with_capacity(view.len())
     let bit_buf: u64 = 0

@@ -5,30 +5,6 @@ pub struct MagicOptions {
     pub json: bool = false
 }
 
-priv fn starts_with_bytes(data: [u8], pat: [u8]) -> bool {
-    if data.len() < pat.len() {
-        return false
-    }
-    for i in 0..pat.len() {
-        if data[i] != pat[i] {
-            return false
-        }
-    }
-    true
-}
-
-priv fn bytes_at_eq(data: [u8], off: u64, pat: [u8]) -> bool {
-    if off + pat.len() > data.len() {
-        return false
-    }
-    for i in 0..pat.len() {
-        if data[off + i] != pat[i] {
-            return false
-        }
-    }
-    true
-}
-
 priv fn detect_magic_label(data: [u8]) -> (str, str) {
     if data.len() == 0 {
         return ("empty", "application/octet-stream")

@@ -71,17 +71,7 @@ priv fn u32_hex(v: u32, case: std.enc.Case) -> str {
 }
 
 priv fn u64_hex(v: u64, case: std.enc.Case) -> str {
-    let b: [u8; 8] = [
-        (v >> 56).to_u8(),
-        (v >> 48).to_u8(),
-        (v >> 40).to_u8(),
-        (v >> 32).to_u8(),
-        (v >> 24).to_u8(),
-        (v >> 16).to_u8(),
-        (v >> 8).to_u8(),
-        v.to_u8(),
-    ]
-    std.enc.hex_str_in(b, case)
+    u64_hex_width(v, 16, case)
 }
 
 priv fn digest_hex(input: [u8], algo: HashAlgo, out_len: u64, case: std.enc.Case) -> str {

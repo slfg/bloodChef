@@ -2,14 +2,9 @@ namespace bloodchef
 
 // === Networking Fingerprints P2 (4 ops): HASSH Client/Server, JA3S, JA4S ===
 
-priv fn netp2_u16_be(b: [u8], pos: u64) -> u64 { (b[pos].to_u64() << 8) | b[pos + 1].to_u64() }
-priv fn netp2_u32_be(b: [u8], pos: u64) -> u64 {
-    (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
-}
-
 priv fn read_ssh_namelist(b: [u8], mut pos: u64) -> str fails { ChefError } {
     if pos + 4 > b.len() { fail chef_err("truncated SSH KEXINIT name-list length") }
-    let n = netp2_u32_be(b, pos); pos += 4
+    let n = rd_u32_be_u64(b, pos); pos += 4
     if pos + n > b.len() { fail chef_err("truncated SSH KEXINIT name-list body") }
     let s = std.text.from_utf8_lossy(b[pos..(pos + n)])
     pos += n
@@ -43,26 +38,26 @@ priv fn parse_server_hello(input: [u8]) -> (u64, u64, Vec<u64>, str) fails { Che
         fail chef_err("JA3S/JA4S requires a TLS Handshake ServerHello record (content type 22, handshake type 2)")
     }
     let pos: u64 = 9
-    let ver = netp2_u16_be(input, pos); pos += 2
+    let ver = rd_u16_be(input, pos); pos += 2
     pos += 32 // random
     if pos >= input.len() { fail chef_err("truncated ServerHello session_id") }
     let sid_len = input[pos].to_u64(); pos += 1 + sid_len
     if pos + 3 > input.len() { fail chef_err("truncated ServerHello cipher_suite") }
-    let cipher = netp2_u16_be(input, pos); pos += 2
+    let cipher = rd_u16_be(input, pos); pos += 2
     pos += 1 // compression method
     let exts: Vec<u64> = []
     let alpn = "00"
     if pos + 2 <= input.len() {
-        let ext_tot = netp2_u16_be(input, pos); pos += 2
+        let ext_tot = rd_u16_be(input, pos); pos += 2
         let ext_end = if pos + ext_tot <= input.len() { pos + ext_tot } else { input.len() }
         while pos + 4 <= ext_end {
-            let et = netp2_u16_be(input, pos)
-            let el = netp2_u16_be(input, pos + 2)
+            let et = rd_u16_be(input, pos)
+            let el = rd_u16_be(input, pos + 2)
             pos += 4
             if (et & 0x0f0f) != 0x0a0a {
                 exts.push(et)
                 if et == 43 && el == 2 && pos + 2 <= ext_end {
-                    let v = netp2_u16_be(input, pos)
+                    let v = rd_u16_be(input, pos)
                     if (v & 0x0f0f) != 0x0a0a { ver = v }
                 } else if et == 16 && el >= 4 && pos + el <= ext_end {
                     let plen = input[pos + 2].to_u64()

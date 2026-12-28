@@ -120,3 +120,143 @@ pub fn push_utf8(mut out: std.bytes.Bytes, cp: u32) -> bool {
         false
     }
 }
+
+pub fn strip_ascii_ws(input: [u8]) -> Vec<u8> {
+    let cleaned = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if !is_ascii_ws(b) {
+            cleaned.push_byte(b)
+        }
+    }
+    cleaned.into_vec()
+}
+
+pub fn bytes_at_eq(data: [u8], off: u64, pat: [u8]) -> bool {
+    if off + pat.len() > data.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[off + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn starts_with_bytes(data: [u8], pat: [u8]) -> bool {
+    bytes_at_eq(data, 0, pat)
+}
+
+pub fn rd_u16_le(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64() | (b[pos + 1].to_u64() << 8)
+}
+
+pub fn rd_u32_le(b: [u8], pos: u64) -> u32 {
+    b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
+}
+
+pub fn rd_u32_le_u64(b: [u8], pos: u64) -> u64 {
+    rd_u32_le(b, pos).to_u64()
+}
+
+pub fn rd_u16_be(b: [u8], pos: u64) -> u64 {
+    (b[pos].to_u64() << 8) | b[pos + 1].to_u64()
+}
+
+pub fn rd_u32_be(b: [u8], pos: u64) -> u32 {
+    (b[pos].to_u32() << 24) | (b[pos + 1].to_u32() << 16) | (b[pos + 2].to_u32() << 8) | b[pos + 3].to_u32()
+}
+
+pub fn rd_u32_be_u64(b: [u8], pos: u64) -> u64 {
+    rd_u32_be(b, pos).to_u64()
+}
+
+pub fn rd_u64_be(b: [u8], pos: u64) -> u64 {
+    (rd_u32_be(b, pos).to_u64() << 32) | rd_u32_be(b, pos + 4).to_u64()
+}
+
+pub fn tls_ch_cs_header(input: [u8]) -> (u64, u64) fails { ChefError } {
+    let pos: u64 = 43 // 5 record + 4 handshake + 2 version + 32 random
+    if pos >= input.len() { fail chef_err("truncated ClientHello session id") }
+    let sid_len = input[pos].to_u64()
+    pos += 1 + sid_len
+    if pos + 2 > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+    let cs_len = rd_u16_be(input, pos)
+    pos += 2
+    if pos + cs_len > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+    (pos, cs_len)
+}
+
+pub fn wr_u32_le(mut out: [u8], pos: u64, v: u32) {
+    out[pos] = (v & 0xff).to_u8()
+    out[pos + 1] = ((v >> 8) & 0xff).to_u8()
+    out[pos + 2] = ((v >> 16) & 0xff).to_u8()
+    out[pos + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+pub fn u64_hex_width(v: u64, width: u64, case: std.enc.Case) -> str {
+    let b: [u8; 8] = [
+        (v >> 56).to_u8(),
+        (v >> 48).to_u8(),
+        (v >> 40).to_u8(),
+        (v >> 32).to_u8(),
+        (v >> 24).to_u8(),
+        (v >> 16).to_u8(),
+        (v >> 8).to_u8(),
+        v.to_u8(),
+    ]
+    let full = std.enc.hex_str_in(b, case)
+    if width >= 16 { full } else { full[(16 - width)..16].clone() }
+}
+
+pub fn pkcs7_unpad_bs(data: [u8], bs: u64) -> Vec<u8> fails { ChefError } {
+    if data.len() == 0 || data.len() % bs != 0 {
+        fail chef_err("invalid PKCS#7 padded length")
+    }
+    let pad = data[data.len() - 1].to_u64()
+    if pad == 0 || pad > bs || pad > data.len() {
+        fail chef_err("invalid PKCS#7 padding")
+    }
+    for i in (data.len() - pad)..data.len() {
+        if data[i].to_u64() != pad {
+            fail chef_err("invalid PKCS#7 padding bytes")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() - pad)
+    out.push_bytes(data[0..(data.len() - pad)])
+    out.into_vec()
+}
+
+pub fn sanitize_ascii_preview(data: [u8], max_len: u64) -> str {
+    let lim = if max_len > 0 && data.len() > max_len { max_len } else { data.len() }
+    let out = std.bytes.Bytes.with_capacity(lim + 4)
+    for i in 0..lim {
+        let b = data[i]
+        if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b >= 32 && b <= 126 { out.push_byte(b) }
+        else { out.push_byte('.') }
+    }
+    if data.len() > lim { out.push_str("...") }
+    out.into_str_lossy()
+}
+
+pub fn english_letter_freq(idx: u64) -> f64 {
+    match idx {
+        0 => 0.08167, 1 => 0.01492, 2 => 0.02782, 3 => 0.04253, 4 => 0.12702,
+        5 => 0.02228, 6 => 0.02015, 7 => 0.06094, 8 => 0.06966, 9 => 0.00153,
+        10 => 0.00772, 11 => 0.04025, 12 => 0.02406, 13 => 0.06749, 14 => 0.07507,
+        15 => 0.01929, 16 => 0.00095, 17 => 0.05987, 18 => 0.06327, 19 => 0.09056,
+        20 => 0.02758, 21 => 0.00978, 22 => 0.02360, 23 => 0.00150, 24 => 0.01974,
+        _ => 0.00074,
+    }
+}
+
+pub fn ascon_pad_last_u64(input: [u8], p: u64) -> u64 {
+    let rem = input.len() - p
+    let last: u64 = 0
+    for i in 0..rem { last |= input[p + i].to_u64() << (56 - i * 8) }
+    last | (0x80u64 << (56 - rem * 8))
+}

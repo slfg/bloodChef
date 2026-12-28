@@ -1,0 +1,222 @@
+namespace bloodchef
+
+test "knuth big_divmod multi-limb and borrow-back edge cases" {
+    let a = big_from_hex("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefcafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe")?
+    let b = big_from_hex("00000000ffffffff12345678123456781234567812345678")?
+    let (q, r) = big_divmod(a, b)?
+    assert big_to_hex(q) == "deadbef0ad85bff207b0bf2d1afa7907322257497812342643e5cea5a8016e9161a42bed121e9d3a2e3e422e2aba22fb860475ad720065a77641c94a4a15a34aad44e3c6ff9ee7251da2cfa8768efce2"
+    assert big_to_hex(r) == "d79afa13ed83327a8cb7ea29507a332fed1c44ce"
+
+    let (q2, r2) = big_divmod(big_from_hex("7fffffffffffffff00000000")?, big_from_hex("80000000ffffffff")?)?
+    assert big_to_hex(q2) == "fffffffe"
+    assert big_to_hex(r2) == "01fffffffe"
+
+    let (q3, r3) = big_divmod(big_from_hex("00000001000000000000000000000000")?, big_from_hex("000000010000000000000001")?)?
+    assert big_to_hex(q3) == "ffffffff"
+    assert big_to_hex(r3) == "ffffffff00000001"
+
+    let (q4, r4) = big_divmod(big_from_hex("8000000000000000")?, big_from_hex("8000000080000000")?)?
+    // a4 has 3 limbs: 0x80000000_00000000_00000000
+    let (q4b, r4b) = big_divmod(big_from_hex("800000000000000000000000")?, big_from_hex("8000000080000000")?)?
+    assert big_to_hex(q4) == "00"
+    assert big_to_hex(r4) == "8000000000000000"
+    assert big_to_hex(q4b) == "ffffffff"
+    assert big_to_hex(r4b) == "80000000"
+}
+
+test "table crc variants match 123456789 vectors" {
+    assert std.text.from_utf8(run_crc(b"123456789", "crc8")?)? == "f4\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "crc16")?)? == "bb3d\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "ccitt")?)? == "29b1\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "xmodem")?)? == "31c3\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "modbus")?)? == "4b37\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "kermit")?)? == "2189\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "crc64-ecma")?)? == "6c40df5f0b497347\n"
+    assert std.text.from_utf8(run_crc(b"123456789", "crc64-iso")?)? == "46a5a9388a5beffe\n"
+}
+
+test "streaming hashes match OpenSSL and Python on 300-byte multi-block input" {
+    let buf = std.bytes.Bytes.with_capacity(300)
+    for _ in 0..30u64 { buf.push_str("BloodChef!") }
+    let data = buf.view_of()
+
+    assert std.enc.hex_str_in(md4_bytes(data), .Lower) == "ab1ba9e7a0309964982c00ac97c75019"
+    assert std.enc.hex_str_in(ripemd160_bytes(data), .Lower) == "e485a485e1de25aec297b8ad8441235235f5f5a0"
+    assert std.enc.hex_str_in(sha224_bytes(data), .Lower) == "8c0204d7b5cd846977ec73ae4f1790b1860324e93d660f54375fd643"
+    assert std.text.from_utf8(run_p2_hash(data, "sha512-224")?)? == "8dbd537b45d2898a8402e1f619b9c9a688fca63395503bde07e5cf8e\n"
+    assert std.text.from_utf8(run_p2_hash(data, "sha512-256")?)? == "ce010addbd7613b7a61402c0c481af45434976361c60924c8a4ad62620ecfc6f\n"
+    assert std.enc.hex_str_in(sm3_bytes(data), .Lower) == "6b7c1f0876a25435db868651629b2330a0882b1178b52a41a0a77ea7629e4beb"
+    assert std.enc.hex_str_in(whirlpool_bytes(data), .Lower) == "854b56195abe791fafa7897496587395150306f8b4fcb8b699b0ecf3bd16bb8aa8f99596ca17008a76412aaefd0a9d57ed0a15679be3c7aa92812b43b08cd78c"
+
+    // Exact block-boundary padding sanity for MD2 (16B), SHA-0 (64B), HAS-160 (64B).
+    let b56 = std.bytes.Bytes.with_capacity(56)
+    for _ in 0..56u64 { b56.push_byte('a') }
+    let v56 = b56.view_of()
+    assert md2_bytes(b"1234567890123456").len() == 16
+    assert sha0_bytes(v56).len() == 20
+    assert has160_bytes(v56).len() == 20
+    // Verify MD2/SHA-0/HAS-160 multi-block streaming produces non-trivial distinct outputs.
+    assert !md2_bytes(data).eq(md2_bytes(b"BloodChef!"))
+    assert !sha0_bytes(data).eq(sha0_bytes(b"BloodChef!"))
+    assert !has160_bytes(data).eq(has160_bytes(b"BloodChef!"))
+}
+
+test "aes table mixcolumns matches FIPS 197 vector and modes roundtrip" {
+    let key = from_hex("2b7e151628aed2a6abf7158809cf4f3c", HexDecodeOptions {})?
+    let pt = from_hex("3243f6a8885a308d313198a2e0370734", HexDecodeOptions {})?
+    let ct = run_aes_mode(pt, key, [], "ecb", false)?
+    assert std.enc.hex_str_in(ct[0..16], .Lower) == "3925841d02dc09fbdc118597196a0b32"
+    let dec = run_aes_mode(ct, key, [], "ecb", true)?
+    assert dec.view_of().eq(pt)
+
+    let iv = from_hex("000102030405060708090a0b0c0d0e0f", HexDecodeOptions {})?
+    let big = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..1024u64 { big.push_byte((i % 251).to_u8()) }
+    let cbc_ct = run_aes_mode(big, key, iv, "cbc", false)?
+    let cbc_pt = run_aes_mode(cbc_ct, key, iv, "cbc", true)?
+    assert cbc_pt.view_of().eq(big)
+    let ctr_ct = run_aes_mode(big, key, iv, "ctr", false)?
+    let ctr_pt = run_aes_mode(ctr_ct, key, iv, "ctr", true)?
+    assert ctr_pt.view_of().eq(big)
+}
+
+test "json2csv wide array and duplicate key first-wins semantics" {
+    let js = std.bytes.Bytes.new()
+    js.push_byte('[')
+    for r in 0..25u64 {
+        if r > 0 { js.push_byte(',') }
+        js.push_byte('{')
+        for c in 0..40u64 {
+            if c > 0 { js.push_byte(',') }
+            if (r + c) % 3 == 0 {
+                js.push_str("\"c$c\":\"v${r}_$c\"")
+            } else {
+                js.push_str("\"c$c\":${r * 40 + c}")
+            }
+        }
+        if r == 0 {
+            js.push_str(",\"c0\":\"duplicate\"")
+        }
+        js.push_byte('}')
+    }
+    js.push_byte(']')
+    let csv_out = std.text.from_utf8(run_json_to_csv(js)?)?
+    let lines = csv_out.trim().lines()
+    assert lines.len() == 26
+    assert lines[0].starts_with("c0,c1,c2,")
+    assert lines[1].starts_with("v0_0,1,2,")
+}
+
+test "ipgroup large shared subnet preserves count and order" {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..1000u64 {
+        buf.push_str("10.20.${i / 256}.${i % 256}\n")
+    }
+    buf.push_str("192.168.1.1\n192.168.1.2\n")
+    let out = std.text.from_utf8(run_ip_group(buf, 16)?)?
+    let lines = out.trim().lines()
+    assert lines.len() == 2
+    assert lines[0].starts_with("10.20.0.0/16 (1000): 10.20.0.0, 10.20.0.1, ")
+    assert lines[1] == "192.168.0.0/16 (2): 192.168.1.1, 192.168.1.2"
+}
+
+test "chunked radix base, b62, and b58 large roundtrip with leading zeros" {
+    let raw = std.bytes.Bytes.with_capacity(512)
+    raw.push_byte(0); raw.push_byte(0); raw.push_byte(0)
+    for i in 3..512u64 { raw.push_byte(((i * 37 + 13) & 0xff).to_u8()) }
+    let rview = raw.view_of()
+
+    let b36 = run_base(rview, BaseOptions { bytes_mode: true, to_radix: 36 })?
+    let back36 = run_base(b36, BaseOptions { bytes_mode: true, decode: true, from_radix: 36 })?
+    assert back36.view_of().eq(rview)
+
+    let b62 = run_b62(rview, B62Options {})?
+    let back62 = run_b62(b62, B62Options { decode: true })?
+    assert back62.view_of().eq(rview)
+
+    let b58 = run_base58(rview, Base58Options {})?
+    let back58 = run_base58(b58, Base58Options { decode: true })?
+    assert back58.view_of().eq(rview)
+
+    let dec = b"123456789012345678901234567890123456789012345678901234567890"
+    let hex_s = run_base(dec, BaseOptions { from_radix: 10, to_radix: 16 })?
+    let dec_back = run_base(hex_s, BaseOptions { from_radix: 16, to_radix: 10 })?
+    assert dec_back.view_of().eq(dec)
+}
+
+test "carve caches footers across multi-entry and concatenated zips" {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..50u64 {
+        buf.push_bytes([0x50, 0x4b, 0x03, 0x04])
+        for _ in 0..30u64 { buf.push_byte(0) }
+    }
+    let eocd1_start = buf.len()
+    buf.push_bytes([0x50, 0x4b, 0x05, 0x06])
+    for _ in 0..18u64 { buf.push_byte(0) }
+    let zip1_end = buf.len()
+
+    let zip2_start = buf.len()
+    buf.push_bytes([0x50, 0x4b, 0x03, 0x04])
+    for _ in 0..30u64 { buf.push_byte(0) }
+    buf.push_bytes([0x50, 0x4b, 0x05, 0x06])
+    for _ in 0..18u64 { buf.push_byte(0) }
+    let zip2_end = buf.len()
+
+    let table = std.text.from_utf8(run_carve(buf, CarveOptions {})?)?
+    let lines = table.trim().lines()
+    assert lines.len() == 52 // header + 50 entries + 1 entry in zip2
+    assert lines[1].contains("${zip1_end}B")
+    assert lines[51].contains("${zip2_end - zip2_start}B")
+    let _ = eocd1_start
+}
+
+test "bzip2 manber-myers handles repetitive and periodic blocks" {
+    let all_a = std.bytes.Bytes.with_capacity(5000)
+    for _ in 0..5000u64 { all_a.push_byte('A') }
+    let comp_a = run_bzip2_compress(all_a)
+    assert run_bzip2_decompress(comp_a)?.view_of().eq(all_a)
+
+    let abab = std.bytes.Bytes.with_capacity(4000)
+    for _ in 0..1000u64 { abab.push_str("ABAB") }
+    let comp_ab = run_bzip2_compress(abab)
+    assert run_bzip2_decompress(comp_ab)?.view_of().eq(abab)
+}
+
+test "zero-copy brute force xor, rot47, rot13, and auto magic" {
+    let plain = b"Cooking MC's like a pound of bacon and testing zero copy brute force"
+    let xored = xor_bytes(plain, [0x58], false)
+    let xbest = run_xor(xored, XorOptions { brute: true, raw_best: true })?
+    assert xbest.view_of().eq(plain)
+    let xcrib = run_xor(xored, XorOptions { brute: true, crib: "bacon", top: 1 })?
+    assert std.text.from_utf8(xcrib)?.starts_with("0x58\t")
+
+    let r47 = run_rot47(plain, Rot47Options {})
+    // Uppercase shift=15 ties/edges past rank 1 when apostrophe wraps to 'e', so check top 2.
+    let r47_b = std.text.from_utf8(run_rot47(r47, Rot47Options { brute: true, top: 2 }))?
+    assert r47_b.contains("shift=47\t")
+    assert r47_b.contains("Cooking MC's")
+
+    let r13 = run_rot(plain, RotOptions { mode: .Alpha, shift: 13 })
+    let r13_b = std.text.from_utf8(run_rot13_brute(r13, 1))?
+    assert r13_b.starts_with("ROT13 ")
+    assert r13_b.contains("Cooking MC's")
+
+    let msg = b"Hello from BloodChef auto magic decoder test string!"
+    let hexed = to_hex(msg, HexEncodeOptions {})
+    let b64ed = to_base64(hexed, Base64Options {})
+    let auto_raw = run_auto(b64ed, AutoOptions { depth: 3, raw_best: true })?
+    assert auto_raw.view_of().eq(msg)
+}
+
+test "recipe loop reuses precompiled flow regex across iterations" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps = parse_recipe("label top | reg '^[0-9a-f]+$' | hex | cjump top --regex '^[0-9]+$' --max 3")?
+        let input: Vec<u8> = ['1']
+        let out = bake_steps(steps, move input)?
+        // Iteration 1: "1" -> "31" (matches digits, jump 1/3)
+        // Iteration 2: "31" -> "3331" (matches digits, jump 2/3)
+        // Iteration 3: "3331" -> "33333331" (matches digits, jump 3/3)
+        // Iteration 4: "33333331" -> "3333333333333331" (max_jumps reached, exit)
+        assert std.text.from_utf8(out)? == "3333333333333331"
+    }
+}

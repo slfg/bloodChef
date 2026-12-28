@@ -157,12 +157,7 @@ priv fn cbor_emit_json(mut d: cbor.Decoder, data: [u8], mut out: std.bytes.Bytes
                 .Some(n) => {
                     for i in 0..n {
                         if i > 0 { out.push_byte(',') }
-                        let kb = std.bytes.Bytes.new()
-                        cbor_emit_json(mut d, data, mut kb)?
-                        let ks = kb.into_str_lossy()
-                        if ks.starts_with("\"") { out.push_str(ks) } else { push_json_str(mut out, ks) }
-                        out.push_byte(':')
-                        cbor_emit_json(mut d, data, mut out)?
+                        cbor_emit_map_entry(mut d, data, mut out)?
                     }
                 }
                 .None => {
@@ -172,12 +167,7 @@ priv fn cbor_emit_json(mut d: cbor.Decoder, data: [u8], mut out: std.bytes.Bytes
                         if k is .Break { let _ = try { d.break_code(data)? } catch { _ => fail chef_err("bad CBOR break") }; break }
                         if !first { out.push_byte(',') }
                         first = false
-                        let kb = std.bytes.Bytes.new()
-                        cbor_emit_json(mut d, data, mut kb)?
-                        let ks = kb.into_str_lossy()
-                        if ks.starts_with("\"") { out.push_str(ks) } else { push_json_str(mut out, ks) }
-                        out.push_byte(':')
-                        cbor_emit_json(mut d, data, mut out)?
+                        cbor_emit_map_entry(mut d, data, mut out)?
                     }
                 }
             }
@@ -185,6 +175,15 @@ priv fn cbor_emit_json(mut d: cbor.Decoder, data: [u8], mut out: std.bytes.Bytes
         }
         .BytesIndef | .TextIndef | .Break => fail chef_err("unexpected indefinite CBOR token"),
     }
+}
+
+priv fn cbor_emit_map_entry(mut d: cbor.Decoder, data: [u8], mut out: std.bytes.Bytes) fails { ChefError } {
+    let kb = std.bytes.Bytes.new()
+    cbor_emit_json(mut d, data, mut kb)?
+    let ks = kb.into_str_lossy()
+    if ks.starts_with("\"") { out.push_str(ks) } else { push_json_str(mut out, ks) }
+    out.push_byte(':')
+    cbor_emit_json(mut d, data, mut out)?
 }
 
 /// Decodes CBOR bytes to JSON using pkg/cbor.

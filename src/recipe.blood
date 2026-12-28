@@ -635,12 +635,15 @@ pub fn bake_steps_trace(steps: [RecipeStep], move input: Vec<u8>) -> Vec<u8> nee
     res.0
 }
 
-priv fn flow_regex_matches(data: [u8], pat: str) -> Option<str> fails { ChefError } {
-    let m = try {
+priv fn compile_flow_regex(pat: str) -> regex.Matcher fails { ChefError } {
+    try {
         regex.Matcher.compile(pat, regex.CompileOptions { unicode: false, budget: .Runtime })?
     } catch {
         regex.Refused { .. } => fail chef_err("invalid flow control regex '$pat'"),
     }
+}
+
+priv fn flow_regex_match(data: [u8], m: regex.Matcher) -> Option<str> {
     let spans: buf<regex.Span> = std.buf.new<regex.Span>()
     m.find_all_bytes_into(data, mut spans)
     if std.buf.len(spans) == 0 { return .None }
@@ -650,7 +653,9 @@ priv fn flow_regex_matches(data: [u8], pat: str) -> Option<str> fails { ChefErro
 
 priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) -> (Vec<u8>, Vec<str>) needs { std.sys.Random, std.sys.Clock } fails { ChefError } {
     let labels: Map<str, u64> = Map.new()
+    let matchers: Vec<Option<regex.Matcher>> = Vec.with_capacity(steps.len())
     for i in 0..steps.len() {
+        matchers.push(.None)
         match steps[i].op {
             .FlowLabel { label } => if !label.is_empty() { labels.insert(label.clone(), i) },
             _ => {}
@@ -668,7 +673,14 @@ priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) 
             .FlowReg { pat, group } => {
                 let _g = group
                 if !pat.is_empty() {
-                    if flow_regex_matches(data, pat)? is .Some(hit) {
+                    if matchers[pc] is .None {
+                        matchers[pc] = .Some(compile_flow_regex(pat)?)
+                    }
+                    let hit_opt: Option<str> = match matchers[pc] {
+                        .Some(m) => flow_regex_match(data, m),
+                        .None => .None,
+                    }
+                    if hit_opt is .Some(hit) {
                         if trace { logs.push("[${pc + 1}/${steps.len()}] reg: '$hit'") }
                     }
                 }
@@ -678,7 +690,13 @@ priv fn bake_steps_inner(steps: [RecipeStep], move input: Vec<u8>, trace: bool) 
                 let cond = if pat.is_empty() {
                     true
                 } else {
-                    let matched = flow_regex_matches(data, pat)? is .Some(_)
+                    if matchers[pc] is .None {
+                        matchers[pc] = .Some(compile_flow_regex(pat)?)
+                    }
+                    let matched = match matchers[pc] {
+                        .Some(m) => flow_regex_match(data, m) is .Some(_),
+                        .None => false,
+                    }
                     if invert { !matched } else { matched }
                 }
                 let taken = jump_counts.lookup(pc) ?? 0

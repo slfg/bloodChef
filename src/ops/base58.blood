@@ -47,30 +47,16 @@ priv fn b58_encode_raw(input: [u8], kind: Base58Alphabet) -> Vec<u8> {
         zeros += 1
     }
 
-    // Little-endian base-58 digits
-    let digits: Vec<u8> = Vec.with_capacity((input.len() - zeros) * 138 / 100 + 2)
-    for i in zeros..input.len() {
-        let carry: u64 = input[i].to_u64()
-        for d in mut digits {
-            carry += d.to_u64() * 256
-            d = (carry % 58).to_u8()
-            carry /= 58
-        }
-        while carry > 0 {
-            digits.push((carry % 58).to_u8())
-            carry /= 58
-        }
-    }
-
-    let out = std.bytes.Bytes.with_capacity(zeros + digits.len())
+    let out = std.bytes.Bytes.with_capacity(zeros + (input.len() - zeros) * 138 / 100 + 2)
     let zero_ch = alpha.byte(0)
     for _ in 0..zeros {
         out.push_byte(zero_ch)
     }
-    let idx = digits.len()
-    while idx > 0 {
-        idx -= 1
-        out.push_byte(alpha.byte(digits[idx].to_u64()))
+    if zeros < input.len() {
+        let digits = convert_digits(input[zeros..], 256, 58)
+        for i in 0..digits.len() {
+            out.push_byte(alpha.byte(digits[i].to_u64()))
+        }
     }
     out.into_vec()
 }
@@ -100,32 +86,21 @@ priv fn b58_decode_raw(input: [u8], kind: Base58Alphabet, strict: bool) -> Vec<u
         zeros += 1
     }
 
-    // Little-endian base-256 bytes
-    let buf: Vec<u8> = Vec.with_capacity((view.len() - zeros) * 733 / 1000 + 2)
+    let in_digits: Vec<u8> = Vec.with_capacity(view.len() - zeros)
     for i in zeros..view.len() {
         let .Some(val) = b58_index(alpha, view[i]) else {
             fail chef_err("invalid base58 character at byte $i")
         }
-        let carry: u64 = val.to_u64()
-        for d in mut buf {
-            carry += d.to_u64() * 58
-            d = (carry & 0xff).to_u8()
-            carry >>= 8
-        }
-        while carry > 0 {
-            buf.push((carry & 0xff).to_u8())
-            carry >>= 8
-        }
+        in_digits.push(val)
     }
 
-    let out = std.bytes.Bytes.with_capacity(zeros + buf.len())
+    let out = std.bytes.Bytes.with_capacity(zeros + in_digits.len() * 733 / 1000 + 2)
     for _ in 0..zeros {
         out.push_byte(0)
     }
-    let idx = buf.len()
-    while idx > 0 {
-        idx -= 1
-        out.push_byte(buf[idx])
+    if in_digits.len() > 0 {
+        let raw = convert_digits(in_digits, 58, 256)
+        out.push_bytes(raw)
     }
     out.into_vec()
 }

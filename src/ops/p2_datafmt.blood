@@ -62,6 +62,35 @@ priv fn push_hex_fixed(mut out: std.bytes.Bytes, v: u64, width: u64) {
     }
 }
 
+priv fn parse_hex_n(s: str, start: u64, n: u64) -> Option<u32> {
+    if start + n > s.len() { return .None }
+    let val: u32 = 0
+    for k in 0..n {
+        match std.enc.hex_nibble(s.byte(start + k)) {
+            .Some(d) => val = (val << 4) | d.to_u32(),
+            .None => return .None,
+        }
+    }
+    .Some(val)
+}
+
+priv fn try_emit_utf16_esc(s: str, mut i: u64, p0: u8, p1: u8, mut out: std.bytes.Bytes) -> bool {
+    if i + 6 > s.len() { return false }
+    let .Some(val) = parse_hex_n(s, i + 2, 4) else { return false }
+    if val >= 0xd800 && val <= 0xdbff && i + 12 <= s.len() && s.byte(i + 6) == p0 && s.byte(i + 7) == p1 {
+        if parse_hex_n(s, i + 8, 4) is .Some(lo) && lo >= 0xdc00 && lo <= 0xdfff {
+            let _ok = push_utf8(mut out, 0x10000 + ((val - 0xd800) << 10) + (lo - 0xdc00))
+            i += 12
+            return true
+        }
+    }
+    if push_utf8(mut out, val) {
+        i += 6
+        return true
+    }
+    false
+}
+
 /// Escapes or unescapes Unicode characters across JS (\uHHHH/\u{...}), CSS (\HHHH ), HTML (&#xHHHH;/&#DDDD;), Python (\UHHHHHHHH), and %uXXXX.
 pub fn run_uni_escape(input: [u8], opts: UniEscOptions) -> Vec<u8> fails { ChefError } {
     let s = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("u-escape expects UTF-8") }
@@ -111,41 +140,12 @@ pub fn run_uni_escape(input: [u8], opts: UniEscOptions) -> Vec<u8> fails { ChefE
     while i < s.len() {
         let b = s.byte(i)
         if b == '%' && i + 6 <= s.len() && s.byte(i + 1) == 'u' {
-            let val: u32 = 0
-            let ok = for k in 0..4u64 {
-                match std.enc.hex_nibble(s.byte(i + 2 + k)) {
-                    .Some(d) => val = (val << 4) | d.to_u32(),
-                    .None => break false,
-                }
-            } else { true }
-            if ok {
-                if val >= 0xd800 && val <= 0xdbff && i + 12 <= s.len() && s.byte(i + 6) == '%' && s.byte(i + 7) == 'u' {
-                    let lo: u32 = 0
-                    let lok = for k in 0..4u64 {
-                        match std.enc.hex_nibble(s.byte(i + 8 + k)) {
-                            .Some(d) => lo = (lo << 4) | d.to_u32(),
-                            .None => break false,
-                        }
-                    } else { true }
-                    if lok && lo >= 0xdc00 && lo <= 0xdfff {
-                        let _ok = push_utf8(mut out, 0x10000 + ((val - 0xd800) << 10) + (lo - 0xdc00))
-                        i += 12; continue
-                    }
-                }
-                if push_utf8(mut out, val) { i += 6; continue }
-            }
+            if try_emit_utf16_esc(s, mut i, '%', 'u', mut out) { continue }
         }
         if b == '\\' && i + 1 < s.len() {
             let n = s.byte(i + 1)
             if n == 'U' && i + 10 <= s.len() {
-                let val: u32 = 0
-                let ok = for k in 0..8u64 {
-                    match std.enc.hex_nibble(s.byte(i + 2 + k)) {
-                        .Some(d) => val = (val << 4) | d.to_u32(),
-                        .None => break false,
-                    }
-                } else { true }
-                if ok && push_utf8(mut out, val) { i += 10; continue }
+                if parse_hex_n(s, i + 2, 8) is .Some(val) && push_utf8(mut out, val) { i += 10; continue }
             }
             if n == 'u' && i + 2 < s.len() && s.byte(i + 2) == '{' {
                 let j = i + 3; let cp: u32 = 0; let digits: u64 = 0
@@ -160,29 +160,7 @@ pub fn run_uni_escape(input: [u8], opts: UniEscOptions) -> Vec<u8> fails { ChefE
                 }
             }
             if n == 'u' && i + 6 <= s.len() {
-                let val: u32 = 0
-                let ok = for k in 0..4u64 {
-                    match std.enc.hex_nibble(s.byte(i + 2 + k)) {
-                        .Some(d) => val = (val << 4) | d.to_u32(),
-                        .None => break false,
-                    }
-                } else { true }
-                if ok {
-                    if val >= 0xd800 && val <= 0xdbff && i + 12 <= s.len() && s.byte(i + 6) == '\\' && s.byte(i + 7) == 'u' {
-                        let lo: u32 = 0
-                        let lok = for k in 0..4u64 {
-                            match std.enc.hex_nibble(s.byte(i + 8 + k)) {
-                                .Some(d) => lo = (lo << 4) | d.to_u32(),
-                                .None => break false,
-                            }
-                        } else { true }
-                        if lok && lo >= 0xdc00 && lo <= 0xdfff {
-                            let _ok = push_utf8(mut out, 0x10000 + ((val - 0xd800) << 10) + (lo - 0xdc00))
-                            i += 12; continue
-                        }
-                    }
-                    if push_utf8(mut out, val) { i += 6; continue }
-                }
+                if try_emit_utf16_esc(s, mut i, '\\', 'u', mut out) { continue }
             }
             // CSS hex escape \HHHH( )
             if std.enc.hex_nibble(n) is .Some(_) {
@@ -527,14 +505,7 @@ priv fn rison_parse_val(s: str, mut pos: u64, depth: u64) -> JVal fails { ChefEr
         }
         fail chef_err("unterminated Rison string")
     } else if b == '-' || (b >= '0' && b <= '9') {
-        let start = pos; let is_float = false
-        while pos < s.len() {
-            let c = s.byte(pos)
-            if c == '.' || c == 'e' || c == 'E' { is_float = true }
-            if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' { pos += 1 }
-            else { break }
-        }
-        .Num { raw: s[start..pos].clone(), is_float }
+        scan_json_num(s, mut pos)
     } else if rison_id_start(b) {
         let start = pos
         while pos < s.len() && rison_id_char(s.byte(pos)) { pos += 1 }

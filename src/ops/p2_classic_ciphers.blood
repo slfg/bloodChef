@@ -199,21 +199,32 @@ pub fn run_substitute(input: [u8], plain_a: str, cipher_a: str, decode: bool) ->
 }
 
 // --- 6. ROT13 Brute Force (ranked by English score) ---
-struct RotCand { shift: u64, score: f64, text: str }
+@derive(Copy)
+struct RotCand { shift: u64, score: f64 }
+
+priv fn rot_alpha_apply(input: [u8], sh: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if b >= 'a' && b <= 'z' { buf.push_byte('a' + (((b - 'a').to_u64() + sh) % 26).to_u8()) }
+        else if b >= 'A' && b <= 'Z' { buf.push_byte('A' + (((b - 'A').to_u64() + sh) % 26).to_u8()) }
+        else { buf.push_byte(b) }
+    }
+    buf.into_vec()
+}
 
 pub fn run_rot13_brute(input: [u8], top: u64) -> Vec<u8> {
-    let cands: Vec<RotCand> = []
+    let cands: Vec<RotCand> = Vec.with_capacity(26)
     for sh in 0..26u64 {
-        let buf = std.bytes.Bytes.with_capacity(input.len())
+        let score: f64 = 0.0
         for i in 0..input.len() {
             let b = input[i]
-            if b >= 'a' && b <= 'z' { buf.push_byte('a' + (((b - 'a').to_u64() + sh) % 26).to_u8()) }
-            else if b >= 'A' && b <= 'Z' { buf.push_byte('A' + (((b - 'A').to_u64() + sh) % 26).to_u8()) }
-            else { buf.push_byte(b) }
+            let dec: u8 = if b >= 'a' && b <= 'z' { 'a' + (((b - 'a').to_u64() + sh) % 26).to_u8() }
+                else if b >= 'A' && b <= 'Z' { 'A' + (((b - 'A').to_u64() + sh) % 26).to_u8() }
+                else { b }
+            score += xor_byte_score(dec)
         }
-        let v = buf.into_vec()
-        let sc = score_english(v)
-        cands.push(RotCand { shift: sh, score: sc, text: std.text.from_utf8_lossy(v) })
+        cands.push(RotCand { shift: sh, score })
     }
     cands.sort_by { a, b =>
         if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.shift.cmp(b.shift) }
@@ -222,7 +233,8 @@ pub fn run_rot13_brute(input: [u8], top: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for i in 0..lim {
         let dec = (26 - cands[i].shift) % 26
-        out.push_str("ROT${cands[i].shift} (dec=$dec)\tscore=${format_fixed(cands[i].score, 2)}\t${cands[i].text.trim()}\n")
+        let text = std.text.from_utf8_lossy(rot_alpha_apply(input, cands[i].shift))
+        out.push_str("ROT${cands[i].shift} (dec=$dec)\tscore=${format_fixed(cands[i].score, 2)}\t${text.trim()}\n")
     }
     out.into_vec()
 }

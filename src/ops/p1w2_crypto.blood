@@ -138,15 +138,7 @@ priv fn pkcs7_pad8(data: [u8]) -> Vec<u8> {
 }
 
 priv fn pkcs7_unpad8(data: [u8]) -> Vec<u8> fails { ChefError } {
-    if data.len() == 0 || data.len() % 8 != 0 { fail chef_err("invalid PKCS#7 8-byte padded length") }
-    let pad = data[data.len() - 1].to_u64()
-    if pad == 0 || pad > 8 || pad > data.len() { fail chef_err("invalid PKCS#7 padding") }
-    for i in (data.len() - pad)..data.len() {
-        if data[i].to_u64() != pad { fail chef_err("invalid PKCS#7 padding bytes") }
-    }
-    let out = std.bytes.Bytes.with_capacity(data.len() - pad)
-    out.push_bytes(data[0..(data.len() - pad)])
-    out.into_vec()
+    pkcs7_unpad_bs(data, 8)?
 }
 
 @derive(Copy)

@@ -57,13 +57,7 @@ pub fn from_base64(input: [u8], opts: Base64Options) -> Vec<u8> fails { ChefErro
         }
     }
 
-    let cleaned = std.bytes.Bytes.with_capacity(input.len())
-    for i in 0..input.len() {
-        let b = input[i]
-        if !is_ascii_ws(b) {
-            cleaned.push_byte(b)
-        }
-    }
+    let cleaned = strip_ascii_ws(input)
     try {
         std.enc.base64_decode_vec_with(cleaned, opts.alphabet, .Lenient)?
     } catch {

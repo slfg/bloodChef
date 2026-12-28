@@ -1,0 +1,61 @@
+# Settings for bandage. Everything is optional; what is commented out is the default.
+
+# Path globs. Nothing is reported in these files, and what they use still counts as used.
+# ignore = ["gen/**"]
+
+# Full names something outside the workspace calls. `*` matches anything.
+# entry = ["app.plugins.*"]
+
+# Packages with users outside the workspace: their public items are never `unused-export`.
+# public_packages = ["client"]
+
+# Dependencies to keep though nothing here uses them.
+# ignore_dependencies = ["tls"]
+
+# Namespaces from the top down. Each may use only the ones after it.
+# layers = ["app.view", "app.logic", "app.store"]
+
+# "error" fails the run, "warn" is only reported, "off" is not looked for.
+[rules]
+# unused-file = "error"
+# unused-function = "error"
+# unused-type = "error"
+# unused-const = "error"
+# unused-service = "warn"
+# unused-export = "warn"
+# test-only-definition = "warn"
+# unused-variant = "warn"
+# unbuilt-variant = "warn"
+# unused-field = "warn"
+# unused-dependency = "error"
+# unlisted-dependency = "error"
+# test-only-dependency = "warn"
+# package-cycle = "error"
+# namespace-cycle = "warn"
+# boundary-violation = "error"
+# internal-use = "warn"
+# code-duplication = "warn"
+# duplicate-function = "warn"
+# high-complexity = "warn"
+# new-access = "off"
+# untested-change = "off"
+# parse-error = "error"
+# stale-suppression = "warn"
+# missing-suppression-reason = "off"
+
+# [duplication]
+# min_tokens = 50
+# min_lines = 5
+# threshold = 5.0          # fail when more than this percentage of lines is repeated
+# include_tests = false
+
+# [complexity]
+# max = 25
+
+# [[boundary]]
+# from = "app.domain"      # this namespace and everything under it
+# deny = ["app.http"]      # or: allow = ["std", "app.types"], and nothing else
+
+# [[boundary]]
+# to = "std.sys.Process.exit"     # a namespace, a package or one definition
+# only_from = ["app.cli"]

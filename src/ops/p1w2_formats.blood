@@ -115,19 +115,21 @@ priv fn jparse_val(s: str, mut pos: u64, depth: u64) -> JVal fails { ChefError }
             }
             .Obj { keys, vals }
         }
-        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
-            let start = pos
-            let is_float = false
-            while pos < s.len() {
-                let c = s.byte(pos)
-                if c == '.' || c == 'e' || c == 'E' { is_float = true }
-                if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' { pos += 1 }
-                else { break }
-            }
-            .Num { raw: s[start..pos].clone(), is_float }
-        }
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => scan_json_num(s, mut pos),
         _ => fail chef_err("unexpected JSON token at byte $pos"),
     }
+}
+
+pub fn scan_json_num(s: str, mut pos: u64) -> JVal {
+    let start = pos
+    let is_float = false
+    while pos < s.len() {
+        let c = s.byte(pos)
+        if c == '.' || c == 'e' || c == 'E' { is_float = true }
+        if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' { pos += 1 }
+        else { break }
+    }
+    .Num { raw: s[start..pos].clone(), is_float }
 }
 
 pub fn parse_json_ast(input: [u8]) -> JVal fails { ChefError } {
@@ -197,11 +199,14 @@ pub fn run_json_to_csv(input: [u8]) -> Vec<u8> fails { ChefError } {
     let .Arr { items } = root else { fail chef_err("json2csv expects a JSON array of objects") }
     if items.len() == 0 { return [] }
     let cols: Vec<str> = []
-    let seen: Set<str> = Set.new()
+    let col_idx: Map<str, u64> = Map.new()
     for i in 0..items.len() {
         if items[i] is .Obj { keys, .. } {
             for j in 0..keys.len() {
-                if seen.insert(keys[j].clone()) { cols.push(keys[j].clone()) }
+                if col_idx.lookup(keys[j]) is .None {
+                    col_idx.insert(keys[j].clone(), cols.len())
+                    cols.push(keys[j].clone())
+                }
             }
         }
     }
@@ -211,16 +216,28 @@ pub fn run_json_to_csv(input: [u8]) -> Vec<u8> fails { ChefError } {
         csv_push_cell(mut out, cols[j])
     }
     out.push_byte('\n')
+    let row_cells: Vec<str> = Vec.with_capacity(cols.len())
+    let row_ver: Vec<u64> = Vec.with_capacity(cols.len())
+    for _ in 0..cols.len() {
+        row_cells.push("")
+        row_ver.push(0)
+    }
     for i in 0..items.len() {
         if items[i] is .Obj { keys, vals } {
+            let ver = i + 1
+            for k in 0..keys.len() {
+                if col_idx.lookup(keys[k]) is .Some(ci) {
+                    if row_ver[ci] != ver {
+                        row_ver[ci] = ver
+                        row_cells[ci] = jval_to_csv_cell(vals[k])
+                    }
+                }
+            }
             for j in 0..cols.len() {
                 if j > 0 { out.push_byte(',') }
-                let col = cols[j]
-                let cell = ""
-                for k in 0..keys.len() {
-                    if keys[k] == col { cell = jval_to_csv_cell(vals[k]); break }
+                if row_ver[j] == ver {
+                    csv_push_cell(mut out, row_cells[j])
                 }
-                csv_push_cell(mut out, cell)
             }
             out.push_byte('\n')
         }
@@ -393,17 +410,13 @@ pub fn run_msgpack_encode(input: [u8]) -> Vec<u8> fails { ChefError } {
     out.into_vec()
 }
 
-priv fn bson_u32_le(b: [u8], pos: u64) -> u64 {
-    b[pos].to_u64() | (b[pos + 1].to_u64() << 8) | (b[pos + 2].to_u64() << 16) | (b[pos + 3].to_u64() << 24)
-}
-
 priv fn bson_u64_le(b: [u8], pos: u64) -> u64 {
-    bson_u32_le(b, pos) | (bson_u32_le(b, pos + 4) << 32)
+    rd_u32_le_u64(b, pos) | (rd_u32_le_u64(b, pos + 4) << 32)
 }
 
 priv fn bson_doc_to_json(data: [u8], pos: u64, is_arr: bool, mut out: std.bytes.Bytes) -> u64 fails { ChefError } {
     if pos + 5 > data.len() { fail chef_err("truncated BSON document") }
-    let total = bson_u32_le(data, pos)
+    let total = rd_u32_le_u64(data, pos)
     let end = pos + total
     if total < 5 || end > data.len() { fail chef_err("invalid BSON document length $total") }
     out.push_byte(if is_arr { '[' } else { '{' })
@@ -431,7 +444,7 @@ priv fn bson_doc_to_json(data: [u8], pos: u64, is_arr: bool, mut out: std.bytes.
             }
             0x02 => {
                 if cur + 4 > end { fail chef_err("truncated BSON string len") }
-                let sl = bson_u32_le(data, cur); cur += 4
+                let sl = rd_u32_le_u64(data, cur); cur += 4
                 if sl == 0 || cur + sl > end { fail chef_err("invalid BSON string") }
                 push_json_str(mut out, std.text.from_utf8_lossy(data[cur..(cur + sl - 1)]))
                 cur += sl
@@ -440,7 +453,7 @@ priv fn bson_doc_to_json(data: [u8], pos: u64, is_arr: bool, mut out: std.bytes.
             0x04 => { cur = bson_doc_to_json(data, cur, true, mut out)? }
             0x05 => {
                 if cur + 5 > end { fail chef_err("truncated BSON binary") }
-                let bl = bson_u32_le(data, cur); cur += 5
+                let bl = rd_u32_le_u64(data, cur); cur += 5
                 if cur + bl > end { fail chef_err("truncated BSON binary data") }
                 out.push_str("\"0x${std.enc.hex_str_in(data[cur..(cur + bl)], .Lower)}\"")
                 cur += bl
@@ -463,7 +476,7 @@ priv fn bson_doc_to_json(data: [u8], pos: u64, is_arr: bool, mut out: std.bytes.
             0x0a | 0x06 => out.push_str("null"),
             0x10 => {
                 if cur + 4 > end { fail chef_err("truncated BSON int32") }
-                let v = bson_u32_le(data, cur).to_u32().to_i32()
+                let v = rd_u32_le_u64(data, cur).to_u32().to_i32()
                 out.push_i64(v.to_i64())
                 cur += 4
             }

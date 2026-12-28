@@ -18,13 +18,7 @@ pub fn run_base32(input: [u8], opts: Base32Options) -> Vec<u8> fails { ChefError
             std.Malformed { at } => fail chef_err("invalid base32 input at byte $at"),
         }
     }
-    let cleaned = std.bytes.Bytes.with_capacity(input.len())
-    for i in 0..input.len() {
-        let b = input[i]
-        if !is_ascii_ws(b) {
-            cleaned.push_byte(b)
-        }
-    }
+    let cleaned = strip_ascii_ws(input)
     try {
         std.enc.base32_decode_vec(cleaned, opts.alphabet)?
     } catch {

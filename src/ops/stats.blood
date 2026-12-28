@@ -29,17 +29,6 @@ struct BigramEntry {
     count: u64
 }
 
-priv fn stats_english_freq(idx: u64) -> f64 {
-    match idx {
-        0 => 0.08167, 1 => 0.01492, 2 => 0.02782, 3 => 0.04253, 4 => 0.12702,
-        5 => 0.02228, 6 => 0.02015, 7 => 0.06094, 8 => 0.06966, 9 => 0.00153,
-        10 => 0.00772, 11 => 0.04025, 12 => 0.02406, 13 => 0.06749, 14 => 0.07507,
-        15 => 0.01929, 16 => 0.00095, 17 => 0.05987, 18 => 0.06327, 19 => 0.09056,
-        20 => 0.02758, 21 => 0.00978, 22 => 0.02360, 23 => 0.00150, 24 => 0.01974,
-        _ => 0.00074,
-    }
-}
-
 priv fn byte_label(b: u8) -> str {
     let s = std.bytes.Bytes.with_capacity(4)
     if b == '\n' { return "\\n" }
@@ -99,7 +88,7 @@ pub fn run_stats(input: [u8], opts: StatsOptions) -> Vec<u8> {
     if letter_total > 0 {
         let lf = letter_total.to_f64()
         for i in 0..26u64 {
-            let exp = stats_english_freq(i) * lf
+            let exp = english_letter_freq(i) * lf
             let diff = letter_counts[i].to_f64() - exp
             chi_sq += (diff * diff) / exp
         }

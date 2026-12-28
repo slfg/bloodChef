@@ -1,7 +1,6 @@
 namespace bloodchef
 
 const BZIP2_MAX_OUTPUT: u64 = 67_108_864
-const BZIP2_MAX_ALPHA: u64 = 258
 const BZIP2_MAX_CODE_LEN: u64 = 20
 
 @derive(Copy)

@@ -47,11 +47,6 @@ pub fn run_dechunk(input: [u8]) -> Vec<u8> fails { ChefError } {
     out.into_vec()
 }
 
-priv fn u16_be(b: [u8], pos: u64) -> u64 { (b[pos].to_u64() << 8) | b[pos + 1].to_u64() }
-priv fn u32_be(b: [u8], pos: u64) -> u64 {
-    (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
-}
-
 priv fn fmt_mac(b: [u8], sep: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..6u64 {
@@ -85,7 +80,7 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
             if input.len() < 14 { fail chef_err("Ethernet frame too short (< 14 bytes)") }
             let dst = fmt_mac(input[0..6], ":")
             let src = fmt_mac(input[6..12], ":")
-            let etype = u16_be(input, 12)
+            let etype = rd_u16_be(input, 12)
             let ename = match etype { 0x0800 => "IPv4", 0x0806 => "ARP", 0x86dd => "IPv6", 0x8100 => "VLAN", _ => "unknown" }
             std.bytes.of_str("dst:     $dst\nsrc:     $src\ntype:    0x${std.enc.hex_str_in(input[12..14], .Lower)} ($ename)\npayload: ${input.len() - 14} bytes\n")
         }
@@ -93,7 +88,7 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
             if input.len() < 20 { fail chef_err("IPv4 header too short (< 20 bytes)") }
             let ver = (input[0] >> 4).to_u64()
             let ihl = (input[0] & 0x0f).to_u64() * 4
-            let tot = u16_be(input, 2)
+            let tot = rd_u16_be(input, 2)
             let ttl = input[8].to_u64()
             let proto_n = input[9].to_u64()
             let pname = match proto_n { 1 => "ICMP", 6 => "TCP", 17 => "UDP", _ => "other" }
@@ -111,10 +106,10 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
         }
         .Tcp => {
             if input.len() < 20 { fail chef_err("TCP header too short (< 20 bytes)") }
-            let sport = u16_be(input, 0)
-            let dport = u16_be(input, 2)
-            let seq = u32_be(input, 4)
-            let ack = u32_be(input, 8)
+            let sport = rd_u16_be(input, 0)
+            let dport = rd_u16_be(input, 2)
+            let seq = rd_u32_be_u64(input, 4)
+            let ack = rd_u32_be_u64(input, 8)
             let off = ((input[12] >> 4) & 0x0f).to_u64() * 4
             let flags = input[13]
             let fl: Vec<str> = []
@@ -124,7 +119,7 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
             if (flags & 0x04) != 0 { fl.push("RST") }
             if (flags & 0x08) != 0 { fl.push("PSH") }
             if (flags & 0x20) != 0 { fl.push("URG") }
-            let win = u16_be(input, 14)
+            let win = rd_u16_be(input, 14)
             std.bytes.of_str("src_port: $sport\ndst_port: $dport\nseq:      $seq\nack:      $ack\nhdr_len:  $off bytes\nflags:    ${std.text.join(fl, ",")}\nwindow:   $win\n")
         }
         .StripTcp => {
@@ -137,9 +132,9 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
         }
         .Udp => {
             if input.len() < 8 { fail chef_err("UDP header too short (< 8 bytes)") }
-            let sport = u16_be(input, 0)
-            let dport = u16_be(input, 2)
-            let len = u16_be(input, 4)
+            let sport = rd_u16_be(input, 0)
+            let dport = rd_u16_be(input, 2)
+            let len = rd_u16_be(input, 4)
             let ck = std.enc.hex_str_in(input[6..8], .Lower)
             std.bytes.of_str("src_port: $sport\ndst_port: $dport\nlength:   $len\nchecksum: 0x$ck\n")
         }
@@ -155,7 +150,7 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
             let cname = match ctype { 20 => "ChangeCipherSpec", 21 => "Alert", 22 => "Handshake", 23 => "ApplicationData", _ => "unknown" }
             let maj = input[1].to_u64()
             let min = input[2].to_u64()
-            let rlen = u16_be(input, 3)
+            let rlen = rd_u16_be(input, 3)
             if mode is .Tls {
                 return std.bytes.of_str("content_type: $ctype ($cname)\nversion:      $maj.$min\nlength:       $rlen\navailable:    ${input.len() - 5}\n")
             }
@@ -163,17 +158,12 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
             if ctype != 22 || input.len() < 43 || input[5] != 1 {
                 fail chef_err("JA3 requires a TLS Handshake ClientHello record")
             }
-            let pos: u64 = 9
-            let ch_ver = u16_be(input, pos); pos += 2
-            pos += 32 // random
-            let sid_len = input[pos].to_u64(); pos += 1 + sid_len
-            if pos + 2 > input.len() { fail chef_err("truncated ClientHello cipher suites") }
-            let cs_len = u16_be(input, pos); pos += 2
-            if pos + cs_len > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+            let ch_ver = rd_u16_be(input, 9)
+            let (pos, cs_len) = tls_ch_cs_header(input)?
             let cs_list: Vec<str> = []
             let ci: u64 = 0
             while ci + 1 < cs_len {
-                let c = u16_be(input, pos + ci)
+                let c = rd_u16_be(input, pos + ci)
                 if (c & 0x0f0f) != 0x0a0a { cs_list.push(std.text.show(c)) } // skip GREASE
                 ci += 2
             }
@@ -184,19 +174,19 @@ pub fn run_pkt(input: [u8], mode: PktMode) -> Vec<u8> fails { ChefError } {
             let groups: Vec<str> = []
             let pfmts: Vec<str> = []
             if pos + 2 <= input.len() {
-                let ext_total = u16_be(input, pos); pos += 2
+                let ext_total = rd_u16_be(input, pos); pos += 2
                 let ext_end = if pos + ext_total <= input.len() { pos + ext_total } else { input.len() }
                 while pos + 4 <= ext_end {
-                    let et = u16_be(input, pos)
-                    let el = u16_be(input, pos + 2)
+                    let et = rd_u16_be(input, pos)
+                    let el = rd_u16_be(input, pos + 2)
                     pos += 4
                     if (et & 0x0f0f) != 0x0a0a {
                         exts.push(std.text.show(et))
                         if et == 10 && el >= 2 && pos + el <= ext_end {
-                            let gl = u16_be(input, pos)
+                            let gl = rd_u16_be(input, pos)
                             let gi: u64 = 2
                             while gi + 1 < 2 + gl && gi + 1 < el {
-                                let g = u16_be(input, pos + gi)
+                                let g = rd_u16_be(input, pos + gi)
                                 if (g & 0x0f0f) != 0x0a0a { groups.push(std.text.show(g)) }
                                 gi += 2
                             }
@@ -304,7 +294,9 @@ pub fn run_ip_group(input: [u8], prefix: u64) -> Vec<u8> fails { ChefError } {
     if prefix > 32 { fail usage_err("IPv4 prefix must be 0..=32") }
     let mask: u32 = if prefix == 0 { 0 } else { (0xffffffffu64 << (32 - prefix) & 0xffffffff).to_u32() }
     let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => fail chef_err("ipgroup expects UTF-8") }
-    let buckets: Map<str, Vec<str>> = Map.new()
+    let bucket_idx: Map<str, u64> = Map.new()
+    let group_keys: Vec<str> = []
+    let groups: Vec<Vec<str>> = []
     for line in text.lines() {
         let s = line.trim()
         if s.is_empty() { continue }
@@ -312,16 +304,24 @@ pub fn run_ip_group(input: [u8], prefix: u64) -> Vec<u8> fails { ChefError } {
         let addr_u: u32 = ip.addr
         let net = addr_u & mask
         let key = "${(net >> 24).to_u64()}.${((net >> 16) & 0xff).to_u64()}.${((net >> 8) & 0xff).to_u64()}.${(net & 0xff).to_u64()}/$prefix"
-        let list = buckets.lookup(key.clone()) ?? []
-        list.push(s.clone())
-        buckets.insert(key, list)
+        if bucket_idx.lookup(key) is .Some(idx) {
+            groups[idx].push(s.clone())
+        } else {
+            let idx = groups.len()
+            bucket_idx.insert(key.clone(), idx)
+            group_keys.push(key)
+            groups.push([s.clone()])
+        }
     }
     let out = std.bytes.Bytes.new()
-    let keys = buckets.keys_view()
-    for i in 0..keys.len() {
-        let k = keys[i]
-        let list = buckets.lookup(k) ?? []
-        out.push_str("$k (${list.len()}): ${std.text.join(list, ", ")}\n")
+    for i in 0..group_keys.len() {
+        let list = groups[i]
+        out.push_str("${group_keys[i]} (${list.len()}): ")
+        for j in 0..list.len() {
+            if j > 0 { out.push_str(", ") }
+            out.push_str(list[j])
+        }
+        out.push_byte('\n')
     }
     out.into_vec()
 }

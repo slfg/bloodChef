@@ -87,18 +87,27 @@ priv fn rot47_apply(input: [u8], shift: u64) -> Vec<u8> {
     out.into_vec()
 }
 
-struct Rot47Cand { shift: u64, score: f64, text: str }
+@derive(Copy)
+struct Rot47Cand { shift: u64, score: f64 }
+
+priv fn rot47_score(input: [u8], shift: u64) -> f64 {
+    let score: f64 = 0.0
+    for i in 0..input.len() {
+        let b = input[i]
+        let dec = if b >= 33 && b <= 126 { (33 + ((b.to_u64() - 33 + shift) % 94)).to_u8() } else { b }
+        score += xor_byte_score(dec)
+    }
+    score
+}
 
 /// ROT47 (printable ASCII 33..=126) and English-scored brute force.
 pub fn run_rot47(input: [u8], opts: Rot47Options) -> Vec<u8> {
     if !opts.brute {
         return rot47_apply(input, 47)
     }
-    let cands: Vec<Rot47Cand> = []
+    let cands: Vec<Rot47Cand> = Vec.with_capacity(94)
     for s in 0..94u64 {
-        let dec = rot47_apply(input, s)
-        let sc = score_english(dec)
-        cands.push(Rot47Cand { shift: s, score: sc, text: std.text.from_utf8_lossy(dec) })
+        cands.push(Rot47Cand { shift: s, score: rot47_score(input, s) })
     }
     cands.sort_by { a, b =>
         if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.shift.cmp(b.shift) }
@@ -106,7 +115,8 @@ pub fn run_rot47(input: [u8], opts: Rot47Options) -> Vec<u8> {
     let shown = if opts.top == 0 || opts.top > cands.len() { cands.len() } else { opts.top }
     let out = std.bytes.Bytes.new()
     for i in 0..shown {
-        out.push_str("shift=${cands[i].shift}\tscore=${format_fixed(cands[i].score, 1)}\t${cands[i].text}\n")
+        let text = std.text.from_utf8_lossy(rot47_apply(input, cands[i].shift))
+        out.push_str("shift=${cands[i].shift}\tscore=${format_fixed(cands[i].score, 1)}\t$text\n")
     }
     out.into_vec()
 }
@@ -237,11 +247,7 @@ pub fn run_ctx1(input: [u8], opts: Ctx1Options) -> Vec<u8> fails { ChefError } {
         }
         return out.into_vec()
     }
-    let clean = std.bytes.Bytes.with_capacity(input.len())
-    for i in 0..input.len() {
-        if !is_ascii_ws(input[i]) { clean.push_byte(input[i]) }
-    }
-    let view = clean.view_of()
+    let view = strip_ascii_ws(input)
     if view.len() % 2 != 0 { fail chef_err("CTX1 input length must be even") }
     let out = std.bytes.Bytes.with_capacity(view.len() / 2)
     let prev: u8 = 0

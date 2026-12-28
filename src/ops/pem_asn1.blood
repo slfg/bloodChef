@@ -18,7 +18,6 @@ pub struct Asn1Elem {
     pub tag_class: u8
     pub constructed: bool
     pub tag_num: u64
-    pub raw_tag: u8
     pub content_start: u64
     pub content_len: u64
     pub end: u64
@@ -143,7 +142,6 @@ pub fn asn1_read_elem(data: [u8], pos: u64) -> Asn1Elem fails { ChefError } {
         tag_class,
         constructed,
         tag_num,
-        raw_tag: first,
         content_start: i,
         content_len: len,
         end: i + len,

@@ -32,19 +32,111 @@ priv fn digit_char_radix(v: u64, upper: bool) -> u8 {
     }
 }
 
+priv fn radix_chunk_params(radix: u64) -> (u64, u64) {
+    // Returns (chunk_digits, radix^chunk_digits) with radix^chunk_digits <= 0xffffffff.
+    let mult: u64 = 1
+    let chunk: u64 = 0
+    while mult <= 0xffffffffu64 / radix {
+        mult *= radix
+        chunk += 1
+    }
+    (chunk, mult)
+}
+
 priv fn convert_digits(digits: [u8], in_base: u64, out_base: u64) -> Vec<u8> {
-    // Convert big-endian digit vector from `in_base` to big-endian `out_base`.
-    let out_le: Vec<u8> = []
-    for i in 0..digits.len() {
-        let carry: u64 = digits[i].to_u64()
-        for d in mut out_le {
-            carry += d.to_u64() * in_base
-            d = (carry % out_base).to_u8()
-            carry /= out_base
+    // Skip leading zeros so chunking operates only on significant digits.
+    let start: u64 = 0
+    while start < digits.len() && digits[start] == 0 {
+        start += 1
+    }
+    if start == digits.len() {
+        return [0]
+    }
+    let sig = digits[start..]
+
+    // Phase 1: convert big-endian base-`in_base` digits into little-endian base-2^32 limbs.
+    let limbs: Vec<u32> = []
+    if in_base == 256 {
+        limbs = Vec.with_capacity((sig.len() + 3) / 4)
+        let pos = sig.len()
+        while pos > 0 {
+            let take = if pos >= 4 { 4 } else { pos }
+            let lo = pos - take
+            let v: u32 = 0
+            for k in lo..pos {
+                v = (v << 8) | sig[k].to_u32()
+            }
+            limbs.push(v)
+            pos = lo
         }
-        while carry > 0 {
-            out_le.push((carry % out_base).to_u8())
-            carry /= out_base
+    } else {
+        let (in_chunk, _) = radix_chunk_params(in_base)
+        let i: u64 = 0
+        while i < sig.len() {
+            let end = if i + in_chunk < sig.len() { i + in_chunk } else { sig.len() }
+            let val: u64 = 0
+            let mult: u64 = 1
+            for k in i..end {
+                val = val * in_base + sig[k].to_u64()
+                mult *= in_base
+            }
+            let carry = val
+            for limb in mut limbs {
+                let cur = limb.to_u64() * mult + carry
+                limb = (cur & 0xffffffffu64).to_u32()
+                carry = cur >> 32
+            }
+            while carry > 0 {
+                limbs.push((carry & 0xffffffffu64).to_u32())
+                carry >>= 32
+            }
+            i = end
+        }
+    }
+
+    // Phase 2: convert little-endian base-2^32 limbs into big-endian base-`out_base` digits.
+    let out_le: Vec<u8> = []
+    if out_base == 256 {
+        out_le = Vec.with_capacity(limbs.len() * 4)
+        for i in 0..limbs.len() {
+            let w = limbs[i]
+            if i + 1 < limbs.len() {
+                out_le.push((w & 0xff).to_u8())
+                out_le.push(((w >> 8) & 0xff).to_u8())
+                out_le.push(((w >> 16) & 0xff).to_u8())
+                out_le.push(((w >> 24) & 0xff).to_u8())
+            } else {
+                while w > 0 {
+                    out_le.push((w & 0xff).to_u8())
+                    w >>= 8
+                }
+            }
+        }
+    } else {
+        let (out_chunk, out_mult) = radix_chunk_params(out_base)
+        while limbs.len() > 0 {
+            let rem: u64 = 0
+            let j = limbs.len()
+            while j > 0 {
+                j -= 1
+                let cur = (rem << 32) | limbs[j].to_u64()
+                limbs[j] = (cur / out_mult).to_u32()
+                rem = cur % out_mult
+            }
+            while limbs.len() > 0 && limbs[limbs.len() - 1] == 0 {
+                let _ = limbs.pop() ?? 0
+            }
+            if limbs.len() > 0 {
+                for _ in 0..out_chunk {
+                    out_le.push((rem % out_base).to_u8())
+                    rem /= out_base
+                }
+            } else {
+                while rem > 0 {
+                    out_le.push((rem % out_base).to_u8())
+                    rem /= out_base
+                }
+            }
         }
     }
     if out_le.len() == 0 {

@@ -114,7 +114,6 @@ struct DomNode {
     attrs_v: Vec<str>
     text: str
     parent: i64
-    raw_open: str
 }
 
 priv fn dom_is_void(tag: str) -> bool {
@@ -151,7 +150,6 @@ priv fn parse_dom(s: str, html_mode: bool) -> Vec<DomNode> {
                 }
                 continue
             }
-            let raw_st = i
             i += 1
             let tst = i
             while i < s.len() && !is_ascii_ws(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
@@ -187,7 +185,7 @@ priv fn parse_dom(s: str, html_mode: bool) -> Vec<DomNode> {
             }
             let parent: i64 = if stack.len() > 0 { stack[stack.len() - 1] } else { -1 }
             let idx = nodes.len().to_i64()
-            nodes.push(DomNode { tag: tag.clone(), attrs_k: ak, attrs_v: av, text: "", parent, raw_open: s[raw_st..i].clone() })
+            nodes.push(DomNode { tag: tag.clone(), attrs_k: ak, attrs_v: av, text: "", parent })
             if !self_close && !(html_mode && dom_is_void(tag)) { stack.push(idx) }
         } else {
             let st = i; while i < s.len() && s.byte(i) != '<' { i += 1 }
@@ -371,14 +369,6 @@ pub fn run_xpath(input: [u8], expr: str) -> Vec<u8> fails { ChefError } {
 }
 
 // === Audio Metadata Extractor (WAV/FLAC/OGG/MP3/M4A) ===
-priv fn u32_le_a(b: [u8], pos: u64) -> u64 {
-    b[pos].to_u64() | (b[pos + 1].to_u64() << 8) | (b[pos + 2].to_u64() << 16) | (b[pos + 3].to_u64() << 24)
-}
-priv fn u16_le_a(b: [u8], pos: u64) -> u64 { b[pos].to_u64() | (b[pos + 1].to_u64() << 8) }
-priv fn u32_be_a(b: [u8], pos: u64) -> u64 {
-    (b[pos].to_u64() << 24) | (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
-}
-
 pub fn run_audio_meta(input: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     if input.len() >= 12 && std.text.from_utf8_lossy(input[0..4]) == "RIFF" && std.text.from_utf8_lossy(input[8..12]) == "WAVE" {
@@ -386,14 +376,14 @@ pub fn run_audio_meta(input: [u8]) -> Vec<u8> {
         let pos: u64 = 12
         while pos + 8 <= input.len() {
             let cid = std.text.from_utf8_lossy(input[pos..(pos + 4)])
-            let csz = u32_le_a(input, pos + 4)
+            let csz = rd_u32_le_u64(input, pos + 4)
             pos += 8
             if pos + csz > input.len() { break }
             if cid == "fmt " && csz >= 16 {
-                let afmt = u16_le_a(input, pos)
-                let ch = u16_le_a(input, pos + 2)
-                let sr = u32_le_a(input, pos + 4)
-                let bps = u16_le_a(input, pos + 14)
+                let afmt = rd_u16_le(input, pos)
+                let ch = rd_u16_le(input, pos + 2)
+                let sr = rd_u32_le_u64(input, pos + 4)
+                let bps = rd_u16_le(input, pos + 14)
                 let cname = match afmt { 1 => "PCM", 3 => "IEEE Float", 6 => "A-law", 7 => "mu-law", _ => "other" }
                 out.push_str("codec: $cname ($afmt)\nchannels: $ch\nsample_rate: $sr Hz\nbits_per_sample: $bps\n")
             } else if cid == "data" {
@@ -420,15 +410,15 @@ pub fn run_audio_meta(input: [u8]) -> Vec<u8> {
                 out.push_str("sample_rate: $sr Hz\nchannels: $ch\nbits_per_sample: $bps\n")
             } else if btype == 4 && blen >= 8 {
                 let vp = pos
-                let vlen = u32_le_a(input, vp); vp += 4
+                let vlen = rd_u32_le_u64(input, vp); vp += 4
                 if vp + vlen <= pos + blen {
                     out.push_str("vendor: ${std.text.from_utf8_lossy(input[vp..(vp + vlen)])}\n")
                     vp += vlen
                     if vp + 4 <= pos + blen {
-                        let cnt = u32_le_a(input, vp); vp += 4
+                        let cnt = rd_u32_le_u64(input, vp); vp += 4
                         for _ in 0..cnt {
                             if vp + 4 > pos + blen { break }
-                            let l = u32_le_a(input, vp); vp += 4
+                            let l = rd_u32_le_u64(input, vp); vp += 4
                             if vp + l > pos + blen { break }
                             out.push_str("tag: ${std.text.from_utf8_lossy(input[vp..(vp + l)])}\n")
                             vp += l
@@ -447,7 +437,7 @@ pub fn run_audio_meta(input: [u8]) -> Vec<u8> {
         return out.into_vec()
     }
     if input.len() >= 4 && std.text.from_utf8_lossy(input[0..4]) == "OggS" {
-        let serial = if input.len() >= 18 { u32_le_a(input, 14) } else { 0 }
+        let serial = if input.len() >= 18 { rd_u32_le_u64(input, 14) } else { 0 }
         out.push_str("format: OGG container\nserial: $serial\nsize: ${input.len()} bytes\n")
         return out.into_vec()
     }

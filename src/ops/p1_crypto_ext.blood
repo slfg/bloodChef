@@ -18,24 +18,20 @@ priv fn tea_add(a: u32, b: u32) -> u32 { ((a.to_u64() + b.to_u64()) & 0xffffffff
 priv fn tea_sub(a: u32, b: u32) -> u32 { ((a.to_u64() + 0x100000000u64 - b.to_u64()) & 0xffffffff).to_u32() }
 priv fn tea_mul(a: u32, b: u32) -> u32 { ((a.to_u64() * b.to_u64()) & 0xffffffff).to_u32() }
 
-priv fn tea_u32_le(b: [u8], pos: u64) -> u32 {
-    b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
-}
-
 priv fn tea_put_u32_le(mut out: std.bytes.Bytes, v: u32) { out.push_u32_le(v) }
 
 /// TEA, XTEA, and XXTEA block ciphers (little-endian 32-bit words; CTF/embedded RE).
 pub fn run_tea(input: [u8], opts: TeaOptions) -> Vec<u8> fails { ChefError } {
     let key_raw = decode_key_any(opts.key, opts.key_format, "tea")?
     if key_raw.len() != 16 { fail usage_err("TEA/XTEA/XXTEA requires a 16-byte key") }
-    let k: [u32; 4] = [tea_u32_le(key_raw, 0), tea_u32_le(key_raw, 4), tea_u32_le(key_raw, 8), tea_u32_le(key_raw, 12)]
+    let k: [u32; 4] = [rd_u32_le(key_raw, 0), rd_u32_le(key_raw, 4), rd_u32_le(key_raw, 8), rd_u32_le(key_raw, 12)]
     let delta: u32 = 0x9e3779b9
 
     if opts.variant is .Xxtea {
         if input.len() < 8 || input.len() % 4 != 0 { fail chef_err("XXTEA input must be >= 8 bytes and a multiple of 4") }
         let n = input.len() / 4
         let v: Vec<u32> = Vec.with_capacity(n)
-        for i in 0..n { v.push(tea_u32_le(input, i * 4)) }
+        for i in 0..n { v.push(rd_u32_le(input, i * 4)) }
         let rounds = 6 + 52 / n
         if !opts.decrypt {
             let sum: u32 = 0
@@ -87,8 +83,8 @@ pub fn run_tea(input: [u8], opts: TeaOptions) -> Vec<u8> fails { ChefError } {
     let out = std.bytes.Bytes.with_capacity(input.len())
     let i: u64 = 0
     while i < input.len() {
-        let v0 = tea_u32_le(input, i)
-        let v1 = tea_u32_le(input, i + 4)
+        let v0 = rd_u32_le(input, i)
+        let v1 = rd_u32_le(input, i + 4)
         if opts.variant is .Tea {
             if !opts.decrypt {
                 let sum: u32 = 0
@@ -138,11 +134,11 @@ pub fn run_xsalsa20(input: [u8], key_raw: [u8], nonce_raw: [u8]) -> Vec<u8> fail
     if nonce_raw.len() != 24 { fail usage_err("xsalsa20 requires 24-byte nonce") }
     let x: [u32; 16] = [
         0x61707865,
-        tea_u32_le(key_raw, 0), tea_u32_le(key_raw, 4), tea_u32_le(key_raw, 8), tea_u32_le(key_raw, 12),
+        rd_u32_le(key_raw, 0), rd_u32_le(key_raw, 4), rd_u32_le(key_raw, 8), rd_u32_le(key_raw, 12),
         0x3320646e,
-        tea_u32_le(nonce_raw, 0), tea_u32_le(nonce_raw, 4), tea_u32_le(nonce_raw, 8), tea_u32_le(nonce_raw, 12),
+        rd_u32_le(nonce_raw, 0), rd_u32_le(nonce_raw, 4), rd_u32_le(nonce_raw, 8), rd_u32_le(nonce_raw, 12),
         0x79622d32,
-        tea_u32_le(key_raw, 16), tea_u32_le(key_raw, 20), tea_u32_le(key_raw, 24), tea_u32_le(key_raw, 28),
+        rd_u32_le(key_raw, 16), rd_u32_le(key_raw, 20), rd_u32_le(key_raw, 24), rd_u32_le(key_raw, 28),
         0x6b206574,
     ]
     for _ in 0..10u64 {
@@ -166,10 +162,7 @@ pub fn run_xsalsa20(input: [u8], key_raw: [u8], nonce_raw: [u8]) -> Vec<u8> fail
     let i: u64 = 0
     while i < input.len() {
         salsa20_block(subkey, n8, ctr, mut block)
-        let rem = input.len() - i
-        let take = if rem < 64 { rem } else { 64 }
-        for j in 0..take { out.push_byte(input[i + j] ^ block[j]) }
-        i += take
+        i += xor_block64_push(input, i, block, mut out)
         ctr += 1
     }
     out.into_vec()

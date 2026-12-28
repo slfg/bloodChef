@@ -1,23 +1,16 @@
 namespace bloodchef
 
-priv fn p1w2_u16_be(b: [u8], pos: u64) -> u64 { (b[pos].to_u64() << 8) | b[pos + 1].to_u64() }
-
 /// JA4 TLS ClientHello fingerprint (`t{ver}{sni}{cs_cnt}{ext_cnt}{alpn}_{cs_hash}_{ext_hash}`).
 pub fn run_ja4(input: [u8]) -> Vec<u8> fails { ChefError } {
     if input.len() < 43 || input[0] != 22 || input[5] != 1 {
         fail chef_err("JA4 requires a TLS Handshake ClientHello record")
     }
-    let pos: u64 = 9
-    let max_ver = p1w2_u16_be(input, pos); pos += 2
-    pos += 32 // random
-    let sid_len = input[pos].to_u64(); pos += 1 + sid_len
-    if pos + 2 > input.len() { fail chef_err("truncated ClientHello cipher suites") }
-    let cs_len = p1w2_u16_be(input, pos); pos += 2
-    if pos + cs_len > input.len() { fail chef_err("truncated ClientHello cipher suites") }
+    let max_ver = rd_u16_be(input, 9)
+    let (pos, cs_len) = tls_ch_cs_header(input)?
     let cs_hex: Vec<str> = []
     let ci: u64 = 0
     while ci + 1 < cs_len {
-        let c = p1w2_u16_be(input, pos + ci)
+        let c = rd_u16_be(input, pos + ci)
         if (c & 0x0f0f) != 0x0a0a {
             cs_hex.push(std.enc.hex_str_in(input[(pos + ci)..(pos + ci + 2)], .Lower))
         }
@@ -31,11 +24,11 @@ pub fn run_ja4(input: [u8]) -> Vec<u8> fails { ChefError } {
     let ext_hex: Vec<str> = []
     let sig_algs: Vec<str> = []
     if pos + 2 <= input.len() {
-        let ext_tot = p1w2_u16_be(input, pos); pos += 2
+        let ext_tot = rd_u16_be(input, pos); pos += 2
         let ext_end = if pos + ext_tot <= input.len() { pos + ext_tot } else { input.len() }
         while pos + 4 <= ext_end {
-            let et = p1w2_u16_be(input, pos)
-            let el = p1w2_u16_be(input, pos + 2)
+            let et = rd_u16_be(input, pos)
+            let el = rd_u16_be(input, pos + 2)
             let raw_t = input[pos..(pos + 2)]
             pos += 4
             if (et & 0x0f0f) != 0x0a0a {
@@ -51,7 +44,7 @@ pub fn run_ja4(input: [u8]) -> Vec<u8> fails { ChefError } {
                     }
                 }
                 if et == 13 && el >= 4 && pos + el <= ext_end {
-                    let sl = p1w2_u16_be(input, pos)
+                    let sl = rd_u16_be(input, pos)
                     let si: u64 = 2
                     while si + 1 < 2 + sl && si + 1 < el {
                         sig_algs.push(std.enc.hex_str_in(input[(pos + si)..(pos + si + 2)], .Lower))
@@ -62,7 +55,7 @@ pub fn run_ja4(input: [u8]) -> Vec<u8> fails { ChefError } {
                     let vl = input[pos].to_u64()
                     let vi: u64 = 1
                     while vi + 1 < 1 + vl && vi + 1 < el {
-                        let v = p1w2_u16_be(input, pos + vi)
+                        let v = rd_u16_be(input, pos + vi)
                         if (v & 0x0f0f) != 0x0a0a && v > max_ver { max_ver = v }
                         vi += 2
                     }
