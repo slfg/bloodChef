@@ -4,6 +4,18 @@ A CyberChef-inspired reverse-engineering, networking, and forensics CLI written 
 
 > **Pre-alpha notice:** Blood itself is early pre-alpha, and `std.crypto` (AES-GCM, digests, HMAC) and BLAKE3 are **unaudited — do not use them in production**.
 
+## Benchmarks vs CyberChef `11.7.0`
+
+Measured on macOS 26.4.1 (Apple Silicon `arm64`), Blood `0.0.25` release binary vs CyberChef `11.7.0` running warm in-process on Node `v24.22.3` (`1` warmup + `5` timed runs, median reported; `13/13` outputs verified identical). Every BloodChef timing **includes ~2.63 ms fresh CLI process spawn + file I/O**.
+
+![BloodChef vs CyberChef 11.7.0 End-to-End Latency](docs/benchmarks/bloodchef-vs-cyberchef.png)
+
+![BloodChef Speedup & Startup Summary](docs/benchmarks/bloodchef-startup-and-speedup.png)
+
+- **Cold start:** BloodChef CLI **`2.63 ms`** vs CyberChef `import("cyberchef")` **`1,370.3 ms`** (**`521×` faster**).
+- **Highlights:** `To Hex (1 MiB)` `30.8×`, `SHA-256 (1 MiB)` `20.4×`, `Gzip Compress (1 MiB)` `18.8×`, `To Base64 (1 MiB)` `13.1×`, `From Base64 (1.33 MiB)` `11.9×`, `Entropy (1 MiB)` `9.31×`, `XOR Brute Force (8 KiB)` `8.08×`, `DES-CBC (256 KiB)` `1.10×` (vs `node-forge`), `PBKDF2-SHA256 (200k iters)` `1.02×` (vs Node OpenSSL C++ `pbkdf2Sync`).
+- **Pure-Blood microbenchmarks (incl. startup):** `Streebog-512 (1 MiB)` `9.77 ms`, `Streebog-256 (1 MiB)` `9.74 ms`, `Fork + regex replace (5,000 lines)` `3.29 ms`, `ROT --all --byte (1 MiB)` `2.68 ms`.
+
 ## Install
 
 ### Option 1: Prebuilt binary (GitHub Releases)
@@ -227,18 +239,6 @@ All CyberChef P2 operations are implemented in pure Blood (see `bloodchef -h` fo
 ./bloodchef "bin -d | html -d" -i "00100110 01101100 01110100 00111011"
 ./bloodchef time -i "133444736000000000"
 ```
-
-## Benchmarks vs CyberChef `11.7.0`
-
-Measured on macOS 26.4.1 (Apple Silicon `arm64`), Blood `0.0.25` release binary vs CyberChef `11.7.0` running warm in-process on Node `v24.22.3` (`1` warmup + `5` timed runs, median reported; `13/13` outputs verified identical). Every BloodChef timing **includes ~2.63 ms fresh CLI process spawn + file I/O**.
-
-![BloodChef vs CyberChef 11.7.0 End-to-End Latency](docs/benchmarks/bloodchef-vs-cyberchef.png)
-
-![BloodChef Speedup & Startup Summary](docs/benchmarks/bloodchef-startup-and-speedup.png)
-
-- **Cold start:** BloodChef CLI **`2.63 ms`** vs CyberChef `import("cyberchef")` **`1,370.3 ms`** (**`521×` faster**).
-- **Highlights:** `To Hex (1 MiB)` `30.8×`, `SHA-256 (1 MiB)` `20.4×`, `Gzip Compress (1 MiB)` `18.8×`, `To Base64 (1 MiB)` `13.1×`, `From Base64 (1.33 MiB)` `11.9×`, `Entropy (1 MiB)` `9.31×`, `XOR Brute Force (8 KiB)` `8.08×`, `DES-CBC (256 KiB)` `1.10×` (vs `node-forge`), `PBKDF2-SHA256 (200k iters)` `1.02×` (vs Node OpenSSL C++ `pbkdf2Sync`).
-- **Pure-Blood microbenchmarks (incl. startup):** `Streebog-512 (1 MiB)` `9.77 ms`, `Streebog-256 (1 MiB)` `9.74 ms`, `Fork + regex replace (5,000 lines)` `3.29 ms`, `ROT --all --byte (1 MiB)` `2.68 ms`.
 
 ## Test & Rebuild
 
