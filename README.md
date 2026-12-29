@@ -58,7 +58,7 @@ bloodchef --version
 ## Layout
 
 ```text
-package.blood         Package manifest (pinned to Blood 0.0.25; 15 pure-Blood deps)
+package.blood         Package manifest (pinned to Blood 0.0.26; 15 pure-Blood deps)
 bandage.toml          Bandage static analyzer configuration (unused code, deps, duplication, complexity)
 src/
   main.blood          CLI entry point and file/stdio I/O

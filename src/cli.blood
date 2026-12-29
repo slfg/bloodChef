@@ -1,6 +1,6 @@
 namespace bloodchef
 
-pub const VERSION: str = "0.9.1"
+pub const VERSION: str = "0.9.2"
 
 pub struct IoConfig {
     pub inline_input: Option<str> = .None
