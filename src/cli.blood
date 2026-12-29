@@ -1,6 +1,6 @@
 namespace bloodchef
 
-pub const VERSION: str = "0.9.2"
+pub const VERSION: str = "0.9.3"
 
 pub struct IoConfig {
     pub inline_input: Option<str> = .None
@@ -141,7 +141,7 @@ pub fn help_text() -> str {
                 oid, x509-bundle, pubkey, ssh-key, csr, crl, jwk
       Hash/Cmp: keccak, md4, nt, ripemd160, murmur3, ssdeep, ssdeep-cmp, luhn, tcpck, xorck,
                 bcrypt-parse, lznt1, xpress [--huff [--size N]], lzstring
-      Misc/DFIR: perms, objectid, color, dates, tfmt, exif, remove-exif, id3, uuid, debruijn,
+      Misc/DFIR: perms, objectid, color, dates, tfmt, exif, remove-exif [--keep-icc], id3, uuid, debruijn,
                  totp, jsfmt, php, fork, subsection, merge, comment
 
     ${p2_help_summary()}
@@ -2028,7 +2028,7 @@ pub fn parse_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "lzstring" => .LzString { b64: has_flag(args, "--b64") },
         "strip-html" => .StripHtml { decode_entities: false },
         "html2text" => .StripHtml { decode_entities: true },
-        "remove-exif" => .RemoveExif,
+        "remove-exif" | "strip-meta" => .RemoveExif { keep_icc: has_flag(args, "--keep-icc") },
         "exif" | "extract-exif" => .ExtractExif,
         "id3" | "extract-id3" => .ExtractId3,
         "uuid" => .Uuid { generate: !has_flag(args, "-d") && !has_flag(args, "--parse") },

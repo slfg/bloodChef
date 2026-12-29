@@ -87,7 +87,7 @@ pub enum Op {
     Xpress { huffman: bool, size: u64 }
     LzString { b64: bool }
     StripHtml { decode_entities: bool }
-    RemoveExif
+    RemoveExif { keep_icc: bool }
     ExtractExif
     ExtractId3
     Uuid { generate: bool }
@@ -341,7 +341,7 @@ pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random, std.sys.
         .Xpress { huffman, size } => if huffman { run_xpress_huff_decompress(input, size)? } else { run_xpress_decompress(input)? },
         .LzString { b64 } => run_lzstring_decompress(input, b64)?,
         .StripHtml { decode_entities } => run_strip_html(input, decode_entities),
-        .RemoveExif => run_remove_exif(input)?,
+        .RemoveExif { keep_icc } => run_remove_exif_opts(input, ImageMetaOptions { keep_icc })?,
         .ExtractExif => run_extract_exif(input)?,
         .ExtractId3 => run_extract_id3(input),
         .Uuid { generate } => run_uuid(input, generate)?,

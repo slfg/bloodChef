@@ -1,0 +1,1108 @@
+namespace bloodchef
+
+@derive(Copy, Eq)
+pub struct ImageMetaOptions {
+    pub keep_icc: bool = false
+}
+
+@derive(Copy, Eq)
+enum ImageFormat {
+    Jpeg
+    Png
+    Webp
+    Gif
+    Tiff
+    Unknown
+}
+
+@derive(Copy)
+struct ByteRange {
+    lo: u64
+    hi: u64
+}
+
+@derive(Copy)
+struct IfdEntry {
+    tag: u64
+    ftype: u64
+    cnt: u64
+    unit: u64
+    total: u64
+    voff: u64
+}
+
+fn im_read_ifd_entry(tiff: [u8], e: u64, le: bool) -> IfdEntry {
+    let tag = im_read16(tiff, e, le)
+    let ftype = im_read16(tiff, e + 2, le)
+    let cnt = im_read32(tiff, e + 4, le)
+    let unit = im_tiff_type_size(ftype)
+    let total = if unit > 0 && cnt <= tiff.len() { cnt * unit } else { 0 }
+    let voff = if total <= 4 { e + 8 } else { im_read32(tiff, e + 8, le) }
+    IfdEntry { tag, ftype, cnt, unit, total, voff }
+}
+
+fn im_detect_format(input: [u8]) -> ImageFormat {
+    if input.len() >= 3 && input[0] == 0xff && input[1] == 0xd8 && input[2] == 0xff {
+        return .Jpeg
+    }
+    if input.len() >= 8 && input[0] == 0x89 && input[1] == 'P' && input[2] == 'N' && input[3] == 'G'
+        && input[4] == 0x0d && input[5] == 0x0a && input[6] == 0x1a && input[7] == 0x0a {
+        return .Png
+    }
+    if input.len() >= 12 && im_eq_ascii(input, 0, "RIFF") && im_eq_ascii(input, 8, "WEBP") {
+        return .Webp
+    }
+    if input.len() >= 6 && (im_eq_ascii(input, 0, "GIF87a") || im_eq_ascii(input, 0, "GIF89a")) {
+        return .Gif
+    }
+    if input.len() >= 8 && ((input[0] == 'I' && input[1] == 'I' && input[2] == 0x2a && input[3] == 0x00)
+        || (input[0] == 'M' && input[1] == 'M' && input[2] == 0x00 && input[3] == 0x2a)) {
+        return .Tiff
+    }
+    .Unknown
+}
+
+fn im_eq_ascii(buf: [u8], off: u64, lit: str) -> bool {
+    if off + lit.len() > buf.len() { return false }
+    for i in 0..lit.len() {
+        if buf[off + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn im_read16_be(buf: [u8], off: u64) -> u64 {
+    if off + 2 > buf.len() { 0 } else { (buf[off].to_u64() << 8) | buf[off + 1].to_u64() }
+}
+
+fn im_read16_le(buf: [u8], off: u64) -> u64 {
+    if off + 2 > buf.len() { 0 } else { buf[off].to_u64() | (buf[off + 1].to_u64() << 8) }
+}
+
+fn im_read16(buf: [u8], off: u64, le: bool) -> u64 {
+    if le { im_read16_le(buf, off) } else { im_read16_be(buf, off) }
+}
+
+fn im_read32_be(buf: [u8], off: u64) -> u64 {
+    if off + 4 > buf.len() { 0 }
+    else { (buf[off].to_u64() << 24) | (buf[off + 1].to_u64() << 16) | (buf[off + 2].to_u64() << 8) | buf[off + 3].to_u64() }
+}
+
+fn im_read32_le(buf: [u8], off: u64) -> u64 {
+    if off + 4 > buf.len() { 0 }
+    else { buf[off].to_u64() | (buf[off + 1].to_u64() << 8) | (buf[off + 2].to_u64() << 16) | (buf[off + 3].to_u64() << 24) }
+}
+
+fn im_read32(buf: [u8], off: u64, le: bool) -> u64 {
+    if le { im_read32_le(buf, off) } else { im_read32_be(buf, off) }
+}
+
+fn im_write16(mut buf: Vec<u8>, off: u64, val: u64, le: bool) {
+    if off + 2 > buf.len() { return }
+    if le {
+        buf[off] = (val & 0xff).to_u8()
+        buf[off + 1] = ((val >> 8) & 0xff).to_u8()
+    } else {
+        buf[off] = ((val >> 8) & 0xff).to_u8()
+        buf[off + 1] = (val & 0xff).to_u8()
+    }
+}
+
+fn im_write32_le(mut buf: Vec<u8>, off: u64, val: u64) {
+    if off + 4 > buf.len() { return }
+    buf[off] = (val & 0xff).to_u8()
+    buf[off + 1] = ((val >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((val >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((val >> 24) & 0xff).to_u8()
+}
+
+fn im_trim_nul(raw: [u8]) -> str {
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == 0 { end -= 1 }
+    std.text.from_utf8_lossy(raw[0..end]).trim().clone()
+}
+
+fn im_decode_utf16(raw: [u8], le: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i + 2 <= raw.len() {
+        let cu = im_read16(raw, i, le).to_u32()
+        i += 2
+        if cu == 0 { break }
+        if cu >= 0xd800 && cu <= 0xdbff && i + 2 <= raw.len() {
+            let lo = im_read16(raw, i, le).to_u32()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                i += 2
+                let cp = 0x10000 + (((cu - 0xd800) << 10) | (lo - 0xdc00))
+                let _ = push_utf8(mut out, cp)
+                continue
+            }
+        }
+        let _ = push_utf8(mut out, cu)
+    }
+    out.into_str_lossy().trim().clone()
+}
+
+fn im_hex16(v: u64) -> str {
+    "0x${std.enc.hex_str_in([((v >> 8) & 0xff).to_u8(), (v & 0xff).to_u8()], .Lower)}"
+}
+
+fn im_truncate_snippet(s: str, max_bytes: u64) -> str {
+    let clean = std.bytes.Bytes.with_capacity(std.num.min<u64>(s.len(), max_bytes))
+    let lim = std.num.min<u64>(s.len(), max_bytes)
+    let i: u64 = 0
+    while i < lim {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            clean.push_byte(' ')
+        } else if b >= 32 {
+            clean.push_byte(b)
+        }
+        i += 1
+    }
+    let res = clean.into_str_lossy().trim().clone()
+    if s.len() > max_bytes { "$res..." } else { res }
+}
+
+fn im_find_nul(buf: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i < buf.len() {
+        if buf[i] == 0 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn im_fmt_f64_6(val: f64) -> str {
+    let neg = val < 0.0
+    let a = if neg { -val } else { val }
+    let scaled = (a * 1000000.0 + 0.5).to_u64()
+    let whole = scaled / 1000000
+    let frac = scaled % 1000000
+    let fs = "$frac"
+    while fs.len() < 6 { fs = "0$fs" }
+    let sign = if neg { "-" } else { "" }
+    "$sign$whole.$fs"
+}
+
+fn im_tiff_type_size(ftype: u64) -> u64 {
+    match ftype {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 => 4,
+        5 | 10 | 12 => 8,
+        _ => 0,
+    }
+}
+
+fn im_tiff_tag_name(scope: str, tag: u64) -> str {
+    if scope == "GPS" {
+        return match tag {
+            0x0000 => "GPSVersionID",
+            0x0001 => "GPSLatitudeRef",
+            0x0002 => "GPSLatitude",
+            0x0003 => "GPSLongitudeRef",
+            0x0004 => "GPSLongitude",
+            0x0005 => "GPSAltitudeRef",
+            0x0006 => "GPSAltitude",
+            0x0007 => "GPSTimeStamp",
+            0x0010 => "GPSImgDirectionRef",
+            0x0011 => "GPSImgDirection",
+            0x001d => "GPSDateStamp",
+            _ => "GPSTag",
+        }
+    }
+    match tag {
+        0x010d => "DocumentName",
+        0x010e => "ImageDescription",
+        0x010f => "Make",
+        0x0110 => "Model",
+        0x0112 => "Orientation",
+        0x011a => "XResolution",
+        0x011b => "YResolution",
+        0x011d => "PageName",
+        0x0128 => "ResolutionUnit",
+        0x0131 => "Software",
+        0x0132 => "DateTime",
+        0x013b => "Artist",
+        0x013c => "HostComputer",
+        0x02bc => "XMP",
+        0x8298 => "Copyright",
+        0x829a => "ExposureTime",
+        0x829d => "FNumber",
+        0x83bb => "IPTC",
+        0x8769 => "ExifIFD",
+        0x8773 => "ICC_PROFILE",
+        0x8825 => "GPSIFD",
+        0x8827 => "ISO",
+        0x9000 => "ExifVersion",
+        0x9003 => "DateTimeOriginal",
+        0x9004 => "CreateDate",
+        0x920a => "FocalLength",
+        0x9286 => "UserComment",
+        0x9c9b => "XPTitle",
+        0x9c9c => "XPComment",
+        0x9c9d => "XPAuthor",
+        0x9c9e => "XPKeywords",
+        0x9c9f => "XPSubject",
+        0xa005 => "InteropIFD",
+        0xa420 => "ImageUniqueID",
+        0xa430 => "CameraOwnerName",
+        0xa431 => "BodySerialNumber",
+        0xa433 => "LensMake",
+        0xa434 => "LensModel",
+        _ => "Tag",
+    }
+}
+
+fn im_read_i32(buf: [u8], off: u64, le: bool) -> i64 {
+    let u = im_read32(buf, off, le)
+    if u >= 0x80000000 { u.to_i64() - 0x100000000 } else { u.to_i64() }
+}
+
+fn im_read_rational(tiff: [u8], off: u64, le: bool, signed: bool) -> Option<f64> {
+    if off + 8 > tiff.len() { return .None }
+    let den = if signed { im_read_i32(tiff, off + 4, le).to_f64() } else { im_read32(tiff, off + 4, le).to_f64() }
+    if den == 0.0 { return .None }
+    let num = if signed { im_read_i32(tiff, off, le).to_f64() } else { im_read32(tiff, off, le).to_f64() }
+    .Some(num / den)
+}
+
+fn im_format_gps_dms(tiff: [u8], voff: u64, le: bool, ref_char: str) -> str {
+    let .Some(d) = im_read_rational(tiff, voff, le, false) else { return "" }
+    let .Some(m) = im_read_rational(tiff, voff + 8, le, false) else { return "" }
+    let .Some(s) = im_read_rational(tiff, voff + 16, le, false) else { return "" }
+    let deg = d + m / 60.0 + s / 3600.0
+    let signed = if ref_char == "S" || ref_char == "W" { -deg } else { deg }
+    "${im_fmt_f64_6(signed)} ($ref_char)"
+}
+
+fn im_is_interesting_tiff_tag(scope: str, tag: u64) -> bool {
+    if scope != "IFD0" { return true }
+    match tag {
+        0x010d | 0x010e | 0x010f | 0x0110 | 0x0112 | 0x011d | 0x0131 | 0x0132
+        | 0x013b | 0x013c | 0x02bc | 0x8298 | 0x83bb | 0x8769 | 0x8773 | 0x8825
+        | 0x9c9b | 0x9c9c | 0x9c9d | 0x9c9e | 0x9c9f | 0xa005 => true,
+        _ => false,
+    }
+}
+
+fn im_has_seen(seen: [u64], off: u64) -> bool {
+    for x in seen { if x == off { return true } }
+    false
+}
+
+fn im_parse_tiff_value(tiff: [u8], le: bool, tag: u64, ftype: u64, cnt: u64, voff: u64, total: u64) -> str {
+    if total == 0 || voff + total > tiff.len() { return "" }
+    if tag == 0x9286 && total > 8 {
+        let hdr = std.text.from_utf8_lossy(tiff[voff..(voff + 8)])
+        let body = tiff[(voff + 8)..(voff + total)]
+        if hdr.starts_with("ASCII") { return im_trim_nul(body) }
+        if hdr.starts_with("UNICODE") { return im_decode_utf16(body, le) }
+        return "$total bytes"
+    }
+    if tag >= 0x9c9b && tag <= 0x9c9f {
+        return im_decode_utf16(tiff[voff..(voff + total)], true)
+    }
+    if tag == 0x02bc || tag == 0x83bb || tag == 0x8773 {
+        if tag == 0x02bc {
+            return "$total bytes: ${im_truncate_snippet(im_trim_nul(tiff[voff..(voff + total)]), 120)}"
+        }
+        return "$total bytes"
+    }
+    if ftype == 2 {
+        return im_trim_nul(tiff[voff..(voff + total)])
+    }
+    if ftype == 3 && cnt == 1 {
+        return "${im_read16(tiff, voff, le)}"
+    }
+    if (ftype == 4 || ftype == 9) && cnt == 1 {
+        let v = if ftype == 9 { "${im_read_i32(tiff, voff, le)}" } else { "${im_read32(tiff, voff, le)}" }
+        return v
+    }
+    if (ftype == 5 || ftype == 10) && cnt == 1 {
+        let num = if ftype == 10 { "${im_read_i32(tiff, voff, le)}" } else { "${im_read32(tiff, voff, le)}" }
+        let den = if ftype == 10 { "${im_read_i32(tiff, voff + 4, le)}" } else { "${im_read32(tiff, voff + 4, le)}" }
+        return match im_read_rational(tiff, voff, le, ftype == 10) {
+            .Some(f) => "$num/$den (${im_fmt_f64_6(f)})",
+            .None => "$num/$den",
+        }
+    }
+    if ftype == 7 && total <= 16 {
+        return im_trim_nul(tiff[voff..(voff + total)])
+    }
+    "$total bytes"
+}
+
+fn im_walk_ifd(tiff: [u8], le: bool, ifd_off: u64, scope: str, mut seen: Vec<u64>, mut out: std.bytes.Bytes, mut found: u64) -> u64 {
+    if ifd_off < 8 || ifd_off + 2 > tiff.len() || im_has_seen(seen.view_of(), ifd_off) || seen.len() >= 16 {
+        return 0
+    }
+    seen.push(ifd_off)
+    let count = std.num.min<u64>(im_read16(tiff, ifd_off, le), 256)
+    let lat_ref = ""
+    let lon_ref = ""
+    let lat_off: u64 = 0
+    let lon_off: u64 = 0
+    let next_ifd_pos = ifd_off + 2 + count * 12
+
+    for i in 0..count {
+        let e = ifd_off + 2 + i * 12
+        if e + 12 > tiff.len() { break }
+        let ent = im_read_ifd_entry(tiff, e, le)
+        if ent.unit == 0 || ent.cnt > tiff.len() { continue }
+        let tag = ent.tag
+        let ftype = ent.ftype
+        let cnt = ent.cnt
+        let total = ent.total
+        let voff = ent.voff
+
+        if (scope == "IFD0" || scope == "ExifIFD") && (tag == 0x8769 || tag == 0x8825 || tag == 0xa005) {
+            let sub = im_read32(tiff, e + 8, le)
+            let sub_scope = match tag {
+                0x8769 => "ExifIFD",
+                0x8825 => "GPS",
+                _ => "InteropIFD",
+            }
+            let _ = im_walk_ifd(tiff, le, sub, sub_scope, mut seen, mut out, mut found)
+            continue
+        }
+        if scope == "GPS" {
+            if tag == 0x0001 && total > 0 && voff + total <= tiff.len() { lat_ref = im_trim_nul(tiff[voff..(voff + total)]) }
+            if tag == 0x0003 && total > 0 && voff + total <= tiff.len() { lon_ref = im_trim_nul(tiff[voff..(voff + total)]) }
+            if tag == 0x0002 && ftype == 5 && cnt == 3 && voff + 24 <= tiff.len() { lat_off = voff; continue }
+            if tag == 0x0004 && ftype == 5 && cnt == 3 && voff + 24 <= tiff.len() { lon_off = voff; continue }
+        }
+        if !im_is_interesting_tiff_tag(scope, tag) { continue }
+        let tname = im_tiff_tag_name(scope, tag)
+        let val = im_parse_tiff_value(tiff, le, tag, ftype, cnt, voff, total)
+        if !val.is_empty() {
+            out.push_str("  [$scope] $tname (${im_hex16(tag)}): $val\n")
+            found += 1
+        }
+    }
+    if scope == "GPS" {
+        if lat_off > 0 {
+            let s = im_format_gps_dms(tiff, lat_off, le, lat_ref)
+            if !s.is_empty() { out.push_str("  [GPS] GPSLatitude (0x0002): $s\n"); found += 1 }
+        }
+        if lon_off > 0 {
+            let s = im_format_gps_dms(tiff, lon_off, le, lon_ref)
+            if !s.is_empty() { out.push_str("  [GPS] GPSLongitude (0x0004): $s\n"); found += 1 }
+        }
+    }
+    if next_ifd_pos + 4 <= tiff.len() { im_read32(tiff, next_ifd_pos, le) } else { 0 }
+}
+
+fn im_parse_tiff_meta(tiff: [u8], mut out: std.bytes.Bytes, mut found: u64) {
+    if tiff.len() < 8 { return }
+    let le = if tiff[0] == 'I' && tiff[1] == 'I' && im_read16_le(tiff, 2) == 42 {
+        true
+    } else if tiff[0] == 'M' && tiff[1] == 'M' && im_read16_be(tiff, 2) == 42 {
+        false
+    } else {
+        return
+    }
+    let ifd0 = im_read32(tiff, 4, le)
+    let seen: Vec<u64> = []
+    let ifd1 = im_walk_ifd(tiff, le, ifd0, "IFD0", mut seen, mut out, mut found)
+    if ifd1 >= 8 && ifd1 + 2 <= tiff.len() && !im_has_seen(seen.view_of(), ifd1) {
+        let th_cnt = im_read16(tiff, ifd1, le)
+        out.push_str("  [IFD1] Embedded thumbnail directory ($th_cnt entries)\n")
+        found += 1
+    }
+}
+
+fn im_iptc_tag_name(dataset: u64) -> str {
+    match dataset {
+        5 => "ObjectName",
+        25 => "Keywords",
+        55 => "DateCreated",
+        80 => "By-line",
+        85 => "By-lineTitle",
+        90 => "City",
+        101 => "Country",
+        110 => "Credit",
+        115 => "Source",
+        116 => "CopyrightNotice",
+        120 => "Caption",
+        _ => "IPTC_$dataset",
+    }
+}
+
+fn im_parse_photoshop_iptc(body: [u8], mut out: std.bytes.Bytes, mut found: u64) {
+    let hdr = "Photoshop 3.0\x00"
+    if !im_eq_ascii(body, 0, hdr) { return }
+    let pos: u64 = hdr.len()
+    while pos + 12 <= body.len() && im_eq_ascii(body, pos, "8BIM") {
+        let res_id = im_read16_be(body, pos + 4)
+        let name_len = body[pos + 6].to_u64()
+        let p = pos + 7 + name_len
+        if (name_len + 1) % 2 == 1 { p += 1 }
+        if p + 4 > body.len() { break }
+        let dlen = im_read32_be(body, p)
+        p += 4
+        if p + dlen > body.len() { break }
+        if res_id == 0x0404 {
+            let ip: u64 = 0
+            while ip + 5 <= dlen {
+                if body[p + ip] != 0x1c { break }
+                let rec = body[p + ip + 1].to_u64()
+                let ds = body[p + ip + 2].to_u64()
+                let rlen = im_read16_be(body, p + ip + 3)
+                ip += 5
+                if ip + rlen > dlen { break }
+                if rec == 2 {
+                    let val = im_trim_nul(body[(p + ip)..(p + ip + rlen)])
+                    out.push_str("  [IPTC] ${im_iptc_tag_name(ds)}: $val\n")
+                    found += 1
+                }
+                ip += rlen
+            }
+        }
+        pos = p + dlen + (dlen % 2)
+    }
+}
+
+fn im_next_jpeg_marker(input: [u8], start: u64) -> Option<(u64, u8)> {
+    let pos = start
+    while pos + 1 < input.len() {
+        if input[pos] != 0xff { return .None }
+        while pos + 1 < input.len() && input[pos + 1] == 0xff { pos += 1 }
+        if pos + 1 >= input.len() { return .None }
+        return .Some((pos, input[pos + 1]))
+    }
+    .None
+}
+
+fn im_is_jpeg_standalone(marker: u8) -> bool {
+    marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd9)
+}
+
+fn im_inspect_jpeg(input: [u8], mut out: std.bytes.Bytes) -> u64 {
+    out.push_str("Format: JPEG\n")
+    let found: u64 = 0
+    let pos: u64 = 2
+    while pos < input.len() {
+        let .Some((mpos, marker)) = im_next_jpeg_marker(input, pos) else { break }
+        if marker == 0xda || marker == 0xd9 { break }
+        if im_is_jpeg_standalone(marker) { pos = mpos + 2; continue }
+        if mpos + 4 > input.len() {
+            out.push_bytes(input[mpos..input.len()])
+            break
+        }
+        let seg_len = im_read16_be(input, mpos + 2)
+        if seg_len < 2 || mpos + 2 + seg_len > input.len() { break }
+        let body = input[(mpos + 4)..(mpos + 2 + seg_len)]
+        if marker == 0xe1 {
+            if im_eq_ascii(body, 0, "Exif\x00\x00") {
+                out.push_str("[APP1 EXIF] (${body.len()} bytes)\n")
+                let before = found
+                im_parse_tiff_meta(body[6..body.len()], mut out, mut found)
+                if found == before { found += 1 }
+            } else if im_eq_ascii(body, 0, "http://ns.adobe.com/xap/1.0/\x00") {
+                let xmp = body[29..body.len()]
+                out.push_str("[APP1 XMP] (${xmp.len()} bytes): ${im_truncate_snippet(im_trim_nul(xmp), 160)}\n")
+                found += 1
+            } else {
+                out.push_str("[APP1] (${body.len()} bytes)\n")
+                found += 1
+            }
+        } else if marker == 0xe2 {
+            if im_eq_ascii(body, 0, "ICC_PROFILE\x00") {
+                out.push_str("[APP2 ICC_PROFILE] (${body.len()} bytes)\n")
+            } else {
+                out.push_str("[APP2] (${body.len()} bytes)\n")
+            }
+            found += 1
+        } else if marker == 0xed {
+            out.push_str("[APP13 IPTC/Photoshop] (${body.len()} bytes)\n")
+            im_parse_photoshop_iptc(body, mut out, mut found)
+            found += 1
+        } else if marker == 0xfe {
+            out.push_str("[COM] ${im_truncate_snippet(im_trim_nul(body), 200)}\n")
+            found += 1
+        } else if (marker >= 0xe3 && marker <= 0xec) || marker == 0xef {
+            let num = (marker - 0xe0).to_u64()
+            out.push_str("[APP$num] (${body.len()} bytes)\n")
+            found += 1
+        }
+        pos = mpos + 2 + seg_len
+    }
+    found
+}
+
+fn im_strip_jpeg(input: [u8], opts: ImageMetaOptions) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes([0xff, 0xd8])
+    let pos: u64 = 2
+    while pos < input.len() {
+        let .Some((mpos, marker)) = im_next_jpeg_marker(input, pos) else {
+            out.push_bytes(input[pos..input.len()])
+            break
+        }
+        if marker == 0xda || marker == 0xd9 {
+            out.push_bytes(input[mpos..input.len()])
+            break
+        }
+        if im_is_jpeg_standalone(marker) {
+            out.push_bytes(input[mpos..(mpos + 2)])
+            pos = mpos + 2
+            continue
+        }
+        if mpos + 4 > input.len() {
+            out.push_bytes(input[mpos..input.len()])
+            break
+        }
+        let seg_len = im_read16_be(input, mpos + 2)
+        if seg_len < 2 || mpos + 2 + seg_len > input.len() {
+            out.push_bytes(input[mpos..input.len()])
+            break
+        }
+        let body = input[(mpos + 4)..(mpos + 2 + seg_len)]
+        let is_icc = marker == 0xe2 && im_eq_ascii(body, 0, "ICC_PROFILE\x00")
+        let drop = marker == 0xfe || (marker >= 0xe1 && marker <= 0xef && marker != 0xee && !(opts.keep_icc && is_icc))
+        if !drop {
+            out.push_bytes(input[mpos..(mpos + 2 + seg_len)])
+        }
+        pos = mpos + 2 + seg_len
+    }
+    out.into_vec()
+}
+
+fn im_inspect_png(input: [u8], mut out: std.bytes.Bytes) -> u64 {
+    out.push_str("Format: PNG\n")
+    let found: u64 = 0
+    let pos: u64 = 8
+    while pos + 12 <= input.len() {
+        let clen = im_read32_be(input, pos)
+        if pos + 12 + clen > input.len() { break }
+        let ctype = std.text.from_utf8_lossy(input[(pos + 4)..(pos + 8)])
+        let data = input[(pos + 8)..(pos + 8 + clen)]
+        match ctype {
+            "eXIf" => {
+                out.push_str("[eXIf] (${data.len()} bytes)\n")
+                let before = found
+                im_parse_tiff_meta(data, mut out, mut found)
+                if found == before { found += 1 }
+            }
+            "tEXt" => {
+                if im_find_nul(data, 0) is .Some(z) {
+                    let k = std.text.from_utf8_lossy(data[0..z])
+                    let v = std.text.from_utf8_lossy(data[(z + 1)..data.len()])
+                    out.push_str("[tEXt] $k: ${im_truncate_snippet(v, 200)}\n")
+                    found += 1
+                }
+            }
+            "zTXt" => {
+                if im_find_nul(data, 0) is .Some(z) && z + 2 <= data.len() {
+                    let k = std.text.from_utf8_lossy(data[0..z])
+                    let comp = data[(z + 2)..data.len()]
+                    let val = try {
+                        let dec = run_zlib(comp, ZlibOptions { decompress: true, format: .Zlib })?
+                        im_truncate_snippet(std.text.from_utf8_lossy(dec), 200)
+                    } catch {
+                        ChefError { .. } => "(compressed, ${comp.len()} bytes)",
+                    }
+                    out.push_str("[zTXt] $k: $val\n")
+                    found += 1
+                }
+            }
+            "iTXt" => {
+                if im_find_nul(data, 0) is .Some(z) && z + 3 <= data.len() {
+                    let k = std.text.from_utf8_lossy(data[0..z])
+                    let cflag = data[z + 1]
+                    if im_find_nul(data, z + 3) is .Some(z2) && im_find_nul(data, z2 + 1) is .Some(z3) {
+                        let rest = data[(z3 + 1)..data.len()]
+                        let val = if cflag == 1 {
+                            try {
+                                let dec = run_zlib(rest, ZlibOptions { decompress: true, format: .Zlib })?
+                                im_truncate_snippet(std.text.from_utf8_lossy(dec), 200)
+                            } catch {
+                                ChefError { .. } => "(compressed, ${rest.len()} bytes)",
+                            }
+                        } else {
+                            im_truncate_snippet(std.text.from_utf8_lossy(rest), 200)
+                        }
+                        out.push_str("[iTXt] $k: $val\n")
+                        found += 1
+                    }
+                }
+            }
+            "tIME" if data.len() == 7 => {
+                let yr = im_read16_be(data, 0)
+                let mo = data[2].to_u64()
+                let dy = data[3].to_u64()
+                let hr = data[4].to_u64()
+                let mn = data[5].to_u64()
+                let sc = data[6].to_u64()
+                out.push_str("[tIME] $yr-${im_pad2(mo)}-${im_pad2(dy)} ${im_pad2(hr)}:${im_pad2(mn)}:${im_pad2(sc)} UTC\n")
+                found += 1
+            }
+            "iCCP" => {
+                let name = match im_find_nul(data, 0) {
+                    .Some(z) => std.text.from_utf8_lossy(data[0..z]),
+                    .None => "",
+                }
+                out.push_str("[iCCP] $name (${data.len()} bytes)\n")
+                found += 1
+            }
+            "pHYs" if data.len() == 9 => {
+                let px = im_read32_be(data, 0)
+                let py = im_read32_be(data, 4)
+                let unit = if data[8] == 1 { "px/m" } else { "ratio" }
+                out.push_str("[pHYs] ${px}x$py ($unit)\n")
+                found += 1
+            }
+            "IEND" => break,
+            _ => {}
+        }
+        pos += 12 + clen
+    }
+    found
+}
+
+fn im_pad2(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+fn im_strip_png(input: [u8], opts: ImageMetaOptions) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes(input[0..8])
+    let pos: u64 = 8
+    while pos + 12 <= input.len() {
+        let clen = im_read32_be(input, pos)
+        if pos + 12 + clen > input.len() {
+            out.push_bytes(input[pos..input.len()])
+            break
+        }
+        let ctype = std.text.from_utf8_lossy(input[(pos + 4)..(pos + 8)])
+        let drop = match ctype {
+            "eXIf" | "tEXt" | "iTXt" | "zTXt" | "tIME" => true,
+            "iCCP" => !opts.keep_icc,
+            _ => false,
+        }
+        if !drop {
+            out.push_bytes(input[pos..(pos + 12 + clen)])
+        }
+        pos += 12 + clen
+        if ctype == "IEND" { break }
+    }
+    out.into_vec()
+}
+
+fn im_inspect_webp(input: [u8], mut out: std.bytes.Bytes) -> u64 {
+    out.push_str("Format: WebP\n")
+    let found: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= input.len() {
+        let fourcc = std.text.from_utf8_lossy(input[pos..(pos + 4)])
+        let clen = im_read32_le(input, pos + 4)
+        let dstart = pos + 8
+        if dstart + clen > input.len() { break }
+        let data = input[dstart..(dstart + clen)]
+        if fourcc == "VP8X" && data.len() >= 1 {
+            let fl = data[0]
+            out.push_str("[VP8X] flags=0x${std.enc.hex_str_in([fl], .Lower)} (ICCP:${(fl & 0x20) != 0} EXIF:${(fl & 0x08) != 0} XMP:${(fl & 0x04) != 0})\n")
+        } else if fourcc == "EXIF" {
+            out.push_str("[EXIF] (${data.len()} bytes)\n")
+            let tiff = if im_eq_ascii(data, 0, "Exif\x00\x00") { data[6..data.len()] } else { data }
+            let before = found
+            im_parse_tiff_meta(tiff, mut out, mut found)
+            if found == before { found += 1 }
+        } else if fourcc == "XMP " {
+            out.push_str("[XMP] (${data.len()} bytes): ${im_truncate_snippet(im_trim_nul(data), 160)}\n")
+            found += 1
+        } else if fourcc == "ICCP" {
+            out.push_str("[ICCP] (${data.len()} bytes)\n")
+            found += 1
+        }
+        pos = dstart + clen + (clen % 2)
+    }
+    found
+}
+
+fn im_strip_webp(input: [u8], opts: ImageMetaOptions) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes(input[0..12])
+    let pos: u64 = 12
+    let vp8x_data_off: Option<u64> = .None
+    let kept_icc = false
+    while pos + 8 <= input.len() {
+        let fourcc = std.text.from_utf8_lossy(input[pos..(pos + 4)])
+        let clen = im_read32_le(input, pos + 4)
+        let dstart = pos + 8
+        let padded = clen + (clen % 2)
+        if dstart + clen > input.len() {
+            out.push_bytes(input[pos..input.len()])
+            break
+        }
+        let drop = match fourcc {
+            "EXIF" | "XMP " => true,
+            "ICCP" => {
+                if opts.keep_icc { kept_icc = true; false } else { true }
+            }
+            _ => false,
+        }
+        if !drop {
+            if fourcc == "VP8X" && clen >= 1 {
+                vp8x_data_off = .Some(out.len() + 8)
+            }
+            let end = std.num.min<u64>(dstart + padded, input.len())
+            out.push_bytes(input[pos..end])
+            if padded > clen && dstart + padded > input.len() {
+                out.push_byte(0)
+            }
+        }
+        pos = dstart + padded
+    }
+    let res = out.into_vec()
+    if res.len() >= 8 {
+        im_write32_le(mut res, 4, res.len() - 8)
+    }
+    if vp8x_data_off is .Some(voff) && voff < res.len() {
+        // Clear EXIF (0x08) and XMP (0x04); clear ICCP (0x20) unless preserved.
+        let mask: u8 = if opts.keep_icc && kept_icc { 0x0c } else { 0x2c }
+        res[voff] = res[voff] & (0xff ^ mask)
+    }
+    res
+}
+
+fn im_skip_gif_subblocks(input: [u8], start: u64) -> u64 {
+    let pos = start
+    while pos < input.len() {
+        let sz = input[pos].to_u64()
+        pos += 1
+        if sz == 0 { return pos }
+        if pos + sz > input.len() { return input.len() }
+        pos += sz
+    }
+    input.len()
+}
+
+fn im_gif_subblock_bytes(input: [u8], start: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let pos = start
+    while pos < input.len() {
+        let sz = input[pos].to_u64()
+        pos += 1
+        if sz == 0 || pos + sz > input.len() { break }
+        out.push_bytes(input[pos..(pos + sz)])
+        pos += sz
+    }
+    out.into_vec()
+}
+
+fn im_gif_header_end(input: [u8]) -> u64 {
+    if input.len() < 13 { return input.len() }
+    let packed = input[10].to_u64()
+    if (packed & 0x80) != 0 {
+        let gct = 3u64 * (1u64 << ((packed & 0x07) + 1))
+        std.num.min<u64>(13 + gct, input.len())
+    } else {
+        13
+    }
+}
+
+fn im_is_gif_anim_ext(app_id: str) -> bool {
+    app_id.starts_with("NETSCAPE") || app_id.starts_with("ANIMEXTS")
+}
+
+fn im_inspect_gif(input: [u8], mut out: std.bytes.Bytes) -> u64 {
+    out.push_str("Format: GIF\n")
+    let found: u64 = 0
+    let pos = im_gif_header_end(input)
+    while pos < input.len() {
+        let intro = input[pos]
+        if intro == 0x3b { break }
+        if intro == 0x2c {
+            if pos + 10 > input.len() { break }
+            let packed = input[pos + 9].to_u64()
+            pos += 10
+            if (packed & 0x80) != 0 {
+                let lct = 3u64 * (1u64 << ((packed & 0x07) + 1))
+                pos = std.num.min<u64>(pos + lct, input.len())
+            }
+            if pos >= input.len() { break }
+            pos = im_skip_gif_subblocks(input, pos + 1)
+            continue
+        }
+        if intro == 0x21 && pos + 2 <= input.len() {
+            let label = input[pos + 1]
+            if label == 0xfe {
+                let txt = im_gif_subblock_bytes(input, pos + 2)
+                out.push_str("[Comment] ${im_truncate_snippet(im_trim_nul(txt), 200)}\n")
+                found += 1
+                pos = im_skip_gif_subblocks(input, pos + 2)
+                continue
+            }
+            if label == 0xff && pos + 3 <= input.len() {
+                let bsz = input[pos + 2].to_u64()
+                let app_end = std.num.min<u64>(pos + 3 + bsz, input.len())
+                let app_id = std.text.from_utf8_lossy(input[(pos + 3)..app_end])
+                let next_pos = im_skip_gif_subblocks(input, app_end)
+                if !im_is_gif_anim_ext(app_id) {
+                    let body = im_gif_subblock_bytes(input, app_end)
+                    if app_id.starts_with("XMP Data") {
+                        out.push_str("[XMP] (${body.len()} bytes): ${im_truncate_snippet(im_trim_nul(body), 160)}\n")
+                    } else {
+                        out.push_str("[AppExt] $app_id (${body.len()} bytes)\n")
+                    }
+                    found += 1
+                }
+                pos = next_pos
+                continue
+            }
+            if label == 0xf9 || label == 0x01 {
+                pos = im_skip_gif_subblocks(input, pos + 2)
+                continue
+            }
+            pos = im_skip_gif_subblocks(input, pos + 2)
+            continue
+        }
+        break
+    }
+    found
+}
+
+fn im_strip_gif(input: [u8], opts: ImageMetaOptions) -> Vec<u8> {
+    let hdr_end = im_gif_header_end(input)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes(input[0..hdr_end])
+    let pos = hdr_end
+    while pos < input.len() {
+        let intro = input[pos]
+        if intro == 0x3b {
+            out.push_byte(0x3b)
+            break
+        }
+        if intro == 0x2c {
+            if pos + 10 > input.len() {
+                out.push_bytes(input[pos..input.len()])
+                break
+            }
+            let packed = input[pos + 9].to_u64()
+            let after = pos + 10
+            if (packed & 0x80) != 0 {
+                let lct = 3u64 * (1u64 << ((packed & 0x07) + 1))
+                after = std.num.min<u64>(after + lct, input.len())
+            }
+            if after >= input.len() {
+                out.push_bytes(input[pos..input.len()])
+                break
+            }
+            let end = im_skip_gif_subblocks(input, after + 1)
+            out.push_bytes(input[pos..end])
+            pos = end
+            continue
+        }
+        if intro == 0x21 && pos + 2 <= input.len() {
+            let label = input[pos + 1]
+            if label == 0xfe {
+                pos = im_skip_gif_subblocks(input, pos + 2)
+                continue
+            }
+            if label == 0xff && pos + 3 <= input.len() {
+                let bsz = input[pos + 2].to_u64()
+                let app_end = std.num.min<u64>(pos + 3 + bsz, input.len())
+                let app_id = std.text.from_utf8_lossy(input[(pos + 3)..app_end])
+                let next_pos = im_skip_gif_subblocks(input, app_end)
+                if im_is_gif_anim_ext(app_id) || (opts.keep_icc && app_id.starts_with("ICCRGBG1")) {
+                    out.push_bytes(input[pos..next_pos])
+                }
+                pos = next_pos
+                continue
+            }
+            let end = im_skip_gif_subblocks(input, pos + 2)
+            out.push_bytes(input[pos..end])
+            pos = end
+            continue
+        }
+        out.push_bytes(input[pos..input.len()])
+        break
+    }
+    out.into_vec()
+}
+
+fn im_ranges_overlap(a: ByteRange, b: ByteRange) -> bool {
+    a.lo < b.hi && b.lo < a.hi
+}
+
+fn im_range_protected(prot: [ByteRange], r: ByteRange) -> bool {
+    for p in prot {
+        if im_ranges_overlap(p, r) { return true }
+    }
+    false
+}
+
+fn im_zero_if_safe(mut buf: Vec<u8>, prot: [ByteRange], lo: u64, hi: u64) {
+    let end = std.num.min<u64>(hi, buf.len())
+    if lo >= end { return }
+    let r = ByteRange { lo, hi: end }
+    if im_range_protected(prot, r) { return }
+    for i in lo..end { buf[i] = 0 }
+}
+
+fn im_tiff_is_meta_tag(tag: u64, keep_icc: bool) -> bool {
+    match tag {
+        0x010d | 0x010e | 0x010f | 0x0110 | 0x011d | 0x0131 | 0x0132
+        | 0x013b | 0x013c | 0x02bc | 0x8298 | 0x83bb | 0x8769 | 0x8825
+        | 0x9c9b | 0x9c9c | 0x9c9d | 0x9c9e | 0x9c9f | 0xa005 => true,
+        0x8773 => !keep_icc,
+        _ => false,
+    }
+}
+
+fn im_collect_tiff_subifd_zeros(tiff: [u8], le: bool, ifd_off: u64, mut seen: Vec<u64>, mut zeros: Vec<ByteRange>) {
+    if ifd_off < 8 || ifd_off + 2 > tiff.len() || im_has_seen(seen.view_of(), ifd_off) || seen.len() >= 16 {
+        return
+    }
+    seen.push(ifd_off)
+    let count = std.num.min<u64>(im_read16(tiff, ifd_off, le), 256)
+    let dir_end = std.num.min<u64>(ifd_off + 2 + count * 12 + 4, tiff.len())
+    zeros.push(ByteRange { lo: ifd_off, hi: dir_end })
+    for i in 0..count {
+        let e = ifd_off + 2 + i * 12
+        if e + 12 > tiff.len() { break }
+        let ent = im_read_ifd_entry(tiff, e, le)
+        if ent.unit == 0 || ent.cnt > tiff.len() { continue }
+        if ent.tag == 0x8769 || ent.tag == 0x8825 || ent.tag == 0xa005 {
+            im_collect_tiff_subifd_zeros(tiff, le, im_read32(tiff, e + 8, le), mut seen, mut zeros)
+        } else if ent.total > 4 {
+            let voff = ent.voff
+            if voff >= 8 && voff + ent.total <= tiff.len() {
+                zeros.push(ByteRange { lo: voff, hi: voff + ent.total })
+            }
+        }
+    }
+}
+
+fn im_collect_strip_protected(tiff: [u8], le: bool, ftype: u64, cnt: u64, voff: u64, total: u64, mut target: Vec<u64>) {
+    if voff + total > tiff.len() { return }
+    for i in 0..cnt {
+        let val = if ftype == 3 { im_read16(tiff, voff + i * 2, le) } else { im_read32(tiff, voff + i * 4, le) }
+        target.push(val)
+    }
+}
+
+fn im_strip_tiff(input: [u8], opts: ImageMetaOptions) -> Vec<u8> {
+    let res = std.bytes.Bytes.with_capacity(input.len())
+    res.push_bytes(input)
+    let buf = res.into_vec()
+    let le = input[0] == 'I' && input[1] == 'I'
+    let ifd0 = im_read32(input, 4, le)
+    if ifd0 < 8 || ifd0 + 2 > input.len() { return buf }
+    let count = std.num.min<u64>(im_read16(input, ifd0, le), 256)
+    let next_pos = ifd0 + 2 + count * 12
+    if next_pos > input.len() { return buf }
+
+    let prot: Vec<ByteRange> = []
+    prot.push(ByteRange { lo: 0, hi: 8 })
+    prot.push(ByteRange { lo: ifd0, hi: std.num.min<u64>(next_pos + 4, input.len()) })
+
+    let strip_offs: Vec<u64> = []
+    let strip_lens: Vec<u64> = []
+    let tile_offs: Vec<u64> = []
+    let tile_lens: Vec<u64> = []
+    let kept_entries: Vec<ByteRange> = []
+    let zeros: Vec<ByteRange> = []
+    let seen: Vec<u64> = [ifd0]
+
+    for i in 0..count {
+        let e = ifd0 + 2 + i * 12
+        if e + 12 > input.len() { break }
+        let ent = im_read_ifd_entry(input, e, le)
+        let tag = ent.tag
+        let ftype = ent.ftype
+        let cnt = ent.cnt
+        let total = ent.total
+        let voff = ent.voff
+
+        if im_tiff_is_meta_tag(tag, opts.keep_icc) {
+            if tag == 0x8769 || tag == 0x8825 || tag == 0xa005 {
+                im_collect_tiff_subifd_zeros(input, le, im_read32(input, e + 8, le), mut seen, mut zeros)
+            } else if total > 4 && voff >= 8 && voff + total <= input.len() {
+                zeros.push(ByteRange { lo: voff, hi: voff + total })
+            }
+            continue
+        }
+        kept_entries.push(ByteRange { lo: e, hi: e + 12 })
+        if total > 4 && voff >= 8 && voff + total <= input.len() {
+            prot.push(ByteRange { lo: voff, hi: voff + total })
+        }
+        if (ftype == 3 || ftype == 4) && cnt > 0 && voff + total <= input.len() {
+            if tag == 0x0111 { im_collect_strip_protected(input, le, ftype, cnt, voff, total, mut strip_offs) }
+            else if tag == 0x0117 { im_collect_strip_protected(input, le, ftype, cnt, voff, total, mut strip_lens) }
+            else if tag == 0x0144 { im_collect_strip_protected(input, le, ftype, cnt, voff, total, mut tile_offs) }
+            else if tag == 0x0145 { im_collect_strip_protected(input, le, ftype, cnt, voff, total, mut tile_lens) }
+        }
+    }
+
+    let sn = std.num.min<u64>(strip_offs.len(), strip_lens.len())
+    for i in 0..sn {
+        let lo = strip_offs[i]
+        let hi = std.num.min<u64>(lo + strip_lens[i], input.len())
+        if lo < hi { prot.push(ByteRange { lo, hi }) }
+    }
+    let tn = std.num.min<u64>(tile_offs.len(), tile_lens.len())
+    for i in 0..tn {
+        let lo = tile_offs[i]
+        let hi = std.num.min<u64>(lo + tile_lens[i], input.len())
+        if lo < hi { prot.push(ByteRange { lo, hi }) }
+    }
+
+    // Zero removed out-of-line metadata payloads and sub-IFDs if they do not overlap protected regions.
+    for z in zeros {
+        im_zero_if_safe(mut buf, prot.view_of(), z.lo, z.hi)
+    }
+
+    // Compact kept IFD0 entries in place and zero trailing vacated slots + IFD1 pointer.
+    let kept_n = kept_entries.len()
+    im_write16(mut buf, ifd0, kept_n, le)
+    for idx in 0..kept_n {
+        let src = kept_entries[idx]
+        let dst = ifd0 + 2 + idx * 12
+        for k in 0..12 {
+            buf[dst + k] = input[src.lo + k]
+        }
+    }
+    let clear_start = ifd0 + 2 + kept_n * 12
+    for i in clear_start..std.num.min<u64>(next_pos + 4, buf.len()) {
+        buf[i] = 0
+    }
+    buf
+}
+
+/// Removes metadata from JPEG, PNG, WebP, GIF, and TIFF images without re-encoding pixel data.
+/// Set `opts.keep_icc` to preserve ICC color profiles.
+pub fn run_remove_exif_opts(input: [u8], opts: ImageMetaOptions) -> Vec<u8> fails { ChefError } {
+    match im_detect_format(input) {
+        .Jpeg => im_strip_jpeg(input, opts),
+        .Png => im_strip_png(input, opts),
+        .Webp => im_strip_webp(input, opts),
+        .Gif => im_strip_gif(input, opts),
+        .Tiff => im_strip_tiff(input, opts),
+        .Unknown => fail chef_err("remove-exif supports JPEG, PNG, WebP, GIF, and TIFF images"),
+    }
+}
+
+/// Extracts metadata (EXIF, ExifIFD, GPS, XMP, IPTC, ICC, text chunks, comments) from JPEG, PNG, WebP, GIF, and TIFF images.
+pub fn run_extract_exif(input: [u8]) -> Vec<u8> fails { ChefError } {
+    let out = std.bytes.Bytes.new()
+    let found = match im_detect_format(input) {
+        .Jpeg => im_inspect_jpeg(input, mut out),
+        .Png => im_inspect_png(input, mut out),
+        .Webp => im_inspect_webp(input, mut out),
+        .Gif => im_inspect_gif(input, mut out),
+        .Tiff => {
+            out.push_str("Format: TIFF\n")
+            let n: u64 = 0
+            im_parse_tiff_meta(input, mut out, mut n)
+            n
+        }
+        .Unknown => fail chef_err("exif supports JPEG, PNG, WebP, GIF, and TIFF images"),
+    }
+    if found == 0 {
+        out.push_str("No metadata found.\n")
+    }
+    out.into_vec()
+}

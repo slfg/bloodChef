@@ -1,0 +1,441 @@
+namespace bloodchef
+
+fn tm_push_u16(mut b: std.bytes.Bytes, v: u64, le: bool) {
+    if le {
+        b.push_byte((v & 0xff).to_u8())
+        b.push_byte(((v >> 8) & 0xff).to_u8())
+    } else {
+        b.push_byte(((v >> 8) & 0xff).to_u8())
+        b.push_byte((v & 0xff).to_u8())
+    }
+}
+
+fn tm_push_u32(mut b: std.bytes.Bytes, v: u64, le: bool) {
+    if le {
+        b.push_byte((v & 0xff).to_u8())
+        b.push_byte(((v >> 8) & 0xff).to_u8())
+        b.push_byte(((v >> 16) & 0xff).to_u8())
+        b.push_byte(((v >> 24) & 0xff).to_u8())
+    } else {
+        b.push_byte(((v >> 24) & 0xff).to_u8())
+        b.push_byte(((v >> 16) & 0xff).to_u8())
+        b.push_byte(((v >> 8) & 0xff).to_u8())
+        b.push_byte((v & 0xff).to_u8())
+    }
+}
+
+fn tm_push_entry(mut b: std.bytes.Bytes, tag: u64, ftype: u64, cnt: u64, val: u64, le: bool) {
+    tm_push_u16(mut b, tag, le)
+    tm_push_u16(mut b, ftype, le)
+    tm_push_u32(mut b, cnt, le)
+    tm_push_u32(mut b, val, le)
+}
+
+fn tm_push_inline_ascii(mut b: std.bytes.Bytes, tag: u64, s: [u8], le: bool) {
+    tm_push_u16(mut b, tag, le)
+    tm_push_u16(mut b, 2, le)
+    tm_push_u32(mut b, s.len(), le)
+    for i in 0..4 {
+        b.push_byte(if i < s.len() { s[i] } else { 0 })
+    }
+}
+
+fn tm_push_rat(mut b: std.bytes.Bytes, num: u64, den: u64, le: bool) {
+    tm_push_u32(mut b, num, le)
+    tm_push_u32(mut b, den, le)
+}
+
+fn tm_contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+fn tm_build_tiff(le: bool, with_pixels: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    if le { b.push_bytes(b"II\x2a\x00") } else { b.push_bytes(b"MM\x00\x2a") }
+    tm_push_u32(mut b, 8, le)
+
+    // IFD0: 10 entries if with_pixels (width, height, orientation, strip_off, strip_len, make, artist, exif_ifd, gps_ifd, icc),
+    // plus XPTitle and XMP -> 12 entries; or 7 without pixels.
+    let ifd0_count: u64 = if with_pixels { 12 } else { 7 }
+    let ifd0_end = 8 + 2 + ifd0_count * 12 + 4
+    let make_bytes = b"CanonTest\x00"
+    let artist_bytes = b"SecretArtist\x00"
+    let xmp_bytes = b"<x:xmpmeta>secret</x:xmpmeta>"
+    let icc_bytes = b"ICC_DATA_PAYLOAD"
+    let xptitle = [0x48u8, 0x00, 0x69u8, 0x00, 0x00, 0x00]
+    let dt_bytes = b"2025:01:02 03:04:05\x00"
+    let pixels = b"RAWPIXELDATA1234"
+
+    let cur = ifd0_end
+    let make_off = cur; cur += make_bytes.len()
+    let artist_off = cur; cur += artist_bytes.len()
+    let xmp_off = cur; cur += xmp_bytes.len()
+    let icc_off = cur; cur += icc_bytes.len()
+    let xpt_off = cur; cur += xptitle.len()
+    let exif_ifd_off = cur; cur += 2 + 2 * 12 + 4
+    let dt_off = cur; cur += dt_bytes.len()
+    let interop_ifd_off = cur; cur += 2 + 1 * 12 + 4
+    let gps_ifd_off = cur; cur += 2 + 4 * 12 + 4
+    let lat_off = cur; cur += 24
+    let lon_off = cur; cur += 24
+    let ifd1_off = cur; cur += 2 + 1 * 12 + 4
+    let pixel_off = cur
+
+    tm_push_u16(mut b, ifd0_count, le)
+    if with_pixels {
+        tm_push_entry(mut b, 0x0100, 4, 1, 2, le) // ImageWidth
+        tm_push_entry(mut b, 0x0101, 4, 1, 2, le) // ImageLength
+        tm_push_entry(mut b, 0x0111, 4, 1, pixel_off, le) // StripOffsets
+        tm_push_entry(mut b, 0x0112, 3, 1, 1, le) // Orientation
+        tm_push_entry(mut b, 0x0117, 4, 1, pixels.len(), le) // StripByteCounts
+    }
+    tm_push_entry(mut b, 0x010f, 2, make_bytes.len(), make_off, le)
+    tm_push_entry(mut b, 0x013b, 2, artist_bytes.len(), artist_off, le)
+    tm_push_entry(mut b, 0x02bc, 1, xmp_bytes.len(), xmp_off, le)
+    tm_push_entry(mut b, 0x8769, 4, 1, exif_ifd_off, le)
+    tm_push_entry(mut b, 0x8773, 7, icc_bytes.len(), icc_off, le)
+    tm_push_entry(mut b, 0x8825, 4, 1, gps_ifd_off, le)
+    tm_push_entry(mut b, 0x9c9b, 1, xptitle.len(), xpt_off, le)
+    tm_push_u32(mut b, ifd1_off, le)
+
+    b.push_bytes(make_bytes)
+    b.push_bytes(artist_bytes)
+    b.push_bytes(xmp_bytes)
+    b.push_bytes(icc_bytes)
+    b.push_bytes(xptitle)
+
+    // ExifIFD
+    tm_push_u16(mut b, 2, le)
+    tm_push_entry(mut b, 0x9003, 2, dt_bytes.len(), dt_off, le)
+    tm_push_entry(mut b, 0xa005, 4, 1, interop_ifd_off, le)
+    tm_push_u32(mut b, 0, le)
+    b.push_bytes(dt_bytes)
+
+    // InteropIFD nested inside ExifIFD
+    tm_push_u16(mut b, 1, le)
+    tm_push_inline_ascii(mut b, 0x0001, b"R98\x00", le)
+    tm_push_u32(mut b, 0, le)
+
+    // GPSIFD: 37d 30m 0s N, 122d 30m 0s W -> 37.500000 (N), -122.500000 (W)
+    tm_push_u16(mut b, 4, le)
+    tm_push_inline_ascii(mut b, 0x0001, b"N\x00", le)
+    tm_push_entry(mut b, 0x0002, 5, 3, lat_off, le)
+    tm_push_inline_ascii(mut b, 0x0003, b"W\x00", le)
+    tm_push_entry(mut b, 0x0004, 5, 3, lon_off, le)
+    tm_push_u32(mut b, 0, le)
+    tm_push_rat(mut b, 37, 1, le)
+    tm_push_rat(mut b, 30, 1, le)
+    tm_push_rat(mut b, 0, 1, le)
+    tm_push_rat(mut b, 122, 1, le)
+    tm_push_rat(mut b, 30, 1, le)
+    tm_push_rat(mut b, 0, 1, le)
+
+    // IFD1 thumbnail directory
+    tm_push_u16(mut b, 1, le)
+    tm_push_entry(mut b, 0x0103, 3, 1, 6, le)
+    tm_push_u32(mut b, 0, le)
+
+    if with_pixels { b.push_bytes(pixels) }
+    b.into_vec()
+}
+
+fn tm_push_jpeg_seg(mut b: std.bytes.Bytes, marker: u8, payload: [u8]) {
+    b.push_byte(0xff)
+    b.push_byte(marker)
+    tm_push_u16(mut b, payload.len() + 2, false)
+    b.push_bytes(payload)
+}
+
+fn tm_build_jpeg(le_exif: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xff, 0xd8])
+    tm_push_jpeg_seg(mut b, 0xe0, b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00")
+    // Fill bytes before APP1 EXIF
+    b.push_bytes([0xff, 0xff])
+    let exif = std.bytes.Bytes.new()
+    exif.push_bytes(b"Exif\x00\x00")
+    exif.push_bytes(tm_build_tiff(le_exif, false))
+    tm_push_jpeg_seg(mut b, 0xe1, exif.view_of())
+    tm_push_jpeg_seg(mut b, 0xe1, b"http://ns.adobe.com/xap/1.0/\x00<xmp>hello</xmp>")
+    tm_push_jpeg_seg(mut b, 0xe2, b"ICC_PROFILE\x00\x01\x01MYICC")
+    // Photoshop APP13 with 8BIM 0x0404 IPTC By-line ("Alice") + Caption ("Beach")
+    let iptc = std.bytes.Bytes.new()
+    iptc.push_bytes([0x1c, 0x02, 80, 0x00, 0x05])
+    iptc.push_bytes(b"Alice")
+    iptc.push_bytes([0x1c, 0x02, 120, 0x00, 0x05])
+    iptc.push_bytes(b"Beach")
+    let ps = std.bytes.Bytes.new()
+    ps.push_bytes(b"Photoshop 3.0\x00")
+    ps.push_bytes(b"8BIM")
+    tm_push_u16(mut ps, 0x0404, false)
+    ps.push_bytes([0x00, 0x00])
+    tm_push_u32(mut ps, iptc.len(), false)
+    ps.push_bytes(iptc.view_of())
+    tm_push_jpeg_seg(mut b, 0xed, ps.view_of())
+    tm_push_jpeg_seg(mut b, 0xfe, b"hello comment")
+    tm_push_jpeg_seg(mut b, 0xee, b"Adobe\x00\x64\x00\x00\x00\x00\x00")
+    b.push_bytes([0xff, 0xda, 0x00, 0x04, 0x00, 0x00, 0xaa, 0xbb, 0xff, 0xd9])
+    b.into_vec()
+}
+
+fn tm_push_png_chunk(mut b: std.bytes.Bytes, ctype: [u8], data: [u8]) {
+    tm_push_u32(mut b, data.len(), false)
+    b.push_bytes(ctype)
+    b.push_bytes(data)
+    // Dummy 4-byte CRC (stripper preserves original chunk bytes verbatim)
+    b.push_bytes([0xde, 0xad, 0xbe, 0xef])
+}
+
+fn tm_build_png() -> Vec<u8> fails { ChefError } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a])
+    tm_push_png_chunk(mut b, b"IHDR", [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0])
+    tm_push_png_chunk(mut b, b"eXIf", tm_build_tiff(true, false))
+    tm_push_png_chunk(mut b, b"tEXt", b"Author\x00Bob")
+    let zdata = std.bytes.Bytes.new()
+    zdata.push_bytes(b"Secret\x00\x00")
+    zdata.push_bytes(run_zlib(b"compressed note", ZlibOptions { decompress: false, format: .Zlib })?)
+    tm_push_png_chunk(mut b, b"zTXt", zdata.view_of())
+    let itxt = std.bytes.Bytes.new()
+    itxt.push_bytes(b"Description\x00\x01\x00en\x00Desc\x00")
+    itxt.push_bytes(run_zlib(b"intl note", ZlibOptions { decompress: false, format: .Zlib })?)
+    tm_push_png_chunk(mut b, b"iTXt", itxt.view_of())
+    tm_push_png_chunk(mut b, b"tIME", [0x07, 0xe9, 3, 7, 9, 5, 4])
+    tm_push_png_chunk(mut b, b"iCCP", b"sRGB\x00\x00ICCPAYLOAD")
+    tm_push_png_chunk(mut b, b"pHYs", [0x00, 0x00, 0x0b, 0x13, 0x00, 0x00, 0x0b, 0x13, 0x01])
+    tm_push_png_chunk(mut b, b"IDAT", b"PIXELS")
+    tm_push_png_chunk(mut b, b"IEND", [])
+    b.into_vec()
+}
+
+fn tm_push_webp_chunk(mut b: std.bytes.Bytes, fourcc: [u8], data: [u8]) {
+    b.push_bytes(fourcc)
+    tm_push_u32(mut b, data.len(), true)
+    b.push_bytes(data)
+    if (data.len() % 2) == 1 { b.push_byte(0) }
+}
+
+fn tm_build_webp() -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"WEBP")
+    // VP8X: ICCP(0x20) | Alpha(0x10) | EXIF(0x08) | XMP(0x04) = 0x3c
+    tm_push_webp_chunk(mut body, b"VP8X", [0x3c, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    tm_push_webp_chunk(mut body, b"ICCP", b"WEBPICC")
+    tm_push_webp_chunk(mut body, b"VP8 ", b"ODDVP")
+    tm_push_webp_chunk(mut body, b"EXIF", tm_build_tiff(true, false))
+    tm_push_webp_chunk(mut body, b"XMP ", b"<x>webp</x>")
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    tm_push_u32(mut out, body.len(), true)
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+fn tm_build_gif() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"GIF89a")
+    b.push_bytes([1, 0, 1, 0, 0x00, 0, 0]) // LSD without GCT
+    // NETSCAPE2.0 animation extension (keep)
+    b.push_bytes([0x21, 0xff, 11])
+    b.push_bytes(b"NETSCAPE2.0")
+    b.push_bytes([3, 1, 0, 0, 0])
+    // Comment extension (strip)
+    b.push_bytes([0x21, 0xfe, 5])
+    b.push_bytes(b"HELLO")
+    b.push_byte(0)
+    // XMP AppExt (strip)
+    b.push_bytes([0x21, 0xff, 11])
+    b.push_bytes(b"XMP DataXMP")
+    b.push_bytes([5])
+    b.push_bytes(b"<xmp>")
+    b.push_byte(0)
+    // ICCRGBG1012 AppExt (strip unless --keep-icc)
+    b.push_bytes([0x21, 0xff, 11])
+    b.push_bytes(b"ICCRGBG1012")
+    b.push_bytes([3])
+    b.push_bytes(b"ICC")
+    b.push_byte(0)
+    // GCE (keep)
+    b.push_bytes([0x21, 0xf9, 4, 0, 10, 0, 0, 0])
+    // Image descriptor + LZW data (keep)
+    b.push_bytes([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0])
+    b.push_byte(0x3b)
+    b.into_vec()
+}
+
+test "image metadata inspect and strip JPEG (LE and BE, ICC option)" {
+    let jpg = tm_build_jpeg(true)
+    let info = std.text.from_utf8(run_extract_exif(jpg)?)?
+    assert info.contains("Format: JPEG")
+    assert info.contains("CanonTest")
+    assert info.contains("SecretArtist")
+    assert info.contains("DateTimeOriginal")
+    assert info.contains("37.500000 (N)")
+    assert info.contains("-122.500000 (W)")
+    assert info.contains("InteropIFD")
+    assert info.contains("Embedded thumbnail directory")
+    assert info.contains("[APP1 XMP]")
+    assert info.contains("[APP2 ICC_PROFILE]")
+    assert info.contains("[IPTC] By-line: Alice")
+    assert info.contains("[IPTC] Caption: Beach")
+    assert info.contains("[COM] hello comment")
+
+    let stripped = run_remove_exif_opts(jpg, ImageMetaOptions {})?
+    assert tm_contains_bytes(stripped, b"JFIF")
+    assert tm_contains_bytes(stripped, b"Adobe")
+    assert tm_contains_bytes(stripped, [0xff, 0xda, 0x00, 0x04, 0x00, 0x00, 0xaa, 0xbb, 0xff, 0xd9])
+    assert !tm_contains_bytes(stripped, b"CanonTest")
+    assert !tm_contains_bytes(stripped, b"SecretArtist")
+    assert !tm_contains_bytes(stripped, b"ICC_PROFILE")
+    assert !tm_contains_bytes(stripped, b"Alice")
+    assert !tm_contains_bytes(stripped, b"hello comment")
+    assert std.text.from_utf8(run_extract_exif(stripped)?)?.contains("No metadata found.")
+
+    let kept_icc = run_remove_exif_opts(jpg, ImageMetaOptions { keep_icc: true })?
+    assert tm_contains_bytes(kept_icc, b"ICC_PROFILE")
+    assert !tm_contains_bytes(kept_icc, b"CanonTest")
+
+    let jpg_be = tm_build_jpeg(false)
+    let info_be = std.text.from_utf8(run_extract_exif(jpg_be)?)?
+    assert info_be.contains("CanonTest")
+    assert info_be.contains("37.500000 (N)")
+    assert info_be.contains("-122.500000 (W)")
+}
+
+test "image metadata inspect and strip PNG (eXIf, text chunks, tIME, iCCP)" {
+    let png = tm_build_png()?
+    let info = std.text.from_utf8(run_extract_exif(png)?)?
+    assert info.contains("Format: PNG")
+    assert info.contains("SecretArtist")
+    assert info.contains("[tEXt] Author: Bob")
+    assert info.contains("[zTXt] Secret: compressed note")
+    assert info.contains("[iTXt] Description: intl note")
+    assert info.contains("[tIME] 2025-03-07 09:05:04 UTC")
+    assert info.contains("[iCCP] sRGB")
+    assert info.contains("[pHYs] 2835x2835 (px/m)")
+
+    let stripped = run_remove_exif_opts(png, ImageMetaOptions {})?
+    assert tm_contains_bytes(stripped, b"IHDR")
+    assert tm_contains_bytes(stripped, b"pHYs")
+    assert tm_contains_bytes(stripped, b"IDAT")
+    assert tm_contains_bytes(stripped, b"IEND")
+    assert !tm_contains_bytes(stripped, b"eXIf")
+    assert !tm_contains_bytes(stripped, b"tEXt")
+    assert !tm_contains_bytes(stripped, b"zTXt")
+    assert !tm_contains_bytes(stripped, b"iTXt")
+    assert !tm_contains_bytes(stripped, b"tIME")
+    assert !tm_contains_bytes(stripped, b"iCCP")
+
+    let kept_icc = run_remove_exif_opts(png, ImageMetaOptions { keep_icc: true })?
+    assert tm_contains_bytes(kept_icc, b"iCCP")
+    assert !tm_contains_bytes(kept_icc, b"tEXt")
+}
+
+test "image metadata inspect and strip WebP (VP8X flags, RIFF size, odd pad)" {
+    let webp = tm_build_webp()
+    let info = std.text.from_utf8(run_extract_exif(webp)?)?
+    assert info.contains("Format: WebP")
+    assert info.contains("[VP8X]")
+    assert info.contains("SecretArtist")
+    assert info.contains("[XMP]")
+    assert info.contains("[ICCP]")
+
+    let stripped = run_remove_exif_opts(webp, ImageMetaOptions {})?
+    let riff_sz = stripped[4].to_u64() | (stripped[5].to_u64() << 8) | (stripped[6].to_u64() << 16) | (stripped[7].to_u64() << 24)
+    assert riff_sz == stripped.len() - 8
+    // VP8X flags byte is at 12 + 8 = 20; Alpha (0x10) preserved, ICCP|EXIF|XMP (0x2c) cleared.
+    assert stripped[20] == 0x10
+    assert tm_contains_bytes(stripped, b"VP8 ")
+    assert tm_contains_bytes(stripped, b"ODDVP")
+    assert !tm_contains_bytes(stripped, b"EXIF")
+    assert !tm_contains_bytes(stripped, b"XMP ")
+    assert !tm_contains_bytes(stripped, b"ICCP")
+
+    let kept_icc = run_remove_exif_opts(webp, ImageMetaOptions { keep_icc: true })?
+    assert kept_icc[20] == 0x30
+    assert tm_contains_bytes(kept_icc, b"ICCP")
+    assert !tm_contains_bytes(kept_icc, b"EXIF")
+    assert !tm_contains_bytes(kept_icc, b"XMP ")
+}
+
+test "image metadata inspect and strip GIF (preserve NETSCAPE and frames)" {
+    let gif = tm_build_gif()
+    let info = std.text.from_utf8(run_extract_exif(gif)?)?
+    assert info.contains("Format: GIF")
+    assert info.contains("[Comment] HELLO")
+    assert info.contains("[XMP]")
+    assert info.contains("ICCRGBG1012")
+    assert !info.contains("NETSCAPE")
+
+    let stripped = run_remove_exif_opts(gif, ImageMetaOptions {})?
+    assert tm_contains_bytes(stripped, b"NETSCAPE2.0")
+    assert tm_contains_bytes(stripped, [0x21, 0xf9, 4, 0, 10, 0, 0, 0])
+    assert tm_contains_bytes(stripped, [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0])
+    assert stripped[stripped.len() - 1] == 0x3b
+    assert !tm_contains_bytes(stripped, b"HELLO")
+    assert !tm_contains_bytes(stripped, b"XMP DataXMP")
+    assert !tm_contains_bytes(stripped, b"ICCRGBG1012")
+
+    let kept_icc = run_remove_exif_opts(gif, ImageMetaOptions { keep_icc: true })?
+    assert tm_contains_bytes(kept_icc, b"ICCRGBG1012")
+    assert !tm_contains_bytes(kept_icc, b"HELLO")
+}
+
+test "image metadata inspect and strip TIFF (LE and BE, pixels preserved, zeroed)" {
+    for le in [true, false] {
+        let tiff = tm_build_tiff(le, true)
+        let info = std.text.from_utf8(run_extract_exif(tiff)?)?
+        assert info.contains("Format: TIFF")
+        assert info.contains("CanonTest")
+        assert info.contains("SecretArtist")
+        assert info.contains("XPTitle")
+        assert info.contains("37.500000 (N)")
+        assert info.contains("-122.500000 (W)")
+
+        let stripped = run_remove_exif_opts(tiff, ImageMetaOptions {})?
+        assert stripped.len() == tiff.len()
+        assert tm_contains_bytes(stripped, b"RAWPIXELDATA1234")
+        assert !tm_contains_bytes(stripped, b"CanonTest")
+        assert !tm_contains_bytes(stripped, b"SecretArtist")
+        assert !tm_contains_bytes(stripped, b"xmpmeta")
+        assert !tm_contains_bytes(stripped, b"ICC_DATA_PAYLOAD")
+        assert !tm_contains_bytes(stripped, b"2025:01:02 03:04:05")
+        let after = std.text.from_utf8(run_extract_exif(stripped)?)?
+        assert !after.contains("SecretArtist")
+        assert !after.contains("IFD1")
+
+        let kept_icc = run_remove_exif_opts(tiff, ImageMetaOptions { keep_icc: true })?
+        assert tm_contains_bytes(kept_icc, b"ICC_DATA_PAYLOAD")
+        assert !tm_contains_bytes(kept_icc, b"SecretArtist")
+    }
+}
+
+test "image metadata error handling and CLI flag parsing" {
+    let bad_extract = try { let _ = run_extract_exif(b"not an image")?; false } catch { ChefError { .. } => true }
+    assert bad_extract
+    let bad_strip = try { let _ = run_remove_exif_opts(b"not an image", ImageMetaOptions {})?; false } catch { ChefError { .. } => true }
+    assert bad_strip
+
+    // Truncated headers must not panic
+    let _ = run_remove_exif_opts([0xff, 0xd8, 0xff], ImageMetaOptions {})?
+    let _ = run_remove_exif_opts([0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0], ImageMetaOptions {})?
+    let _ = run_remove_exif_opts(b"RIFF\x04\x00\x00\x00WEBP", ImageMetaOptions {})?
+    let _ = run_remove_exif_opts(b"GIF89a", ImageMetaOptions {})?
+    let _ = run_remove_exif_opts(b"II\x2a\x00\x08\x00\x00\x00", ImageMetaOptions {})?
+
+    let op1 = parse_op("remove-exif", ["--keep-icc"])?
+    let op2 = parse_op("strip-meta", [])?
+    match op1 { .RemoveExif { keep_icc } => assert keep_icc, _ => assert false }
+    match op2 { .RemoveExif { keep_icc } => assert !keep_icc, _ => assert false }
+}
