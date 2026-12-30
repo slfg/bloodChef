@@ -29,7 +29,7 @@ priv fn p2_first_pos(args: [str]) -> str {
            a == "--regex" || a == "--group" || a == "--char" || a == "--alg" || a == "--variant" ||
            a == "--mem" || a == "--iter" || a == "--par" || a == "--n" || a == "--r" || a == "--delim" ||
            a == "--level" || a == "--chars" || a == "-d" || a == "--join" || a == "--ms" || a == "--rule" ||
-           a == "--start" || a == "--width" || a == "-w" || a == "-n" {
+           a == "--start" || a == "--width" || a == "-w" || a == "-n" || a == "--arch" || a == "--base" {
             i += 2
             continue
         }

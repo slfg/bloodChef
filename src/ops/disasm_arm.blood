@@ -1,0 +1,866 @@
+namespace bloodchef
+
+// === Pure-Blood ARM / Thumb / AArch64 Disassembler (LE & BE) ===
+
+@derive(Copy, Eq)
+pub enum ArmArch {
+    Arm64
+    Arm32
+    Thumb
+}
+
+@derive(Copy)
+pub struct DisasmArmOptions {
+    pub arch: ArmArch = .Arm64
+    pub big_endian: bool = false
+    pub base_addr: u64 = 0
+    pub hex_input: bool = false
+    pub show_hex: bool = true
+    pub show_addr: bool = true
+}
+
+const ARM_COND: [str; 16] = ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"]
+const ARM32_REGS: [str; 16] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc"]
+const ARM32_DP_OPS: [str; 16] = ["and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc", "tst", "teq", "cmp", "cmn", "orr", "mov", "bic", "mvn"]
+const ARM_SHIFTS: [str; 4] = ["lsl", "lsr", "asr", "ror"]
+const A64_EXTS: [str; 8] = ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"]
+const A64_X: [str; 31] = [
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+    "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+]
+const A64_W: [str; 31] = [
+    "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10", "w11", "w12", "w13", "w14", "w15",
+    "w16", "w17", "w18", "w19", "w20", "w21", "w22", "w23", "w24", "w25", "w26", "w27", "w28", "w29", "w30",
+]
+
+priv fn arm_read_u16(data: [u8], pos: u64, be: bool) -> u64 {
+    if be { rd_u16_be(data, pos) } else { rd_u16_le(data, pos) }
+}
+
+priv fn arm_read_u32(data: [u8], pos: u64, be: bool) -> u64 {
+    if be { rd_u32_be_u64(data, pos) } else { rd_u32_le_u64(data, pos) }
+}
+
+priv fn arm_sext(v: u64, bits: u64) -> i64 {
+    let half = 1u64 << (bits - 1)
+    let mask = (1u64 << bits) - 1
+    let u = v & mask
+    if (u & half) != 0 { u.to_i64() - (1u64 << bits).to_i64() } else { u.to_i64() }
+}
+
+priv fn arm_fmt_simm(v: i64) -> str {
+    if v < 0 { "#-${x86_fmt_hex_u64((0 - v).to_u64())}" } else { "#${x86_fmt_hex_u64(v.to_u64())}" }
+}
+
+priv fn arm_fmt_target(addr: u64, off: i64, is64: bool) -> str {
+    let t = addr.wrapping_add(off.to_u64())
+    x86_fmt_hex_u64(if is64 { t } else { t & 0xffffffff })
+}
+
+priv fn arm_cond_sfx(cond: u64) -> str {
+    if cond == 14 { "" } else { ARM_COND[cond & 15] }
+}
+
+priv fn arm_reglist(mask: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for i in 0..16 {
+        if ((mask >> i) & 1) != 0 {
+            if !first { out.push_str(", ") }
+            out.push_str(ARM32_REGS[i])
+            first = false
+        }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// === AArch64 (A64) ===
+
+priv fn a64_reg(idx: u64, is64: bool, use_sp: bool) -> str {
+    let r = idx & 31
+    if r == 31 {
+        if use_sp { if is64 { "sp" } else { "wsp" } }
+        else { if is64 { "xzr" } else { "wzr" } }
+    } else if is64 { A64_X[r] } else { A64_W[r] }
+}
+
+priv fn a64_vreg(idx: u64, width: u64) -> str {
+    let pfx = match width { 0 => "b", 1 => "h", 2 => "s", 3 => "d", _ => "q" }
+    "$pfx${idx & 31}"
+}
+
+priv fn a64_decode_log_imm(is64: bool, n: u64, imms: u64, immr: u64) -> (u64, bool) {
+    if !is64 && n != 0 { return (0, false) }
+    let comb = (n << 6) | ((imms & 0x3f) ^ 0x3f)
+    let len: i64 = -1
+    let b: i64 = 6
+    while b >= 0 {
+        if ((comb >> b.to_u64()) & 1) != 0 { len = b; break }
+        b -= 1
+    }
+    if len < 1 { return (0, false) }
+    let esize = 1u64 << len.to_u64()
+    let levels = esize - 1
+    let s = imms & levels
+    if s == levels { return (0, false) }
+    let r = immr & levels
+    let dmask = if esize == 64 { 0xffffffffffffffffu64 } else { (1u64 << esize) - 1 }
+    let welem = if s + 1 == 64 { 0xffffffffffffffffu64 } else { (1u64 << (s + 1)) - 1 }
+    let rot = r % esize
+    let elem = if rot == 0 { welem } else { ((welem >> rot) | (welem << (esize - rot))) & dmask }
+    let res = elem
+    let w = esize
+    let target: u64 = if is64 { 64 } else { 32 }
+    while w < target {
+        res |= res << w
+        w *= 2
+    }
+    (res, true)
+}
+
+priv fn a64_ldst_mn(v: u64, size: u64, opc: u64) -> (str, u64, u64, bool) {
+    if v == 0 {
+        let is_load = (opc & 1) != 0
+        match size {
+            0 => match opc {
+                0 => ("strb", 0, 1, false), 1 => ("ldrb", 0, 1, false),
+                2 => ("ldrsb", 1, 1, false), _ => ("ldrsb", 0, 1, false),
+            },
+            1 => match opc {
+                0 => ("strh", 0, 2, false), 1 => ("ldrh", 0, 2, false),
+                2 => ("ldrsh", 1, 2, false), _ => ("ldrsh", 0, 2, false),
+            },
+            2 => match opc {
+                0 => ("str", 0, 4, false), 1 => ("ldr", 0, 4, false),
+                2 => ("ldrsw", 1, 4, false), _ => ("", 0, 4, false),
+            },
+            _ => if opc <= 1 { (if is_load { "ldr" } else { "str" }, 1, 8, false) } else { ("", 1, 8, false) },
+        }
+    } else {
+        let vw = if size == 0 && opc >= 2 { 4 } else { size }
+        let is_load = (opc & 1) != 0
+        if vw > 4 { return ("", 0, 1, true) }
+        (if is_load { "ldr" } else { "str" }, vw, 1u64 << vw, true)
+    }
+}
+
+priv fn a64_fmt_ldst_reg(rt: u64, vw: u64, is_fp: bool) -> str {
+    if is_fp { a64_vreg(rt, vw) } else { a64_reg(rt, vw != 0, false) }
+}
+
+priv fn a64_decode(w: u64, addr: u64) -> str {
+    // Unconditional branch (imm)
+    if (w & 0x7c000000) == 0x14000000 {
+        let mn = if (w >> 31) != 0 { "bl" } else { "b" }
+        return "$mn ${arm_fmt_target(addr, arm_sext(w & 0x03ffffff, 26) * 4, true)}"
+    }
+    // Conditional branch
+    if (w & 0xff000010) == 0x54000000 {
+        return "b.${ARM_COND[w & 15]} ${arm_fmt_target(addr, arm_sext((w >> 5) & 0x7ffff, 19) * 4, true)}"
+    }
+    // CBZ / CBNZ
+    if (w & 0x7e000000) == 0x34000000 {
+        let mn = if ((w >> 24) & 1) != 0 { "cbnz" } else { "cbz" }
+        let rt = a64_reg(w & 31, (w >> 31) != 0, false)
+        return "$mn $rt, ${arm_fmt_target(addr, arm_sext((w >> 5) & 0x7ffff, 19) * 4, true)}"
+    }
+    // TBZ / TBNZ
+    if (w & 0x7e000000) == 0x36000000 {
+        let bit = ((w >> 26) & 0x20) | ((w >> 19) & 0x1f)
+        let mn = if ((w >> 24) & 1) != 0 { "tbnz" } else { "tbz" }
+        let rt = a64_reg(w & 31, bit >= 32, false)
+        return "$mn $rt, #$bit, ${arm_fmt_target(addr, arm_sext((w >> 5) & 0x3fff, 14) * 4, true)}"
+    }
+    // Unconditional branch (reg)
+    if (w & 0xfffffc1f) == 0xd61f0000 { return "br ${a64_reg((w >> 5) & 31, true, false)}" }
+    if (w & 0xfffffc1f) == 0xd63f0000 { return "blr ${a64_reg((w >> 5) & 31, true, false)}" }
+    if (w & 0xfffffc1f) == 0xd65f0000 {
+        let rn = (w >> 5) & 31
+        return if rn == 30 { "ret" } else { "ret ${a64_reg(rn, true, false)}" }
+    }
+    // Exception generation
+    if (w & 0xffe0001f) == 0xd4000001 { return "svc #${x86_fmt_hex_u64((w >> 5) & 0xffff)}" }
+    if (w & 0xffe0001f) == 0xd4000002 { return "hvc #${x86_fmt_hex_u64((w >> 5) & 0xffff)}" }
+    if (w & 0xffe0001f) == 0xd4000003 { return "smc #${x86_fmt_hex_u64((w >> 5) & 0xffff)}" }
+    if (w & 0xffe0001f) == 0xd4200000 { return "brk #${x86_fmt_hex_u64((w >> 5) & 0xffff)}" }
+    if (w & 0xffe0001f) == 0xd4400000 { return "hlt #${x86_fmt_hex_u64((w >> 5) & 0xffff)}" }
+    // Hints & barriers
+    match w {
+        0xd503201f => return "nop", 0xd503203f => return "yield",
+        0xd503205f => return "wfe", 0xd503207f => return "wfi",
+        0xd503209f => return "sev", 0xd50320bf => return "sevl",
+        0xd503233f => return "paciasp", 0xd50323bf => return "autiasp",
+        0xd503237f => return "pacibsp", 0xd50323ff => return "autibsp",
+        0xd503241f => return "bti", 0xd503245f => return "bti c",
+        0xd503249f => return "bti j", 0xd50324df => return "bti jc",
+        _ => {}
+    }
+    if (w & 0xfffff0ff) == 0xd503309f { return "dsb #${(w >> 8) & 15}" }
+    if (w & 0xfffff0ff) == 0xd50330bf { return "dmb #${(w >> 8) & 15}" }
+    if (w & 0xfffff0ff) == 0xd50330df { return "isb" }
+    // System registers MRS / MSR
+    if (w & 0xfff00000) == 0xd5300000 || (w & 0xfff00000) == 0xd5100000 {
+        let op0 = 2 | ((w >> 19) & 1)
+        let op1 = (w >> 16) & 7
+        let crn = (w >> 12) & 15
+        let crm = (w >> 8) & 15
+        let op2 = (w >> 5) & 7
+        let rt = a64_reg(w & 31, true, false)
+        let sys = a64_sysreg_name(op0, op1, crn, crm, op2)
+        return if (w & 0x00200000) != 0 { "mrs $rt, $sys" } else { "msr $sys, $rt" }
+    }
+    // ADR / ADRP
+    if (w & 0x1f000000) == 0x10000000 {
+        let is_adrp = (w >> 31) != 0
+        let imm21 = arm_sext((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21)
+        let rd = a64_reg(w & 31, true, false)
+        let target = if is_adrp {
+            (addr & 0xfffffffffffff000u64).wrapping_add((imm21 << 12).to_u64())
+        } else {
+            addr.wrapping_add(imm21.to_u64())
+        }
+        return "${if is_adrp { "adrp" } else { "adr" }} $rd, ${x86_fmt_hex_u64(target)}"
+    }
+    // Move wide immediate
+    if (w & 0x1f800000) == 0x12800000 {
+        let is64 = (w >> 31) != 0
+        let opc = (w >> 29) & 3
+        let hw = (w >> 21) & 3
+        let imm16 = (w >> 5) & 0xffff
+        let rd = a64_reg(w & 31, is64, false)
+        if !is64 && hw >= 2 { return ".word ${x86_fmt_hex_u64(w)}" }
+        let sfx = if hw > 0 { ", lsl #${hw * 16}" } else { "" }
+        let mn = match opc { 0 => "movn", 2 => "movz", 3 => "movk", _ => return ".word ${x86_fmt_hex_u64(w)}" }
+        if opc == 2 && hw == 0 { return "mov $rd, #${x86_fmt_hex_u64(imm16)}" }
+        return "$mn $rd, #${x86_fmt_hex_u64(imm16)}$sfx"
+    }
+    // Add/Sub immediate
+    if (w & 0x1f000000) == 0x11000000 {
+        let is64 = (w >> 31) != 0
+        let is_sub = ((w >> 30) & 1) != 0
+        let s = ((w >> 29) & 1) != 0
+        let sh = ((w >> 22) & 1) != 0
+        let imm12 = (w >> 10) & 0xfff
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        let sfx = if sh { ", lsl #12" } else { "" }
+        let rns = a64_reg(rn, is64, true)
+        if s && rd == 31 {
+            return "${if is_sub { "cmp" } else { "cmn" }} $rns, #${x86_fmt_hex_u64(imm12)}$sfx"
+        }
+        let rds = a64_reg(rd, is64, !s)
+        if !s && !is_sub && !sh && imm12 == 0 && (rd == 31 || rn == 31) {
+            return "mov $rds, $rns"
+        }
+        let mn = match (is_sub, s) { (false, false) => "add", (false, true) => "adds", (true, false) => "sub", _ => "subs" }
+        return "$mn $rds, $rns, #${x86_fmt_hex_u64(imm12)}$sfx"
+    }
+    // Logical immediate
+    if (w & 0x1f800000) == 0x12000000 {
+        let is64 = (w >> 31) != 0
+        let opc = (w >> 29) & 3
+        let (imm, ok) = a64_decode_log_imm(is64, (w >> 22) & 1, (w >> 10) & 0x3f, (w >> 16) & 0x3f)
+        if !ok { return ".word ${x86_fmt_hex_u64(w)}" }
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        let rns = a64_reg(rn, is64, false)
+        if opc == 3 && rd == 31 { return "tst $rns, #${x86_fmt_hex_u64(imm)}" }
+        let rds = a64_reg(rd, is64, opc < 3)
+        if opc == 1 && rn == 31 { return "mov $rds, #${x86_fmt_hex_u64(imm)}" }
+        let mn = match opc { 0 => "and", 1 => "orr", 2 => "eor", _ => "ands" }
+        return "$mn $rds, $rns, #${x86_fmt_hex_u64(imm)}"
+    }
+    // Bitfield
+    if (w & 0x1f800000) == 0x13000000 {
+        let is64 = (w >> 31) != 0
+        let opc = (w >> 29) & 3
+        let immr = (w >> 16) & 0x3f
+        let imms = (w >> 10) & 0x3f
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        let maxb: u64 = if is64 { 63 } else { 31 }
+        let rds = a64_reg(rd, is64, false)
+        let rns = a64_reg(rn, is64, false)
+        if opc == 2 {
+            if imms == maxb { return "lsr $rds, $rns, #$immr" }
+            if imms + 1 == immr && imms < maxb { return "lsl $rds, $rns, #${maxb - imms}" }
+            if !is64 && immr == 0 && imms == 7 { return "uxtb $rds, $rns" }
+            if !is64 && immr == 0 && imms == 15 { return "uxth $rds, $rns" }
+            return "ubfm $rds, $rns, #$immr, #$imms"
+        }
+        if opc == 0 {
+            if imms == maxb { return "asr $rds, $rns, #$immr" }
+            if immr == 0 && imms == 7 { return "sxtb $rds, ${a64_reg(rn, false, false)}" }
+            if immr == 0 && imms == 15 { return "sxth $rds, ${a64_reg(rn, false, false)}" }
+            if is64 && immr == 0 && imms == 31 { return "sxtw $rds, ${a64_reg(rn, false, false)}" }
+            return "sbfm $rds, $rns, #$immr, #$imms"
+        }
+        if opc == 1 { return "bfm $rds, $rns, #$immr, #$imms" }
+        return ".word ${x86_fmt_hex_u64(w)}"
+    }
+    // Extract
+    if (w & 0x1f800000) == 0x13800000 {
+        let is64 = (w >> 31) != 0
+        let rm = (w >> 16) & 31
+        let lsb = (w >> 10) & 0x3f
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        if rn == rm { return "ror ${a64_reg(rd, is64, false)}, ${a64_reg(rn, is64, false)}, #$lsb" }
+        return "extr ${a64_reg(rd, is64, false)}, ${a64_reg(rn, is64, false)}, ${a64_reg(rm, is64, false)}, #$lsb"
+    }
+    // Add/Sub shifted reg
+    if (w & 0x1f200000) == 0x0b000000 {
+        let is64 = (w >> 31) != 0
+        let is_sub = ((w >> 30) & 1) != 0
+        let s = ((w >> 29) & 1) != 0
+        let sh = (w >> 22) & 3
+        let rm = (w >> 16) & 31
+        let imm6 = (w >> 10) & 0x3f
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        let rms = a64_reg(rm, is64, false)
+        let rns = a64_reg(rn, is64, false)
+        let sfx = if imm6 > 0 { ", ${ARM_SHIFTS[sh]} #$imm6" } else { "" }
+        if s && rd == 31 { return "${if is_sub { "cmp" } else { "cmn" }} $rns, $rms$sfx" }
+        let rds = a64_reg(rd, is64, false)
+        if is_sub && rn == 31 { return "${if s { "negs" } else { "neg" }} $rds, $rms$sfx" }
+        let mn = match (is_sub, s) { (false, false) => "add", (false, true) => "adds", (true, false) => "sub", _ => "subs" }
+        return "$mn $rds, $rns, $rms$sfx"
+    }
+    // Add/Sub extended reg
+    if (w & 0x1fe00000) == 0x0b200000 {
+        let is64 = (w >> 31) != 0
+        let is_sub = ((w >> 30) & 1) != 0
+        let s = ((w >> 29) & 1) != 0
+        let rm = (w >> 16) & 31
+        let opt = (w >> 13) & 7
+        let imm3 = (w >> 10) & 7
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        let rns = a64_reg(rn, is64, true)
+        let rms = a64_reg(rm, is64 && (opt == 3 || opt == 7), false)
+        let ext = if imm3 > 0 { ", ${A64_EXTS[opt]} #$imm3" } else { ", ${A64_EXTS[opt]}" }
+        if s && rd == 31 { return "${if is_sub { "cmp" } else { "cmn" }} $rns, $rms$ext" }
+        let rds = a64_reg(rd, is64, !s)
+        let mn = match (is_sub, s) { (false, false) => "add", (false, true) => "adds", (true, false) => "sub", _ => "subs" }
+        return "$mn $rds, $rns, $rms$ext"
+    }
+    // Logical shifted reg
+    if (w & 0x1f000000) == 0x0a000000 {
+        let is64 = (w >> 31) != 0
+        let opc = (w >> 29) & 3
+        let sh = (w >> 22) & 3
+        let inv = ((w >> 21) & 1) != 0
+        let rm = (w >> 16) & 31
+        let imm6 = (w >> 10) & 0x3f
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        let rds = a64_reg(rd, is64, false)
+        let rns = a64_reg(rn, is64, false)
+        let rms = a64_reg(rm, is64, false)
+        let sfx = if imm6 > 0 { ", ${ARM_SHIFTS[sh]} #$imm6" } else { "" }
+        if opc == 1 && !inv && rn == 31 && sh == 0 && imm6 == 0 { return "mov $rds, $rms" }
+        if opc == 1 && inv && rn == 31 { return "mvn $rds, $rms$sfx" }
+        if opc == 3 && !inv && rd == 31 { return "tst $rns, $rms$sfx" }
+        let mn = match (opc, inv) {
+            (0, false) => "and", (0, true) => "bic",
+            (1, false) => "orr", (1, true) => "orn",
+            (2, false) => "eor", (2, true) => "eon",
+            (3, false) => "ands", _ => "bics",
+        }
+        return "$mn $rds, $rns, $rms$sfx"
+    }
+    // ADC / ADCS / SBC / SBCS
+    if (w & 0x1fe0fc00) == 0x1a000000 {
+        let is64 = (w >> 31) != 0
+        let mn = match ((w >> 30) & 1, (w >> 29) & 1) {
+            (0, 0) => "adc", (0, 1) => "adcs", (1, 0) => "sbc", _ => "sbcs",
+        }
+        return "$mn ${a64_reg(w & 31, is64, false)}, ${a64_reg((w >> 5) & 31, is64, false)}, ${a64_reg((w >> 16) & 31, is64, false)}"
+    }
+    // Conditional select
+    if (w & 0x1fe00000) == 0x1a800000 {
+        let is64 = (w >> 31) != 0
+        let op = (w >> 30) & 1
+        let op2 = (w >> 10) & 3
+        let cond = (w >> 12) & 15
+        let rm = (w >> 16) & 31
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        let rds = a64_reg(rd, is64, false)
+        if rn == 31 && rm == 31 && cond < 14 {
+            if op == 0 && op2 == 1 { return "cset $rds, ${ARM_COND[cond ^ 1]}" }
+            if op == 1 && op2 == 0 { return "csetm $rds, ${ARM_COND[cond ^ 1]}" }
+        }
+        let mn = match (op, op2) { (0, 0) => "csel", (0, 1) => "csinc", (1, 0) => "csinv", (1, 1) => "csneg", _ => return ".word ${x86_fmt_hex_u64(w)}" }
+        return "$mn $rds, ${a64_reg(rn, is64, false)}, ${a64_reg(rm, is64, false)}, ${ARM_COND[cond]}"
+    }
+    // Data-processing 2 source
+    if (w & 0x5fe00000) == 0x1ac00000 {
+        let is64 = (w >> 31) != 0
+        let mn = match (w >> 10) & 0x3f {
+            2 => "udiv", 3 => "sdiv", 8 => "lsl", 9 => "lsr", 10 => "asr", 11 => "ror",
+            _ => return ".word ${x86_fmt_hex_u64(w)}",
+        }
+        return "$mn ${a64_reg(w & 31, is64, false)}, ${a64_reg((w >> 5) & 31, is64, false)}, ${a64_reg((w >> 16) & 31, is64, false)}"
+    }
+    // Data-processing 1 source
+    if (w & 0x5fffe000) == 0x5ac00000 {
+        let is64 = (w >> 31) != 0
+        let mn = match (w >> 10) & 0x3f {
+            0 => "rbit", 1 => "rev16", 2 => if is64 { "rev32" } else { "rev" },
+            3 => "rev", 4 => "clz", 5 => "cls",
+            _ => return ".word ${x86_fmt_hex_u64(w)}",
+        }
+        return "$mn ${a64_reg(w & 31, is64, false)}, ${a64_reg((w >> 5) & 31, is64, false)}"
+    }
+    // Data-processing 3 source (MADD/MSUB/MUL)
+    if (w & 0x7fe00000) == 0x1b000000 {
+        let is64 = (w >> 31) != 0
+        let is_sub = ((w >> 15) & 1) != 0
+        let ra = (w >> 10) & 31
+        let rm = (w >> 16) & 31
+        let rn = (w >> 5) & 31
+        let rd = w & 31
+        if ra == 31 {
+            return "${if is_sub { "mneg" } else { "mul" }} ${a64_reg(rd, is64, false)}, ${a64_reg(rn, is64, false)}, ${a64_reg(rm, is64, false)}"
+        }
+        return "${if is_sub { "msub" } else { "madd" }} ${a64_reg(rd, is64, false)}, ${a64_reg(rn, is64, false)}, ${a64_reg(rm, is64, false)}, ${a64_reg(ra, is64, false)}"
+    }
+    // Load literal (PC-rel)
+    if (w & 0x3b000000) == 0x18000000 {
+        let opc = (w >> 30) & 3
+        let is_fp = ((w >> 26) & 1) != 0
+        let imm19 = arm_sext((w >> 5) & 0x7ffff, 19) * 4
+        let rt = w & 31
+        let target = arm_fmt_target(addr, imm19, true)
+        if is_fp && opc <= 2 {
+            return "ldr ${a64_vreg(rt, opc + 2)}, $target"
+        }
+        match opc {
+            0 => return "ldr ${a64_reg(rt, false, false)}, $target",
+            1 => return "ldr ${a64_reg(rt, true, false)}, $target",
+            2 => return "ldrsw ${a64_reg(rt, true, false)}, $target",
+            _ => return ".word ${x86_fmt_hex_u64(w)}",
+        }
+    }
+    // Load/Store pair (LDP / STP / LDPSW)
+    if (w & 0x3a000000) == 0x28000000 {
+        let opc = (w >> 30) & 3
+        let is_fp = ((w >> 26) & 1) != 0
+        let mode = (w >> 23) & 3
+        let is_load = ((w >> 22) & 1) != 0
+        let imm7 = arm_sext((w >> 15) & 0x7f, 7)
+        let rt2 = (w >> 10) & 31
+        let rn = (w >> 5) & 31
+        let rt = w & 31
+        let scale: i64 = if is_fp { (4u64 << opc).to_i64() } else if opc == 2 { 8 } else { 4 }
+        let mn = if !is_fp && opc == 1 && is_load { "ldpsw" } else if is_load { "ldp" } else { "stp" }
+        let r1 = if is_fp { a64_vreg(rt, opc + 2) } else { a64_reg(rt, opc == 2 || (opc == 1 && is_load), false) }
+        let r2 = if is_fp { a64_vreg(rt2, opc + 2) } else { a64_reg(rt2, opc == 2 || (opc == 1 && is_load), false) }
+        let base = a64_reg(rn, true, true)
+        let off = imm7 * scale
+        let mem = match mode {
+            1 => "[$base], ${arm_fmt_simm(off)}",
+            3 => "[$base, ${arm_fmt_simm(off)}]!",
+            _ => if off == 0 { "[$base]" } else { "[$base, ${arm_fmt_simm(off)}]" },
+        }
+        return "$mn $r1, $r2, $mem"
+    }
+    // Load/Store unsigned imm
+    if (w & 0x3b000000) == 0x39000000 {
+        let (mn, vw, scale, is_fp) = a64_ldst_mn((w >> 26) & 1, (w >> 30) & 3, (w >> 22) & 3)
+        if mn.is_empty() { return ".word ${x86_fmt_hex_u64(w)}" }
+        let off = ((w >> 10) & 0xfff) * scale
+        let rt = a64_fmt_ldst_reg(w & 31, vw, is_fp)
+        let base = a64_reg((w >> 5) & 31, true, true)
+        let mem = if off == 0 { "[$base]" } else { "[$base, #${x86_fmt_hex_u64(off)}]" }
+        return "$mn $rt, $mem"
+    }
+    // Load/Store unscaled / pre-index / post-index
+    if (w & 0x3b200000) == 0x38000000 && ((w >> 10) & 3) != 2 {
+        let (mn, vw, _scale, is_fp) = a64_ldst_mn((w >> 26) & 1, (w >> 30) & 3, (w >> 22) & 3)
+        if mn.is_empty() { return ".word ${x86_fmt_hex_u64(w)}" }
+        let sub_m = (w >> 10) & 3
+        let off = arm_sext((w >> 12) & 0x1ff, 9)
+        let rt = a64_fmt_ldst_reg(w & 31, vw, is_fp)
+        let base = a64_reg((w >> 5) & 31, true, true)
+        if sub_m == 0 {
+            let mem = if off == 0 { "[$base]" } else { "[$base, ${arm_fmt_simm(off)}]" }
+            return "$mn $rt, $mem"
+        }
+        let mem = if sub_m == 1 { "[$base], ${arm_fmt_simm(off)}" } else { "[$base, ${arm_fmt_simm(off)}]!" }
+        return "$mn $rt, $mem"
+    }
+    // Load/Store register offset
+    if (w & 0x3b200c00) == 0x38200800 {
+        let (mn, vw, _scale, is_fp) = a64_ldst_mn((w >> 26) & 1, (w >> 30) & 3, (w >> 22) & 3)
+        if mn.is_empty() { return ".word ${x86_fmt_hex_u64(w)}" }
+        let opt = (w >> 13) & 7
+        let rt = a64_fmt_ldst_reg(w & 31, vw, is_fp)
+        let base = a64_reg((w >> 5) & 31, true, true)
+        let rm = a64_reg((w >> 16) & 31, opt == 3 || opt == 7, false)
+        return "$mn $rt, [$base, $rm]"
+    }
+    let ext = a64_decode_ext(w, addr)
+    if !ext.is_empty() { return ext }
+    ".word ${x86_fmt_hex_u64(w)}"
+}
+
+// === ARM32 (A32) ===
+
+priv fn arm32_ror(v: u64, n: u64) -> u64 {
+    let r = n & 31
+    if r == 0 { v & 0xffffffff } else { ((v >> r) | (v << (32 - r))) & 0xffffffff }
+}
+
+priv fn arm32_fmt_shift_rm(rm: u64, stype: u64, amt: u64) -> str {
+    let r = ARM32_REGS[rm & 15]
+    if amt == 0 && stype == 0 { r }
+    else { "$r, ${ARM_SHIFTS[stype & 3]} #${if amt == 0 { 32 } else { amt }}" }
+}
+
+priv fn arm32_decode(w: u64, addr: u64) -> str {
+    let cond = (w >> 28) & 15
+    if cond == 15 {
+        if (w & 0xfe000000) == 0xfa000000 {
+            let off = (arm_sext(w & 0xffffff, 24) << 2) + (((w >> 24) & 1) << 1).to_i64() + 8
+            return "blx ${arm_fmt_target(addr, off, false)}"
+        }
+        if (w & 0xfffffff0) == 0xf57ff040 { return "dsb #${w & 15}" }
+        if (w & 0xfffffff0) == 0xf57ff050 { return "dmb #${w & 15}" }
+        if (w & 0xfffffff0) == 0xf57ff060 { return "isb #${w & 15}" }
+        return ".word ${x86_fmt_hex_u64(w)}"
+    }
+    let cs = arm_cond_sfx(cond)
+    let ext = arm32_decode_ext(w, cs)
+    if !ext.is_empty() { return ext }
+    // Hints
+    match w & 0x0fffffff {
+        0x0320f000 => return "nop$cs", 0x0320f001 => return "yield$cs",
+        0x0320f002 => return "wfe$cs", 0x0320f003 => return "wfi$cs",
+        0x0320f004 => return "sev$cs",
+        _ => {}
+    }
+    if (w & 0x0ffffff0) == 0x012fff10 { return "bx$cs ${ARM32_REGS[w & 15]}" }
+    if (w & 0x0ffffff0) == 0x012fff30 { return "blx$cs ${ARM32_REGS[w & 15]}" }
+    if (w & 0x0ff000f0) == 0x01200070 { return "bkpt #${x86_fmt_hex_u64((((w >> 8) & 0xfff) << 4) | (w & 15))}" }
+    if (w & 0x0f000000) == 0x0f000000 { return "svc$cs #${x86_fmt_hex_u64(w & 0xffffff)}" }
+    // B / BL
+    if (w & 0x0e000000) == 0x0a000000 {
+        let mn = if ((w >> 24) & 1) != 0 { "bl" } else { "b" }
+        return "$mn$cs ${arm_fmt_target(addr, (arm_sext(w & 0xffffff, 24) << 2) + 8, false)}"
+    }
+    // MOVW / MOVT
+    if (w & 0x0ff00000) == 0x03000000 {
+        let imm16 = (((w >> 16) & 15) << 12) | (w & 0xfff)
+        return "movw$cs ${ARM32_REGS[(w >> 12) & 15]}, #${x86_fmt_hex_u64(imm16)}"
+    }
+    if (w & 0x0ff00000) == 0x03400000 {
+        let imm16 = (((w >> 16) & 15) << 12) | (w & 0xfff)
+        return "movt$cs ${ARM32_REGS[(w >> 12) & 15]}, #${x86_fmt_hex_u64(imm16)}"
+    }
+    // MUL / MLA / UMULL / SMULL
+    if (w & 0x0fe000f0) == 0x00000090 {
+        let s = if ((w >> 20) & 1) != 0 { "s" } else { "" }
+        return "mul$s$cs ${ARM32_REGS[(w >> 16) & 15]}, ${ARM32_REGS[w & 15]}, ${ARM32_REGS[(w >> 8) & 15]}"
+    }
+    if (w & 0x0fe000f0) == 0x00200090 {
+        let s = if ((w >> 20) & 1) != 0 { "s" } else { "" }
+        return "mla$s$cs ${ARM32_REGS[(w >> 16) & 15]}, ${ARM32_REGS[w & 15]}, ${ARM32_REGS[(w >> 8) & 15]}, ${ARM32_REGS[(w >> 12) & 15]}"
+    }
+    if (w & 0x0f8000f0) == 0x00800090 {
+        let mn = match (w >> 21) & 3 { 0 => "umull", 1 => "umlal", 2 => "smull", _ => "smlal" }
+        let s = if ((w >> 20) & 1) != 0 { "s" } else { "" }
+        return "$mn$s$cs ${ARM32_REGS[(w >> 12) & 15]}, ${ARM32_REGS[(w >> 16) & 15]}, ${ARM32_REGS[w & 15]}, ${ARM32_REGS[(w >> 8) & 15]}"
+    }
+    // Halfword / signed byte load/store
+    if (w & 0x0e000090) == 0x00000090 && ((w >> 5) & 3) != 0 {
+        let l = ((w >> 20) & 1) != 0
+        let sh = (w >> 5) & 3
+        let mn = match (l, sh) {
+            (false, 1) => "strh", (true, 1) => "ldrh", (true, 2) => "ldrsb", (true, 3) => "ldrsh",
+            _ => return ".word ${x86_fmt_hex_u64(w)}",
+        }
+        let rn = ARM32_REGS[(w >> 16) & 15]
+        let rt = ARM32_REGS[(w >> 12) & 15]
+        let u = if ((w >> 23) & 1) != 0 { "" } else { "-" }
+        let op2 = if ((w >> 22) & 1) != 0 {
+            "#$u${x86_fmt_hex_u64((((w >> 8) & 15) << 4) | (w & 15))}"
+        } else { "$u${ARM32_REGS[w & 15]}" }
+        let p = ((w >> 24) & 1) != 0
+        let wb = if ((w >> 21) & 1) != 0 { "!" } else { "" }
+        let mem = if p { "[$rn, $op2]$wb" } else { "[$rn], $op2" }
+        return "$mn$cs $rt, $mem"
+    }
+    // Data processing
+    if (w & 0x0c000000) == 0x00000000 {
+        let is_imm = ((w >> 25) & 1) != 0
+        let op = (w >> 21) & 15
+        let s = ((w >> 20) & 1) != 0
+        let rn = (w >> 16) & 15
+        let rd = (w >> 12) & 15
+        let op2 = if is_imm {
+            "#${x86_fmt_hex_u64(arm32_ror(w & 0xff, ((w >> 8) & 15) * 2))}"
+        } else if ((w >> 4) & 1) == 0 {
+            arm32_fmt_shift_rm(w & 15, (w >> 5) & 3, (w >> 7) & 31)
+        } else {
+            "${ARM32_REGS[w & 15]}, ${ARM_SHIFTS[(w >> 5) & 3]} ${ARM32_REGS[(w >> 8) & 15]}"
+        }
+        let mn = ARM32_DP_OPS[op]
+        if op >= 8 && op <= 11 {
+            return "$mn$cs ${ARM32_REGS[rn]}, $op2"
+        }
+        let ss = if s { "s" } else { "" }
+        if op == 13 || op == 15 {
+            return "$mn$ss$cs ${ARM32_REGS[rd]}, $op2"
+        }
+        return "$mn$ss$cs ${ARM32_REGS[rd]}, ${ARM32_REGS[rn]}, $op2"
+    }
+    // Load/Store word/byte
+    if (w & 0x0c000000) == 0x04000000 {
+        let mn = "${if ((w >> 20) & 1) != 0 { "ldr" } else { "str" }}${if ((w >> 22) & 1) != 0 { "b" } else { "" }}"
+        let p = ((w >> 24) & 1) != 0
+        let u = ((w >> 23) & 1) != 0
+        let wb = ((w >> 21) & 1) != 0
+        let is_reg = ((w >> 25) & 1) != 0
+        let rn = ARM32_REGS[(w >> 16) & 15]
+        let rt = ARM32_REGS[(w >> 12) & 15]
+        let sign = if u { "" } else { "-" }
+        let off = if is_reg {
+            "$sign${arm32_fmt_shift_rm(w & 15, (w >> 5) & 3, (w >> 7) & 31)}"
+        } else {
+            let imm = w & 0xfff
+            if imm == 0 { "" } else { "#$sign${x86_fmt_hex_u64(imm)}" }
+        }
+        let mem = if p {
+            if off.is_empty() { "[$rn]" } else { "[$rn, $off]${if wb { "!" } else { "" }}" }
+        } else {
+            "[$rn], ${if off.is_empty() { "#0x0" } else { off }}"
+        }
+        return "$mn$cs $rt, $mem"
+    }
+    // LDM / STM / PUSH / POP
+    if (w & 0x0e000000) == 0x08000000 {
+        let is_load = ((w >> 20) & 1) != 0
+        let p = ((w >> 24) & 1) != 0
+        let u = ((w >> 23) & 1) != 0
+        let wb = ((w >> 21) & 1) != 0
+        let rn = (w >> 16) & 15
+        let regs = arm_reglist(w & 0xffff)
+        if !is_load && rn == 13 && wb && p && !u { return "push$cs $regs" }
+        if is_load && rn == 13 && wb && !p && u { return "pop$cs $regs" }
+        let mode = match (p, u) { (false, false) => "da", (false, true) => "ia", (true, false) => "db", _ => "ib" }
+        return "${if is_load { "ldm" } else { "stm" }}$mode$cs ${ARM32_REGS[rn]}${if wb { "!" } else { "" }}, $regs"
+    }
+    ".word ${x86_fmt_hex_u64(w)}"
+}
+
+// === Thumb / Thumb-2 (T16 / T32) ===
+
+priv fn thumb32_decode(hw1: u64, hw2: u64, addr: u64) -> str {
+    let w = (hw1 << 16) | hw2
+    if (hw1 & 0xf800) == 0xf000 && (hw2 & 0x8000) == 0x8000 {
+        let is_bl = (hw2 & 0xd000) == 0xd000
+        let is_bw = (hw2 & 0xd000) == 0x9000
+        if is_bl || is_bw {
+            let s = (hw1 >> 10) & 1
+            let j1 = (hw2 >> 13) & 1
+            let j2 = (hw2 >> 11) & 1
+            let i1 = (j1 ^ s) ^ 1
+            let i2 = (j2 ^ s) ^ 1
+            let imm25 = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3ff) << 12) | ((hw2 & 0x7ff) << 1)
+            let target = arm_fmt_target(addr, arm_sext(imm25, 25) + 4, false)
+            return "${if is_bl { "bl" } else { "b.w" }} $target"
+        }
+        if (hw2 & 0xd000) == 0x8000 && ((hw1 >> 6) & 15) < 14 {
+            let s = (hw1 >> 10) & 1
+            let cond = (hw1 >> 6) & 15
+            let j1 = (hw2 >> 13) & 1
+            let j2 = (hw2 >> 11) & 1
+            let imm21 = (s << 20) | (j2 << 19) | (j1 << 18) | ((hw1 & 0x3f) << 12) | ((hw2 & 0x7ff) << 1)
+            let target = arm_fmt_target(addr, arm_sext(imm21, 21) + 4, false)
+            return "b${ARM_COND[cond]}.w $target"
+        }
+    }
+    if (w & 0xfbf08000) == 0xf2400000 || (w & 0xfbf08000) == 0xf2c00000 {
+        let imm16 = ((hw1 & 15) << 12) | (((hw1 >> 10) & 1) << 11) | (((hw2 >> 12) & 7) << 8) | (hw2 & 0xff)
+        let mn = if (w & 0x00800000) != 0 { "movt" } else { "movw" }
+        return "$mn ${ARM32_REGS[(hw2 >> 8) & 15]}, #${x86_fmt_hex_u64(imm16)}"
+    }
+    if hw1 == 0xe92d { return "push.w ${arm_reglist(hw2)}" }
+    if hw1 == 0xe8bd { return "pop.w ${arm_reglist(hw2)}" }
+    if (w & 0xfff00000) == 0xf8d00000 {
+        return "ldr.w ${ARM32_REGS[(hw2 >> 12) & 15]}, [${ARM32_REGS[hw1 & 15]}, #${x86_fmt_hex_u64(hw2 & 0xfff)}]"
+    }
+    if (w & 0xfff00000) == 0xf8c00000 {
+        return "str.w ${ARM32_REGS[(hw2 >> 12) & 15]}, [${ARM32_REGS[hw1 & 15]}, #${x86_fmt_hex_u64(hw2 & 0xfff)}]"
+    }
+    let ext = thumb32_decode_ext(hw1, hw2)
+    if !ext.is_empty() { return ext }
+    ".word ${x86_fmt_hex_u64(w)}"
+}
+
+priv fn thumb16_decode(h: u64, addr: u64) -> str {
+    let rd = ARM32_REGS[h & 7]
+    let rn = ARM32_REGS[(h >> 3) & 7]
+    // Shift / add / sub / mov / cmp
+    if h < 0x1800 {
+        let mn = match h >> 11 { 0 => "lsls", 1 => "lsrs", _ => "asrs" }
+        return "$mn $rd, $rn, #${(h >> 6) & 31}"
+    }
+    if h < 0x2000 {
+        let op = (h >> 9) & 3
+        let mn = if (op & 1) != 0 { "subs" } else { "adds" }
+        let src = if op >= 2 { "#${x86_fmt_hex_u64((h >> 6) & 7)}" } else { ARM32_REGS[(h >> 6) & 7] }
+        return "$mn $rd, $rn, $src"
+    }
+    if h < 0x4000 {
+        let r = ARM32_REGS[(h >> 8) & 7]
+        let imm = x86_fmt_hex_u64(h & 0xff)
+        let mn = match h >> 11 { 4 => "movs", 5 => "cmp", 6 => "adds", _ => "subs" }
+        return "$mn $r, #$imm"
+    }
+    // ALU
+    if h < 0x4400 {
+        let ops: [str; 16] = ["ands", "eors", "lsls", "lsrs", "asrs", "adcs", "sbcs", "rors", "tst", "rsbs", "cmp", "cmn", "orrs", "muls", "bics", "mvns"]
+        let op = (h >> 6) & 15
+        if op == 9 { return "rsbs $rd, $rn, #0x0" }
+        return "${ops[op]} $rd, $rn"
+    }
+    // High-reg / BX / BLX
+    if h < 0x4800 {
+        let op = (h >> 8) & 3
+        let rdn = (((h >> 7) & 1) << 3) | (h & 7)
+        let rm = (h >> 3) & 15
+        match op {
+            0 => return "add ${ARM32_REGS[rdn]}, ${ARM32_REGS[rm]}",
+            1 => return "cmp ${ARM32_REGS[rdn]}, ${ARM32_REGS[rm]}",
+            2 => return if rdn == 8 && rm == 8 { "nop" } else { "mov ${ARM32_REGS[rdn]}, ${ARM32_REGS[rm]}" },
+            _ => return "${if ((h >> 7) & 1) != 0 { "blx" } else { "bx" }} ${ARM32_REGS[rm]}",
+        }
+    }
+    // Literal LDR
+    if h < 0x5000 {
+        let target = ((addr + 4) & 0xfffffffcu64) + ((h & 0xff) << 2)
+        return "ldr ${ARM32_REGS[(h >> 8) & 7]}, [${x86_fmt_hex_u64(target)}]"
+    }
+    // Register offset load/store
+    if h < 0x6000 {
+        let ops: [str; 8] = ["str", "strh", "strb", "ldrsb", "ldr", "ldrh", "ldrb", "ldrsh"]
+        return "${ops[(h >> 9) & 7]} $rd, [$rn, ${ARM32_REGS[(h >> 6) & 7]}]"
+    }
+    // Immediate offset load/store
+    if h < 0x9000 {
+        let (mn, scale) = match h >> 11 {
+            12 => ("str", 4u64), 13 => ("ldr", 4u64),
+            14 => ("strb", 1u64), 15 => ("ldrb", 1u64),
+            16 => ("strh", 2u64), _ => ("ldrh", 2u64),
+        }
+        return "$mn $rd, [$rn, #${x86_fmt_hex_u64(((h >> 6) & 31) * scale)}]"
+    }
+    // SP-relative load/store
+    if h < 0xa000 {
+        let mn = if ((h >> 11) & 1) != 0 { "ldr" } else { "str" }
+        return "$mn ${ARM32_REGS[(h >> 8) & 7]}, [sp, #${x86_fmt_hex_u64((h & 0xff) << 2)}]"
+    }
+    // ADR / ADD SP
+    if h < 0xb000 {
+        let base = if ((h >> 11) & 1) != 0 { "sp" } else { "pc" }
+        return "add ${ARM32_REGS[(h >> 8) & 7]}, $base, #${x86_fmt_hex_u64((h & 0xff) << 2)}"
+    }
+    // Misc
+    if h == 0xbf00 { return "nop" }
+    if h == 0xbf30 { return "wfi" }
+    if h == 0xbf20 { return "wfe" }
+    if h == 0xbf10 { return "yield" }
+    if h >= 0xbf00 && h <= 0xbfff && (h & 15) != 0 { return thumb_decode_it(h) }
+    if (h & 0xff80) == 0xb000 { return "add sp, #${x86_fmt_hex_u64((h & 0x7f) << 2)}" }
+    if (h & 0xff80) == 0xb080 { return "sub sp, #${x86_fmt_hex_u64((h & 0x7f) << 2)}" }
+    if (h & 0xffc0) == 0xb200 { return "sxth $rd, $rn" }
+    if (h & 0xffc0) == 0xb240 { return "sxtb $rd, $rn" }
+    if (h & 0xffc0) == 0xb280 { return "uxth $rd, $rn" }
+    if (h & 0xffc0) == 0xb2c0 { return "uxtb $rd, $rn" }
+    if (h & 0xffc0) == 0xba00 { return "rev $rd, $rn" }
+    if (h & 0xffc0) == 0xba40 { return "rev16 $rd, $rn" }
+    if (h & 0xff00) == 0xbe00 { return "bkpt #${x86_fmt_hex_u64(h & 0xff)}" }
+    if (h & 0xf600) == 0xb400 {
+        let is_pop = ((h >> 11) & 1) != 0
+        let extra = if ((h >> 8) & 1) != 0 { if is_pop { 1u64 << 15 } else { 1u64 << 14 } } else { 0 }
+        return "${if is_pop { "pop" } else { "push" }} ${arm_reglist((h & 0xff) | extra)}"
+    }
+    if (h & 0xf500) == 0xb100 {
+        let mn = if ((h >> 11) & 1) != 0 { "cbnz" } else { "cbz" }
+        let off = ((((h >> 9) & 1) << 6) | (((h >> 3) & 31) << 1)).to_i64() + 4
+        return "$mn $rd, ${arm_fmt_target(addr, off, false)}"
+    }
+    // LDMIA / STMIA
+    if h >= 0xc000 && h < 0xd000 {
+        let mn = if ((h >> 11) & 1) != 0 { "ldmia" } else { "stmia" }
+        return "$mn ${ARM32_REGS[(h >> 8) & 7]}!, ${arm_reglist(h & 0xff)}"
+    }
+    // B<cond> / SVC / UDF
+    if h >= 0xd000 && h < 0xe000 {
+        let cond = (h >> 8) & 15
+        if cond == 15 { return "svc #${x86_fmt_hex_u64(h & 0xff)}" }
+        if cond == 14 { return "udf #${x86_fmt_hex_u64(h & 0xff)}" }
+        return "b${ARM_COND[cond]} ${arm_fmt_target(addr, (arm_sext(h & 0xff, 8) << 1) + 4, false)}"
+    }
+    if h >= 0xe000 && h < 0xe800 {
+        return "b ${arm_fmt_target(addr, (arm_sext(h & 0x7ff, 11) << 1) + 4, false)}"
+    }
+    ".hword ${x86_fmt_hex_u64(h)}"
+}
+
+/// Pure-Blood ARM/Thumb/AArch64 disassembler (`--arch arm64|arm32|thumb`, `--be`, `--base HEX`, `--hex-in`).
+pub fn run_disasm_arm(input: [u8], opts: DisasmArmOptions) -> Vec<u8> fails { ChefError } {
+    let data = disasm_load_bytes(input, opts.hex_input)?
+    let addr_w: u64 = if opts.arch == .Arm64 { 16 } else { 8 }
+    let out = std.bytes.Bytes.with_capacity(data.len() * 8 + 16)
+    let pos: u64 = 0
+    while pos < data.len() {
+        let addr = opts.base_addr.wrapping_add(pos)
+        let text = ""
+        let step: u64 = 4
+        if opts.arch == .Thumb {
+            if pos + 2 > data.len() {
+                text = ".byte ${x86_fmt_hex_u64(data[pos].to_u64())}"
+                step = 1
+            } else {
+                let hw1 = arm_read_u16(data, pos, opts.big_endian)
+                if hw1 >= 0xe800 && pos + 4 <= data.len() {
+                    let hw2 = arm_read_u16(data, pos + 2, opts.big_endian)
+                    text = thumb32_decode(hw1, hw2, addr)
+                    step = 4
+                } else {
+                    text = thumb16_decode(hw1, addr)
+                    step = 2
+                }
+            }
+        } else if pos + 4 > data.len() {
+            text = ".byte ${x86_fmt_hex_u64(data[pos].to_u64())}"
+            step = 1
+        } else {
+            let w = arm_read_u32(data, pos, opts.big_endian)
+            text = if opts.arch == .Arm64 { a64_decode(w, addr) } else { arm32_decode(w, addr) }
+            step = 4
+        }
+        let eff = pos + step
+        if opts.show_addr {
+            out.push_str("${u64_hex_width(addr, addr_w, .Lower)}:  ")
+        }
+        if opts.show_hex {
+            let hex_s = std.enc.hex_str_in(data[pos..eff], .Lower)
+            out.push_str(hex_s)
+            if hex_s.len() < 10 {
+                for _ in 0..(10 - hex_s.len()) { out.push_byte(' ') }
+            }
+            out.push_str("  ")
+        }
+        out.push_str("$text\n")
+        pos = eff
+    }
+    out.into_vec()
+}

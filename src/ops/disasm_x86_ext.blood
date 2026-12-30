@@ -1,0 +1,449 @@
+namespace bloodchef
+
+// === x86 / x86-64 ISA Extensions: 0F38, 0F3A, SSE/SSE2, 0F01/0FAE, VEX (AVX/AVX2/FMA3/BMI1/BMI2) ===
+
+priv fn x86_vreg(idx: u64, sz: u64) -> str {
+    let pfx = if sz == 32 { "ymm" } else { "xmm" }
+    "$pfx${idx & 15}"
+}
+
+priv fn x86_sse_sfx(pfx: X86Prefix) -> str {
+    if pfx.has_f3 { "ss" } else if pfx.has_f2 { "sd" } else if pfx.has_66 { "pd" } else { "ps" }
+}
+
+priv fn x86_decode_0f01(data: [u8], start: u64, pos: u64, pfx: X86Prefix, mode: u64) -> (str, u64, bool) {
+    if pos >= data.len() { return ("", start + 1, false) }
+    let modrm = data[pos].to_u64()
+    match modrm {
+        0xc1 => return ("vmcall", pos + 1, true),
+        0xc8 => return ("monitor", pos + 1, true),
+        0xc9 => return ("mwait", pos + 1, true),
+        0xcf => return ("encls", pos + 1, true),
+        0xd0 => return ("xgetbv", pos + 1, true),
+        0xd1 => return ("xsetbv", pos + 1, true),
+        0xd7 => return ("enclu", pos + 1, true),
+        0xf8 => return ("swapgs", pos + 1, true),
+        0xf9 => return ("rdtscp", pos + 1, true),
+        _ => {}
+    }
+    let rm = x86_decode_rm(data, pos, pfx, mode, if mode == 64 { 8 } else { 4 }, false)
+    if !rm.ok { return ("", start + 1, false) }
+    let mn = match rm.reg_field & 7 {
+        0 => "sgdt", 1 => "sidt", 2 => "lgdt", 3 => "lidt",
+        4 => "smsw", 6 => "lmsw", 7 => "invlpg",
+        _ => return ("", start + 1, false),
+    }
+    ("$mn ${rm.text}", rm.next, true)
+}
+
+priv fn x86_decode_0fae(data: [u8], start: u64, pos: u64, pfx: X86Prefix, mode: u64) -> (str, u64, bool) {
+    if pos >= data.len() { return ("", start + 1, false) }
+    let modrm = data[pos].to_u64()
+    if (modrm & 0xc0) == 0xc0 {
+        match modrm & 0xf8 {
+            0xe8 => return ("lfence", pos + 1, true),
+            0xf0 => return ("mfence", pos + 1, true),
+            0xf8 => return ("sfence", pos + 1, true),
+            _ => return ("", start + 1, false),
+        }
+    }
+    let rm = x86_decode_rm(data, pos, pfx, mode, 1, false)
+    if !rm.ok { return ("", start + 1, false) }
+    let mn = match rm.reg_field & 7 {
+        0 => "fxsave", 1 => "fxrstor", 2 => "ldmxcsr", 3 => "stmxcsr",
+        4 => "xsave", 5 => "xrstor",
+        7 => if pfx.has_66 { "clflushopt" } else { "clflush" },
+        _ => return ("", start + 1, false),
+    }
+    ("$mn ${rm.text}", rm.next, true)
+}
+
+priv fn x86_decode_sse_50(data: [u8], start: u64, pos: u64, op2: u64, pfx: X86Prefix, mode: u64) -> (str, u64, bool) {
+    let sfx = x86_sse_sfx(pfx)
+    if op2 == 0x50 {
+        let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+        if !rm.ok { return ("", start + 1, false) }
+        let mn = if pfx.has_66 { "movmskpd" } else { "movmskps" }
+        return ("$mn ${x86_reg_name(rm.reg_field, 4, pfx.has_rex)}, ${rm.text}", rm.next, true)
+    }
+    let mn = match op2 {
+        0x51 => "sqrt$sfx",
+        0x52 => if pfx.has_f3 { "rsqrtss" } else { "rsqrtps" },
+        0x53 => if pfx.has_f3 { "rcpss" } else { "rcpps" },
+        0x54 => if pfx.has_66 { "andpd" } else { "andps" },
+        0x55 => if pfx.has_66 { "andnpd" } else { "andnps" },
+        0x56 => if pfx.has_66 { "orpd" } else { "orps" },
+        0x57 => if pfx.has_66 { "xorpd" } else { "xorps" },
+        0x58 => "add$sfx", 0x59 => "mul$sfx",
+        0x5a => if pfx.has_f3 { "cvtss2sd" } else if pfx.has_f2 { "cvtsd2ss" } else if pfx.has_66 { "cvtpd2ps" } else { "cvtps2pd" },
+        0x5b => if pfx.has_f3 { "cvttps2dq" } else if pfx.has_66 { "cvtps2dq" } else { "cvtdq2ps" },
+        0x5c => "sub$sfx", 0x5d => "min$sfx", 0x5e => "div$sfx", 0x5f => "max$sfx",
+        _ => return ("", start + 1, false),
+    }
+    let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+    if !rm.ok { return ("", start + 1, false) }
+    ("$mn xmm${rm.reg_field}, ${rm.text}", rm.next, true)
+}
+
+priv fn x86_decode_0f_simd(data: [u8], start: u64, pos: u64, op2: u64, pfx: X86Prefix, mode: u64) -> (str, u64, bool) {
+    let osz = pfx.op_size
+    if op2 >= 0x50 && op2 <= 0x5f {
+        return x86_decode_sse_50(data, start, pos, op2, pfx, mode)
+    }
+    // MOVL*/UNPCK*/MOVH*
+    if op2 >= 0x12 && op2 <= 0x17 {
+        let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+        if !rm.ok { return ("", start + 1, false) }
+        let r = "xmm${rm.reg_field}"
+        let mn = match op2 {
+            0x12 => if pfx.has_f3 { "movsldup" } else if pfx.has_f2 { "movddup" } else if pfx.has_66 { "movlpd" } else { "movlps" },
+            0x13 => if pfx.has_66 { "movlpd" } else { "movlps" },
+            0x14 => if pfx.has_66 { "unpcklpd" } else { "unpcklps" },
+            0x15 => if pfx.has_66 { "unpckhpd" } else { "unpckhps" },
+            0x16 => if pfx.has_f3 { "movshdup" } else if pfx.has_66 { "movhpd" } else { "movhps" },
+            _ => if pfx.has_66 { "movhpd" } else { "movhps" },
+        }
+        return (if op2 == 0x13 || op2 == 0x17 { "$mn ${rm.text}, $r" } else { "$mn $r, ${rm.text}" }, rm.next, true)
+    }
+    // CVT* / UCOMI* / COMI*
+    if op2 >= 0x2a && op2 <= 0x2f {
+        let is_gpr_src = op2 == 0x2a
+        let is_gpr_dst = op2 == 0x2c || op2 == 0x2d
+        let rm = x86_decode_rm(data, pos, pfx, mode, if is_gpr_src { osz } else { 16 }, is_gpr_src)
+        if !rm.ok { return ("", start + 1, false) }
+        let mn = match op2 {
+            0x2a => if pfx.has_f3 { "cvtsi2ss" } else if pfx.has_f2 { "cvtsi2sd" } else { "cvtpi2ps" },
+            0x2b => if pfx.has_66 { "movntpd" } else { "movntps" },
+            0x2c => if pfx.has_f3 { "cvttss2si" } else if pfx.has_f2 { "cvttsd2si" } else { "cvttps2pi" },
+            0x2d => if pfx.has_f3 { "cvtss2si" } else if pfx.has_f2 { "cvtsd2si" } else { "cvtps2pi" },
+            0x2e => if pfx.has_66 { "ucomisd" } else { "ucomiss" },
+            _ => if pfx.has_66 { "comisd" } else { "comiss" },
+        }
+        if op2 == 0x2b { return ("$mn ${rm.text}, xmm${rm.reg_field}", rm.next, true) }
+        let dst = if is_gpr_dst { x86_reg_name(rm.reg_field, osz, pfx.has_rex) } else { "xmm${rm.reg_field}" }
+        return ("$mn $dst, ${rm.text}", rm.next, true)
+    }
+    // MOVD / MOVQ
+    if op2 == 0x6e || op2 == 0x7e {
+        let rm = x86_decode_rm(data, pos, pfx, mode, if pfx.rex_w { 8 } else { 4 }, true)
+        if !rm.ok { return ("", start + 1, false) }
+        if op2 == 0x7e && pfx.has_f3 {
+            let rm_x = x86_decode_rm(data, pos, pfx, mode, 16, false)
+            if !rm_x.ok { return ("", start + 1, false) }
+            return ("movq xmm${rm_x.reg_field}, ${rm_x.text}", rm_x.next, true)
+        }
+        let mn = if pfx.rex_w { "movq" } else { "movd" }
+        return (if op2 == 0x6e { "$mn xmm${rm.reg_field}, ${rm.text}" } else { "$mn ${rm.text}, xmm${rm.reg_field}" }, rm.next, true)
+    }
+    if op2 == 0xd6 && pfx.has_66 {
+        let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+        if !rm.ok { return ("", start + 1, false) }
+        return ("movq ${rm.text}, xmm${rm.reg_field}", rm.next, true)
+    }
+    // PSHUF*
+    if op2 == 0x70 {
+        let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+        if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+        let mn = if pfx.has_66 { "pshufd" } else if pfx.has_f3 { "pshufhw" } else if pfx.has_f2 { "pshuflw" } else { "pshufw" }
+        return ("$mn xmm${rm.reg_field}, ${rm.text}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+    }
+    // Packed shifts imm8 (0F 71..73)
+    if op2 >= 0x71 && op2 <= 0x73 {
+        let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+        if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+        let sz = match op2 { 0x71 => "w", 0x72 => "d", _ => "q" }
+        let base = match rm.reg_field & 7 {
+            2 => "psrl$sz",
+            3 => if op2 == 0x73 { "psrldq" } else { return ("", start + 1, false) },
+            4 => if op2 < 0x73 { "psra$sz" } else { return ("", start + 1, false) },
+            6 => "psll$sz",
+            7 => if op2 == 0x73 { "pslldq" } else { return ("", start + 1, false) },
+            _ => return ("", start + 1, false),
+        }
+        return ("$base ${rm.text}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+    }
+    // CMP*/SHUF* with imm8
+    if op2 == 0xc2 || op2 == 0xc6 {
+        let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+        if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+        let mn = if op2 == 0xc2 { "cmp${x86_sse_sfx(pfx)}" } else if pfx.has_66 { "shufpd" } else { "shufps" }
+        return ("$mn xmm${rm.reg_field}, ${rm.text}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+    }
+    if op2 == 0xc4 || op2 == 0xc5 {
+        let rm = x86_decode_rm(data, pos, pfx, mode, if op2 == 0xc4 { 4 } else { 16 }, op2 == 0xc4)
+        if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+        let iv = x86_fmt_hex_u64(data[rm.next].to_u64())
+        if op2 == 0xc4 { return ("pinsrw xmm${rm.reg_field}, ${rm.text}, $iv", rm.next + 1, true) }
+        return ("pextrw ${x86_reg_name(rm.reg_field, 4, pfx.has_rex)}, ${rm.text}, $iv", rm.next + 1, true)
+    }
+    let mn = match op2 {
+        0x60 => "punpcklbw", 0x61 => "punpcklwd", 0x62 => "punpckldq",
+        0x64 => "pcmpgtb", 0x65 => "pcmpgtw", 0x66 => "pcmpgtd",
+        0x68 => "punpckhbw", 0x69 => "punpckhwd", 0x6a => "punpckhdq",
+        0x6c => "punpcklqdq", 0x6d => "punpckhqdq",
+        0x74 => "pcmpeqb", 0x75 => "pcmpeqw", 0x76 => "pcmpeqd",
+        0xd1 => "psrlw", 0xd2 => "psrld", 0xd3 => "psrlq", 0xd4 => "paddq", 0xd5 => "pmullw",
+        0xd8 => "psubusb", 0xd9 => "psubusw", 0xda => "pminub", 0xdb => "pand",
+        0xdc => "paddusb", 0xdd => "paddusw", 0xde => "pmaxub", 0xdf => "pandn",
+        0xe0 => "pavgb", 0xe1 => "psraw", 0xe2 => "psrad", 0xe3 => "pavgw",
+        0xe8 => "psubsb", 0xe9 => "psubsw", 0xea => "pminsw", 0xeb => "por",
+        0xec => "paddsb", 0xed => "paddsw", 0xee => "pmaxsw", 0xef => "pxor",
+        0xf1 => "psllw", 0xf2 => "pslld", 0xf3 => "psllq", 0xf4 => "pmuludq",
+        0xf5 => "pmaddwd", 0xf6 => "psadbw", 0xf8 => "psubb", 0xf9 => "psubw",
+        0xfa => "psubd", 0xfb => "psubq", 0xfc => "paddb", 0xfd => "paddw", 0xfe => "paddd",
+        _ => return ("", start + 1, false),
+    }
+    let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+    if !rm.ok { return ("", start + 1, false) }
+    ("$mn xmm${rm.reg_field}, ${rm.text}", rm.next, true)
+}
+
+priv fn x86_decode_0f38(data: [u8], start: u64, pos_in: u64, pfx: X86Prefix, mode: u64) -> (str, u64, bool) {
+    if pos_in >= data.len() { return ("", start + 1, false) }
+    let op3 = data[pos_in].to_u64()
+    let pos = pos_in + 1
+    // CRC32 / MOVBE
+    if op3 == 0xf0 || op3 == 0xf1 {
+        if pfx.has_f2 {
+            let src_sz: u64 = if op3 == 0xf0 { 1 } else { pfx.op_size }
+            let dst_sz: u64 = if pfx.rex_w { 8 } else { 4 }
+            let rm = x86_decode_rm(data, pos, pfx, mode, src_sz, true)
+            if !rm.ok { return ("", start + 1, false) }
+            return ("crc32 ${x86_reg_name(rm.reg_field, dst_sz, pfx.has_rex)}, ${rm.text}", rm.next, true)
+        }
+        let rm = x86_decode_rm(data, pos, pfx, mode, pfx.op_size, true)
+        if !rm.ok { return ("", start + 1, false) }
+        let r = x86_reg_name(rm.reg_field, pfx.op_size, pfx.has_rex)
+        return (if op3 == 0xf0 { "movbe $r, ${rm.text}" } else { "movbe ${rm.text}, $r" }, rm.next, true)
+    }
+    if op3 == 0xf6 && (pfx.has_66 || pfx.has_f3) {
+        let rm = x86_decode_rm(data, pos, pfx, mode, pfx.op_size, true)
+        if !rm.ok { return ("", start + 1, false) }
+        let mn = if pfx.has_f3 { "adox" } else { "adcx" }
+        return ("$mn ${x86_reg_name(rm.reg_field, pfx.op_size, pfx.has_rex)}, ${rm.text}", rm.next, true)
+    }
+    let mn = match op3 {
+        0x00 => "pshufb", 0x01 => "phaddw", 0x02 => "phaddd", 0x03 => "phaddsw",
+        0x08 => "psignb", 0x09 => "psignw", 0x0a => "psignd",
+        0x10 => "pblendvb", 0x14 => "blendvps", 0x15 => "blendvpd", 0x17 => "ptest",
+        0x1c => "pabsb", 0x1d => "pabsw", 0x1e => "pabsd",
+        0x20 => "pmovsxbw", 0x21 => "pmovsxbd", 0x22 => "pmovsxbq", 0x23 => "pmovsxwd", 0x24 => "pmovsxwq", 0x25 => "pmovsxdq",
+        0x28 => "pmuldq", 0x29 => "pcmpeqq", 0x2a => "movntdqa", 0x2b => "packusdw",
+        0x30 => "pmovzxbw", 0x31 => "pmovzxbd", 0x32 => "pmovzxbq", 0x33 => "pmovzxwd", 0x34 => "pmovzxwq", 0x35 => "pmovzxdq",
+        0x37 => "pcmpgtq",
+        0x38 => "pminsb", 0x39 => "pminsd", 0x3a => "pminuw", 0x3b => "pminud",
+        0x3c => "pmaxsb", 0x3d => "pmaxsd", 0x3e => "pmaxuw", 0x3f => "pmaxud",
+        0x40 => "pmulld", 0x41 => "phminposuw",
+        0xc8 => "sha1nexte", 0xc9 => "sha1msg1", 0xca => "sha1msg2",
+        0xcb => "sha256rnds2", 0xcc => "sha256msg1", 0xcd => "sha256msg2",
+        0xdb => "aesimc", 0xdc => "aesenc", 0xdd => "aesenclast", 0xde => "aesdec", 0xdf => "aesdeclast",
+        _ => return ("", start + 1, false),
+    }
+    let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+    if !rm.ok { return ("", start + 1, false) }
+    ("$mn xmm${rm.reg_field}, ${rm.text}", rm.next, true)
+}
+
+priv fn x86_decode_0f3a(data: [u8], start: u64, pos_in: u64, pfx: X86Prefix, mode: u64) -> (str, u64, bool) {
+    if pos_in >= data.len() { return ("", start + 1, false) }
+    let op3 = data[pos_in].to_u64()
+    let pos = pos_in + 1
+    if op3 >= 0x14 && op3 <= 0x17 {
+        let gsz: u64 = if op3 == 0x17 && pfx.rex_w { 8 } else { 4 }
+        let msz: u64 = match op3 { 0x14 => 1, 0x15 => 2, _ => gsz }
+        let rm = x86_decode_rm(data, pos, pfx, mode, msz, true)
+        if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+        let mn = match op3 { 0x14 => "pextrb", 0x15 => "pextrw", 0x16 => "pextrd", _ => if pfx.rex_w { "pextrq" } else { "pextrd" } }
+        return ("$mn ${rm.text}, xmm${rm.reg_field}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+    }
+    if op3 == 0x20 || op3 == 0x22 {
+        let sz: u64 = if op3 == 0x20 { 1 } else if pfx.rex_w { 8 } else { 4 }
+        let rm = x86_decode_rm(data, pos, pfx, mode, sz, true)
+        if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+        let mn = if op3 == 0x20 { "pinsrb" } else if pfx.rex_w { "pinsrq" } else { "pinsrd" }
+        return ("$mn xmm${rm.reg_field}, ${rm.text}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+    }
+    let mn = match op3 {
+        0x08 => "roundps", 0x09 => "roundpd", 0x0a => "roundss", 0x0b => "roundsd",
+        0x0c => "blendps", 0x0d => "blendpd", 0x0e => "pblendw", 0x0f => "palignr",
+        0x40 => "dpps", 0x41 => "dppd", 0x44 => "pclmulqdq",
+        0x60 => "pcmpestrm", 0x61 => "pcmpestri", 0x62 => "pcmpistrm", 0x63 => "pcmpistri",
+        0xcc => "sha1rnds4", 0xdf => "aeskeygenassist",
+        _ => return ("", start + 1, false),
+    }
+    let rm = x86_decode_rm(data, pos, pfx, mode, 16, false)
+    if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+    ("$mn xmm${rm.reg_field}, ${rm.text}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+}
+
+priv fn x86_decode_vex_fma(op: u64, w: bool, vreg: u64, dst: str, vvvv: str, src: str) -> str {
+    let sfx = match op & 1 { 0 => if w { "pd" } else { "ps" }, _ => if w { "sd" } else { "ss" } }
+    let kind = match op & 0xfe {
+        0x98 => "vfmadd132", 0x9a => "vfmsub132", 0x9c => "vfnmadd132", 0x9e => "vfnmsub132",
+        0xa8 => "vfmadd213", 0xaa => "vfmsub213", 0xac => "vfnmadd213", 0xae => "vfnmsub213",
+        0xb8 => "vfmadd231", 0xba => "vfmsub231", 0xbc => "vfnmadd231", 0xbe => "vfnmsub231",
+        _ => "",
+    }
+    let _v = vreg
+    if kind.is_empty() { "" } else { "$kind$sfx $dst, $vvvv, $src" }
+}
+
+priv fn x86_decode_vex(data: [u8], start: u64, is_c4: bool, mode: u64, addr_size: u64) -> (str, u64, bool) {
+    let pos = start + 1
+    if is_c4 {
+        if pos + 3 > data.len() { return ("", start + 1, false) }
+    } else {
+        if pos + 2 > data.len() { return ("", start + 1, false) }
+    }
+    let b1 = data[pos].to_u64()
+    if mode != 64 && (b1 & 0xc0) != 0xc0 { return ("", start + 1, false) }
+    let rx_b: u64 = if mode == 64 { ((b1 >> 7) ^ 1) << 3 } else { 0 }
+    let xx_b: u64 = if is_c4 && mode == 64 { (((b1 >> 6) & 1) ^ 1) << 3 } else { 0 }
+    let bx_b: u64 = if is_c4 && mode == 64 { (((b1 >> 5) & 1) ^ 1) << 3 } else { 0 }
+    let map: u64 = if is_c4 { b1 & 0x1f } else { 1 }
+    let b2 = if is_c4 { data[pos + 1].to_u64() } else { b1 }
+    let w = if is_c4 { (b2 & 0x80) != 0 } else { false }
+    let vvvv_raw = (b2 >> 3) & 15
+    let vvvv = (vvvv_raw ^ 15) & (if mode == 64 { 15 } else { 7 })
+    let vlen: u64 = if (b2 & 4) != 0 { 32 } else { 16 }
+    let pp = b2 & 3
+    let op_pos = if is_c4 { pos + 2 } else { pos + 1 }
+    if op_pos >= data.len() { return ("", start + 1, false) }
+    let op = data[op_pos].to_u64()
+    let mpos = op_pos + 1
+    let gsz: u64 = if w { 8 } else { 4 }
+    let pfx = X86Prefix {
+        op_size: gsz, addr_size, rex: 0, has_rex: mode == 64, rex_w: w,
+        rex_r: rx_b, rex_x: xx_b, rex_b: bx_b,
+        has_66: pp == 1, has_f2: pp == 3, has_f3: pp == 2, lock: false, seg: 7,
+    }
+    let sfx = match pp { 1 => "pd", 2 => "ss", 3 => "sd", _ => "ps" }
+    if map == 1 {
+        if op == 0x77 { return (if vlen == 32 { "vzeroall" } else { "vzeroupper" }, mpos, true) }
+        if op == 0x6e || op == 0x7e {
+            if op == 0x7e && pp == 2 {
+                let rm = x86_decode_rm(data, mpos, pfx, mode, 16, false)
+                if !rm.ok { return ("", start + 1, false) }
+                return ("vmovq ${x86_vreg(rm.reg_field, 16)}, ${rm.text}", rm.next, true)
+            }
+            let rm = x86_decode_rm(data, mpos, pfx, mode, gsz, true)
+            if !rm.ok { return ("", start + 1, false) }
+            let mn = if w { "vmovq" } else { "vmovd" }
+            return (if op == 0x6e { "$mn ${x86_vreg(rm.reg_field, 16)}, ${rm.text}" } else { "$mn ${rm.text}, ${x86_vreg(rm.reg_field, 16)}" }, rm.next, true)
+        }
+        if op == 0xd7 {
+            let rm = x86_decode_rm(data, mpos, pfx, mode, vlen, false)
+            if !rm.ok { return ("", start + 1, false) }
+            return ("vpmovmskb ${x86_reg_name(rm.reg_field, 4, true)}, ${rm.text}", rm.next, true)
+        }
+        if op == 0x70 {
+            let rm = x86_decode_rm(data, mpos, pfx, mode, vlen, false)
+            if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+            let mn = match pp { 1 => "vpshufd", 2 => "vpshufhw", 3 => "vpshuflw", _ => return ("", start + 1, false) }
+            return ("$mn ${x86_vreg(rm.reg_field, vlen)}, ${rm.text}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+        }
+        let rm = x86_decode_rm(data, mpos, pfx, mode, vlen, false)
+        if !rm.ok { return ("", start + 1, false) }
+        let d = x86_vreg(rm.reg_field, vlen)
+        let v = x86_vreg(vvvv, vlen)
+        match op {
+            0x10 => return ("vmovu$sfx $d, ${rm.text}", rm.next, true),
+            0x11 => return ("vmovu$sfx ${rm.text}, $d", rm.next, true),
+            0x28 => return ("vmova${if pp == 1 { "pd" } else { "ps" }} $d, ${rm.text}", rm.next, true),
+            0x29 => return ("vmova${if pp == 1 { "pd" } else { "ps" }} ${rm.text}, $d", rm.next, true),
+            0x6f => return ("${if pp == 2 { "vmovdqu" } else { "vmovdqa" }} $d, ${rm.text}", rm.next, true),
+            0x7f => return ("${if pp == 2 { "vmovdqu" } else { "vmovdqa" }} ${rm.text}, $d", rm.next, true),
+            0x54 => return ("vand${if pp == 1 { "pd" } else { "ps" }} $d, $v, ${rm.text}", rm.next, true),
+            0x56 => return ("vor${if pp == 1 { "pd" } else { "ps" }} $d, $v, ${rm.text}", rm.next, true),
+            0x57 => return ("vxor${if pp == 1 { "pd" } else { "ps" }} $d, $v, ${rm.text}", rm.next, true),
+            0x58 => return ("vadd$sfx $d, $v, ${rm.text}", rm.next, true),
+            0x59 => return ("vmul$sfx $d, $v, ${rm.text}", rm.next, true),
+            0x5c => return ("vsub$sfx $d, $v, ${rm.text}", rm.next, true),
+            0x5d => return ("vmin$sfx $d, $v, ${rm.text}", rm.next, true),
+            0x5e => return ("vdiv$sfx $d, $v, ${rm.text}", rm.next, true),
+            0x5f => return ("vmax$sfx $d, $v, ${rm.text}", rm.next, true),
+            0x74 => return ("vpcmpeqb $d, $v, ${rm.text}", rm.next, true),
+            0x75 => return ("vpcmpeqw $d, $v, ${rm.text}", rm.next, true),
+            0x76 => return ("vpcmpeqd $d, $v, ${rm.text}", rm.next, true),
+            0xdb => return ("vpand $d, $v, ${rm.text}", rm.next, true),
+            0xdf => return ("vpandn $d, $v, ${rm.text}", rm.next, true),
+            0xeb => return ("vpor $d, $v, ${rm.text}", rm.next, true),
+            0xef => return ("vpxor $d, $v, ${rm.text}", rm.next, true),
+            0xd2 => return ("vpsrld $d, $v, ${rm.text}", rm.next, true),
+            0xd3 => return ("vpsrlq $d, $v, ${rm.text}", rm.next, true),
+            0xf2 => return ("vpslld $d, $v, ${rm.text}", rm.next, true),
+            0xf3 => return ("vpsllq $d, $v, ${rm.text}", rm.next, true),
+            0xf8 => return ("vpsubb $d, $v, ${rm.text}", rm.next, true),
+            0xf9 => return ("vpsubw $d, $v, ${rm.text}", rm.next, true),
+            0xfa => return ("vpsubd $d, $v, ${rm.text}", rm.next, true),
+            0xfb => return ("vpsubq $d, $v, ${rm.text}", rm.next, true),
+            0xfc => return ("vpaddb $d, $v, ${rm.text}", rm.next, true),
+            0xfd => return ("vpaddw $d, $v, ${rm.text}", rm.next, true),
+            0xfe => return ("vpaddd $d, $v, ${rm.text}", rm.next, true),
+            0xd4 => return ("vpaddq $d, $v, ${rm.text}", rm.next, true),
+            _ => return ("", start + 1, false),
+        }
+    }
+    if map == 2 {
+        // BMI1 / BMI2
+        if op == 0xf2 || op == 0xf3 || op == 0xf5 || op == 0xf6 || op == 0xf7 {
+            let rm = x86_decode_rm(data, mpos, pfx, mode, gsz, true)
+            if !rm.ok { return ("", start + 1, false) }
+            let d = x86_reg_name(rm.reg_field, gsz, true)
+            let v = x86_reg_name(vvvv, gsz, true)
+            if op == 0xf2 && pp == 0 { return ("andn $d, $v, ${rm.text}", rm.next, true) }
+            if op == 0xf3 && pp == 0 {
+                let mn = match rm.reg_field & 7 { 1 => "blsr", 2 => "blsmsk", 3 => "blsi", _ => return ("", start + 1, false) }
+                return ("$mn $v, ${rm.text}", rm.next, true)
+            }
+            if op == 0xf5 {
+                let mn = match pp { 0 => "bzhi", 2 => "pext", 3 => "pdep", _ => return ("", start + 1, false) }
+                if pp == 0 { return ("$mn $d, ${rm.text}, $v", rm.next, true) }
+                return ("$mn $d, $v, ${rm.text}", rm.next, true)
+            }
+            if op == 0xf6 && pp == 3 { return ("mulx $d, $v, ${rm.text}", rm.next, true) }
+            if op == 0xf7 {
+                let mn = match pp { 0 => "bextr", 1 => "shlx", 2 => "sarx", _ => "shrx" }
+                return ("$mn $d, ${rm.text}, $v", rm.next, true)
+            }
+            return ("", start + 1, false)
+        }
+        let rm = x86_decode_rm(data, mpos, pfx, mode, vlen, false)
+        if !rm.ok { return ("", start + 1, false) }
+        let d = x86_vreg(rm.reg_field, vlen)
+        let v = x86_vreg(vvvv, vlen)
+        if op >= 0x98 && op <= 0xbf {
+            let fma = x86_decode_vex_fma(op, w, vlen, d, v, rm.text)
+            if !fma.is_empty() { return (fma, rm.next, true) }
+        }
+        match op {
+            0x00 => return ("vpshufb $d, $v, ${rm.text}", rm.next, true),
+            0x17 => return ("vptest $d, ${rm.text}", rm.next, true),
+            0xdb => return ("vaesimc $d, ${rm.text}", rm.next, true),
+            0xdc => return ("vaesenc $d, $v, ${rm.text}", rm.next, true),
+            0xdd => return ("vaesenclast $d, $v, ${rm.text}", rm.next, true),
+            0xde => return ("vaesdec $d, $v, ${rm.text}", rm.next, true),
+            0xdf => return ("vaesdeclast $d, $v, ${rm.text}", rm.next, true),
+            _ => return ("", start + 1, false),
+        }
+    }
+    if map == 3 {
+        if op == 0xf0 && pp == 3 {
+            let rm = x86_decode_rm(data, mpos, pfx, mode, gsz, true)
+            if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+            return ("rorx ${x86_reg_name(rm.reg_field, gsz, true)}, ${rm.text}, ${x86_fmt_hex_u64(data[rm.next].to_u64())}", rm.next + 1, true)
+        }
+        let rm = x86_decode_rm(data, mpos, pfx, mode, vlen, false)
+        if !rm.ok || rm.next >= data.len() { return ("", start + 1, false) }
+        let d = x86_vreg(rm.reg_field, vlen)
+        let v = x86_vreg(vvvv, vlen)
+        let iv = x86_fmt_hex_u64(data[rm.next].to_u64())
+        match op {
+            0x0f => return ("vpalignr $d, $v, ${rm.text}, $iv", rm.next + 1, true),
+            0x44 => return ("vpclmulqdq $d, $v, ${rm.text}, $iv", rm.next + 1, true),
+            0xdf => return ("vaeskeygenassist $d, ${rm.text}, $iv", rm.next + 1, true),
+            _ => return ("", start + 1, false),
+        }
+    }
+    ("", start + 1, false)
+}

@@ -85,7 +85,7 @@ pub fn run_csv_to_json(input: [u8], tsv: bool) -> Vec<u8> fails { ChefError } {
             out.push_byte('{')
             for i in 0..rec.len() {
                 if i > 0 { out.push_byte(',') }
-                let k = if i < headers.len() { headers[i] } else { "col$i" }
+                let k = if i < headers.len() { headers[i].clone() } else { "col$i" }
                 push_json_str(mut out, k)
                 out.push_byte(':')
                 push_json_str(mut out, std.text.from_utf8_lossy(rec.field(i)))

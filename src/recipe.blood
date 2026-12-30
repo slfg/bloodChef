@@ -194,6 +194,8 @@ pub enum Op {
     Plist
     ElfInfo { show_syms: bool }
     Qr { ascii: bool }
+    DisasmX86 { opts: DisasmX86Options }
+    DisasmArm { opts: DisasmArmOptions }
     Rake { top: u64 }
     Template { tmpl: str, delim: str }
     FlowLabel { label: str }
@@ -548,6 +550,8 @@ pub fn apply_op(op: Op, input: [u8]) -> Vec<u8> needs { std.sys.Random, std.sys.
         .Plist => run_plist(input)?,
         .ElfInfo { show_syms } => run_elf_info_opts(input, show_syms)?,
         .Qr { ascii } => run_qr(input, ascii)?,
+        .DisasmX86 { opts } => run_disasm_x86(input, opts)?,
+        .DisasmArm { opts } => run_disasm_arm(input, opts)?,
         .Strings(opts) => run_strings(input, opts),
         .Hexdump(opts) => run_hexdump(input, opts)?,
         .Magic(opts) => run_magic(input, opts),

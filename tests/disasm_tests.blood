@@ -1,0 +1,210 @@
+namespace bloodchef
+
+test "disasm_x86 64-bit clang fixture" {
+    let hex = "f30f1efa554889e54883ec20488d3d1000000031c048b88877665544332211488b4cb7100fb6170f45c20f95c0480fc80f57c0f30f7f0424e8c3ffffff75c10f05c9c3"
+    let out = std.text.from_utf8(run_disasm_x86(hex, DisasmX86Options { bits: 64, hex_input: true, show_hex: false, show_addr: false })?)?
+    let exp = "endbr64\npush rbp\nmov rbp, rsp\nsub rsp, 0x20\nlea rdi, [rip+0x10]\nxor eax, eax\nmov rax, 0x1122334455667788\nmov rcx, qword ptr [rdi+rsi*4+0x10]\nmovzx edx, byte ptr [rdi]\ncmovne eax, edx\nsetne al\nbswap rax\nxorps xmm0, xmm0\nmovdqu [rsp], xmm0\ncall 0x0\njne 0x0\nsyscall\nleave\nret\n"
+    assert out == exp
+}
+
+test "disasm_x86 32-bit and 16-bit clang fixtures" {
+    let out32 = std.text.from_utf8(run_disasm_x86("5589e540498b5473086a4258c3", DisasmX86Options { bits: 32, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert out32 == "push ebp\nmov ebp, esp\ninc eax\ndec ecx\nmov edx, dword ptr [ebx+esi*2+0x8]\npush 0x42\npop eax\nret\n"
+
+    let out16 = std.text.from_utf8(run_disasm_x86("508b40124349cd2166c3", DisasmX86Options { bits: 16, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert out16 == "push ax\nmov ax, word ptr [bx+si+0x12]\ninc bx\ndec cx\nint 0x21\nret\n"
+}
+
+test "disasm_x86 flags base addr hex and fallback" {
+    let out = std.text.from_utf8(run_disasm_x86("90c3", DisasmX86Options { bits: 64, base_addr: 0x401000, hex_input: true, show_hex: true, show_addr: true })?)?
+    assert out.contains("0000000000401000:  90")
+    assert out.contains("nop")
+    assert out.contains("0000000000401001:  c3")
+    assert out.contains("ret")
+
+    let trunc = std.text.from_utf8(run_disasm_x86("0f", DisasmX86Options { bits: 64, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert trunc == ".byte 0xf\n"
+
+    let bad_bits = try {
+        run_disasm_x86("90", DisasmX86Options { bits: 8, hex_input: true })?
+        false
+    } catch {
+        ChefError { .. } => true,
+    }
+    assert bad_bits
+}
+
+test "disasm_arm arm64 clang fixture" {
+    let hex = "fd7bbfa9fd03009120000090008c0491814682d201cfaaf2e2f300b2031c001224ec7cd3657c0253a67c4093277c049be808c69a690cc51aea0b40f9094400b80b8c5ff80c6861f87f000071ed079f1a2e00829a61fdff5441fdffb422fd47b6e8ffff97010000d41f2003d5fd7bc1a8c0035fd6"
+    let out = std.text.from_utf8(run_disasm_arm(hex, DisasmArmOptions { arch: .Arm64, hex_input: true, show_hex: false, show_addr: false })?)?
+    let lines = [
+        "stp x29, x30, [sp, #-0x10]!",
+        "mov x29, sp",
+        "adrp x0, 0x4000",
+        "add x0, x0, #0x123",
+        "mov x1, #0x1234",
+        "movk x1, #0x5678, lsl #16",
+        "mov x2, #0x5555555555555555",
+        "and w3, w0, #0xff",
+        "lsl x4, x1, #4",
+        "lsr w5, w3, #2",
+        "sxtw x6, w5",
+        "mul x7, x1, x4",
+        "udiv x8, x7, x6",
+        "sdiv w9, w3, w5",
+        "ldr x10, [sp, #0x10]",
+        "str w9, [x0], #0x4",
+        "ldr x11, [x0, #-0x8]!",
+        "ldr x12, [x0, x1]",
+        "cmp w3, #0x0",
+        "cset w13, ne",
+        "csel x14, x1, x2, eq",
+        "b.ne 0x0",
+        "cbz x1, 0x0",
+        "tbz x2, #40, 0x0",
+        "bl 0x0",
+        "svc #0x0",
+        "nop",
+        "ldp x29, x30, [sp], #0x10",
+        "ret",
+    ]
+    let exp = std.bytes.Bytes.new()
+    for l in lines { exp.push_str("$l\n") }
+    assert out == exp.into_str_lossy()
+}
+
+test "disasm_arm arm32 clang fixture and big-endian" {
+    let hex = "10402de9340201e3780645e3401080e2002141e0000052e304309115083021e5910204e0000000effeffffeb00f020e31080bde8"
+    let out = std.text.from_utf8(run_disasm_arm(hex, DisasmArmOptions { arch: .Arm32, hex_input: true, show_hex: false, show_addr: false })?)?
+    let exp = "push {r4, lr}\nmovw r0, #0x1234\nmovt r0, #0x5678\nadd r1, r0, #0x40\nsub r2, r1, r0, lsl #2\ncmp r2, #0x0\nldrne r3, [r1, #0x4]\nstr r3, [r1, #-0x8]!\nmul r4, r1, r2\nsvc #0x0\nbl 0x28\nnop\npop {r4, pc}\n"
+    assert out == exp
+
+    let be_arm64 = std.text.from_utf8(run_disasm_arm("a9bf7bfd910003fdd65f03c0", DisasmArmOptions { arch: .Arm64, big_endian: true, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert be_arm64 == "stp x29, x30, [sp, #-0x10]!\nmov x29, sp\nret\n"
+
+    let be_arm32 = std.text.from_utf8(run_disasm_arm("e92d4010e3010234e8bd8010", DisasmArmOptions { arch: .Arm32, big_endian: true, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert be_arm32 == "push {r4, lr}\nmovw r0, #0x1234\npop {r4, pc}\n"
+}
+
+test "disasm_arm thumb and thumb2 clang fixtures" {
+    let hex_t32 = "10b52a20c11c41f23422c5f278625368936088423ff4feaf00bffff7feff01df00bf10bd"
+    let out_t32 = std.text.from_utf8(run_disasm_arm(hex_t32, DisasmArmOptions { arch: .Thumb, hex_input: true, show_hex: false, show_addr: false })?)?
+    let exp_t32 = "push {r4, lr}\nmovs r0, #0x2a\nadds r1, r0, #0x3\nmovw r2, #0x1234\nmovt r2, #0x5678\nldr r3, [r2, #0x4]\nstr r3, [r2, #0x8]\ncmp r0, r1\nbeq.w 0x14\nnop\nbl 0x1a\nsvc #0x1\nnop\npop {r4, pc}\n"
+    assert out_t32 == exp_t32
+
+    let hex_t16 = "884202d008b104b082b0fff7febf"
+    let out_t16 = std.text.from_utf8(run_disasm_arm(hex_t16, DisasmArmOptions { arch: .Thumb, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert out_t16 == "cmp r0, r1\nbeq 0xa\ncbz r0, 0xa\nadd sp, #0x10\nsub sp, #0x8\nb.w 0xa\n"
+
+    let trunc = std.text.from_utf8(run_disasm_arm("ab", DisasmArmOptions { arch: .Arm64, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert trunc == ".byte 0xab\n"
+    let trunc_t = std.text.from_utf8(run_disasm_arm("ab", DisasmArmOptions { arch: .Thumb, hex_input: true, show_hex: false, show_addr: false })?)?
+    assert trunc_t == ".byte 0xab\n"
+}
+
+test "disasm cli parse and base addr" {
+    let op1 = parse_op("disasm-x86", ["--bits", "32", "--base", "0x401000", "--hex-in", "--no-hex", "--no-addr"])?
+    let r1 = match op1 {
+        .DisasmX86 { opts } => std.text.from_utf8(run_disasm_x86("90", opts)?)?,
+        _ => "",
+    }
+    assert r1 == "nop\n"
+
+    let op2 = parse_op("arm64", ["--base", "1000h", "--hex-in", "--no-hex", "--no-addr"])?
+    let r2 = match op2 {
+        .DisasmArm { opts } => std.text.from_utf8(run_disasm_arm("c0035fd6", opts)?)?,
+        _ => "",
+    }
+    assert r2 == "ret\n"
+
+    let op3 = parse_op("thumb", ["--hex-in", "--no-hex", "--no-addr"])?
+    let r3 = match op3 {
+        .DisasmArm { opts } => std.text.from_utf8(run_disasm_arm("00bf", opts)?)?,
+        _ => "",
+    }
+    assert r3 == "nop\n"
+
+    let bad_base = try {
+        parse_op("disasm-arm", ["--base", "0xzz"])?
+        false
+    } catch {
+        ChefError { .. } => true,
+    }
+    assert bad_base
+}
+
+test "disasm_x86 extensions sse avx fma bmi aes sha" {
+    let hex = "0fa20f01f90faee80faef00faef8f30fb8c3480fa4d804f20f38f0c1f2480f38f1c3480f38f0070f58c1660f59d3660ffec1660f70c11b660f3800c1660f3817c1660f3a0fc104660f38dcc1660f38ddc1660f38dec1660f38dfc1660f38dbc1660f3adfc101660f3a44c1000f38ccc10f38cdc1c5f5efc2c5dc58ddc5fe7f0424c5f5fec2c4e275a8c2c4e2f1b9c2c4e271dcc2c5f877c4e2e0f2c1c4e2f8f3cbc4e2f0f3dac4e2e3f5c1c4e2e2f5c1c4e2e3f6c1c4e2f1f7c3c4e3fbf0c307c3"
+    let out = std.text.from_utf8(run_disasm_x86(hex, DisasmX86Options { bits: 64, hex_input: true, show_hex: false, show_addr: false })?)?
+    let lines = [
+        "cpuid", "rdtscp", "lfence", "mfence", "sfence", "popcnt eax, ebx", "shld rax, rbx, 0x4",
+        "crc32 eax, cl", "crc32 rax, rbx", "movbe rax, qword ptr [rdi]",
+        "addps xmm0, xmm1", "mulpd xmm2, xmm3", "paddd xmm0, xmm1", "pshufd xmm0, xmm1, 0x1b",
+        "pshufb xmm0, xmm1", "ptest xmm0, xmm1", "palignr xmm0, xmm1, 0x4",
+        "aesenc xmm0, xmm1", "aesenclast xmm0, xmm1", "aesdec xmm0, xmm1", "aesdeclast xmm0, xmm1",
+        "aesimc xmm0, xmm1", "aeskeygenassist xmm0, xmm1, 0x1", "pclmulqdq xmm0, xmm1, 0x0",
+        "sha256msg1 xmm0, xmm1", "sha256msg2 xmm0, xmm1",
+        "vpxor ymm0, ymm1, ymm2", "vaddps ymm3, ymm4, ymm5", "vmovdqu [rsp], ymm0",
+        "vpaddd ymm0, ymm1, ymm2", "vfmadd213ps ymm0, ymm1, ymm2", "vfmadd231sd xmm0, xmm1, xmm2",
+        "vaesenc xmm0, xmm1, xmm2", "vzeroupper",
+        "andn rax, rbx, rcx", "blsr rax, rbx", "blsi rcx, rdx",
+        "pdep rax, rbx, rcx", "pext rax, rbx, rcx", "mulx rax, rbx, rcx",
+        "shlx rax, rbx, rcx", "rorx rax, rbx, 0x7", "ret",
+    ]
+    let exp = std.bytes.Bytes.new()
+    for l in lines { exp.push_str("$l\n") }
+    assert out == exp.into_str_lossy()
+}
+
+test "disasm_arm extensions a64 a32 t32" {
+    let hex64 = "207c229b837cc59b0418457a067c5fc8067c07c808fcdfc808fc9fc83f2303d5bf2303d5e023c1daff0b5fd62028221e8308651e6820601e200c221e2000629e0200381e2084a24e831c256ee658200e00e4004f2048284e0068284e2058284e0078284e2040025e2028285e20e0e20e40d03bd5c0035fd6"
+    let out64 = std.text.from_utf8(run_disasm_arm(hex64, DisasmArmOptions { arch: .Arm64, hex_input: true, show_hex: false, show_addr: false })?)?
+    let lines64 = [
+        "smull x0, w1, w2", "umulh x3, x4, x5", "ccmp w0, #0x5, #0x4, ne",
+        "ldxr x6, [x0]", "stxr w7, x6, [x0]", "ldar x8, [x0]", "stlr x8, [x0]",
+        "paciasp", "autiasp", "paciza x0", "retaa",
+        "fadd s0, s1, s2", "fmul d3, d4, d5", "fcmp d3, #0.0", "fcsel s0, s1, s2, eq",
+        "scvtf d0, x1", "fcvtzs w2, s0",
+        "add v0.4s, v1.4s, v2.4s", "eor v3.16b, v4.16b, v5.16b", "cnt v6.8b, v7.8b",
+        "movi v0.16b, #0x0", "aese v0.16b, v1.16b", "aesmc v0.16b, v0.16b",
+        "aesd v0.16b, v1.16b", "aesimc v0.16b, v0.16b",
+        "sha256h q0, q1, v2.4s", "sha256su0 v0.4s, v1.4s", "pmull v0.1q, v1.1d, v2.1d",
+        "mrs x0, tpidr_el0", "ret",
+    ]
+    let exp64 = std.bytes.Bytes.new()
+    for l in lines64 { exp64.push_str("$l\n") }
+    assert out64 == exp64.into_str_lossy()
+
+    let hex32 = "110f6fe1332fbfe6b54fbfe6376fffe67100efe67320bfe65102e7e71102cbe71f02cbe711f230e714f513e79f0f91e1902f81e15ff07ff54ff07ff56ff07ff5810a30ee020b21ee020a90ed040b80ed900a10ee1eff2fe1"
+    let out32 = std.text.from_utf8(run_disasm_arm(hex32, DisasmArmOptions { arch: .Arm32, hex_input: true, show_hex: false, show_addr: false })?)?
+    let lines32 = [
+        "clz r0, r1", "rev r2, r3", "rev16 r4, r5", "rbit r6, r7",
+        "uxtb r0, r1", "sxth r2, r3", "ubfx r0, r1, #4, #8",
+        "bfi r0, r1, #4, #8", "bfc r0, #4, #8",
+        "udiv r0, r1, r2", "sdiv r3, r4, r5",
+        "ldrex r0, [r1]", "strex r2, r0, [r1]",
+        "dmb #15", "dsb #15", "isb #15",
+        "vadd.f32 s0, s1, s2", "vmul.f64 d0, d1, d2",
+        "vldr s0, [r0, #0x8]", "vstr d0, [r0, #0x10]", "vmov r0, s1", "bx lr",
+    ]
+    let exp32 = std.bytes.Bytes.new()
+    for l in lines32 { exp32.push_str("$l\n") }
+    assert out32 == exp32.into_str_lossy()
+
+    let hext = "0cbf0120022000f5807141f0ff1201fb02f3b3fbf1f493fbf2f5b5fa85f696faa6f797fa87f0c0f3850161f30b12bff35f8fbff34f8fbff36f8fd0e801f0d0e811f0b0e80e0020e90e0090f82040a0f824407047"
+    let outt = std.text.from_utf8(run_disasm_arm(hext, DisasmArmOptions { arch: .Thumb, hex_input: true, show_hex: false, show_addr: false })?)?
+    let linest = [
+        "ite eq", "movs r0, #0x1", "movs r0, #0x2",
+        "add.w r1, r0, #0x100", "orr.w r2, r1, #0xff00ff",
+        "mul.w r3, r1, r2", "udiv r4, r3, r1", "sdiv r5, r3, r2",
+        "clz r6, r5", "rbit r7, r6", "rev.w r0, r7",
+        "ubfx r1, r0, #2, #6", "bfi r2, r1, #4, #8",
+        "dmb #15", "dsb #15", "isb #15",
+        "tbb [r0, r1]", "tbh [r0, r1, lsl #1]",
+        "ldmia.w r0!, {r1, r2, r3}", "stmdb.w r0!, {r1, r2, r3}",
+        "ldrb.w r4, [r0, #0x20]", "strh.w r4, [r0, #0x24]", "bx lr",
+    ]
+    let expt = std.bytes.Bytes.new()
+    for l in linest { expt.push_str("$l\n") }
+    assert outt == expt.into_str_lossy()
+}

@@ -9,6 +9,8 @@ pub fn p3_help_summary() -> str {
                  uniq [--count] [--icase], shuffle, sleep --ms N, lower, upper, to-table [-d S], wrap [-w N]
       Code/JSON: syntax-hl, jq [EXPR]
       Forensics: yara --rule TEXT [--json], plist, elf-info [--syms], qr [--ascii]
+      Disasm:    disasm-x86 [--bits 16|32|64] [--base HEX] [--hex-in] [--no-hex] [--no-addr]
+                 disasm-arm [--arch arm64|arm32|thumb] [--be] [--base HEX] [--hex-in] [--no-hex] [--no-addr]
     """
 }
 
@@ -63,6 +65,59 @@ pub fn parse_p3_op(raw_name: str, args: [str]) -> Op fails { ChefError } {
         "plist" => .Plist,
         "elf-info" | "elf" => .ElfInfo { show_syms: p2_has_flag(args, "--syms") },
         "qr" | "qr-gen" => .Qr { ascii: p2_has_flag(args, "--ascii") },
+        "disasm-x86" | "x86" | "disasm" => .DisasmX86 { opts: DisasmX86Options {
+            bits: p2_u64(args, "", "--bits", 64)?,
+            base_addr: parse_base_addr(p2_get_val(args, "", "--base") ?? "0")?,
+            hex_input: p2_has_flag(args, "--hex-in"),
+            show_hex: !p2_has_flag(args, "--no-hex"),
+            show_addr: !p2_has_flag(args, "--no-addr"),
+        }},
+        "disasm-arm" | "arm" | "arm32" | "arm64" | "aarch64" | "thumb" => {
+            let default_arch: ArmArch = match name {
+                "arm" | "arm32" => .Arm32,
+                "thumb" => .Thumb,
+                _ => .Arm64,
+            }
+            let arch: ArmArch = match p2_get_val(args, "", "--arch") {
+                .Some(v) => match to_lower_ascii(v) {
+                    "arm64" | "aarch64" | "a64" | "64" => .Arm64,
+                    "arm" | "arm32" | "a32" | "32" => .Arm32,
+                    "thumb" | "thumb2" | "t16" | "t32" => .Thumb,
+                    _ => fail usage_err("unknown --arch '$v' (expected arm64, arm32, or thumb)"),
+                },
+                .None => default_arch,
+            }
+            .DisasmArm { opts: DisasmArmOptions {
+                arch,
+                big_endian: p2_has_flag(args, "--be"),
+                base_addr: parse_base_addr(p2_get_val(args, "", "--base") ?? "0")?,
+                hex_input: p2_has_flag(args, "--hex-in"),
+                show_hex: !p2_has_flag(args, "--no-hex"),
+                show_addr: !p2_has_flag(args, "--no-addr"),
+            }}
+        }
         _ => fail usage_err("unknown operation '$raw_name' (see: bloodchef -h)"),
     }
+}
+
+priv fn parse_base_addr(raw: str) -> u64 fails { ChefError } {
+    let s = to_lower_ascii(raw.trim())
+    let lo: u64 = 0
+    let hi: u64 = s.len()
+    if hi >= 2 && s.byte(0) == '0' && s.byte(1) == 'x' { lo = 2 }
+    if hi > lo && s.byte(hi - 1) == 'h' { hi -= 1 }
+    if lo >= hi {
+        if s.is_empty() { return 0 }
+        fail usage_err("invalid --base '$raw': expected hex address")
+    }
+    let acc: u64 = 0
+    for i in lo..hi {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+        else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+        else { fail usage_err("invalid --base '$raw': expected hex address") }
+        if (acc >> 60) != 0 { fail usage_err("invalid --base '$raw': address overflows u64") }
+        acc = (acc << 4) | d
+    }
+    acc
 }
