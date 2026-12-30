@@ -1,5 +1,7 @@
 # BloodChef
 
+[![BloodPkg](https://bloodpkg.org/badge/slfg/bloodchef.svg)](https://bloodpkg.org/pkg/slfg/bloodchef/)
+
 CyberChef-inspired reverse-engineering, networking, and forensics CLI written in [Blood](https://github.com/anomalyco/blood). Also available in the browser at [slfg.github.io/bloodChef-web](https://slfg.github.io/bloodChef-web/) ([source](https://github.com/slfg/bloodChef-web)).
 
 > **Pre-alpha:** Blood's `std.crypto`, BLAKE3, and BloodChef's pure-Blood ciphers/KDFs/hashes/public-key ops are unaudited. Do not use them in production.
